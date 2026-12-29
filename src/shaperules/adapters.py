@@ -425,14 +425,15 @@ class _Sizes:
     not equal, which settles most questions without a proof.
     """
 
-    def __init__(self, source: Sizes, layout: Layout, target: Sizes, facts: Facts | None) -> None:
+    def __init__(self, source: Sizes, layout: Layout | None, target: Sizes, facts: Facts | None) -> None:
         self.facts = facts
         self._equal: dict[tuple[Stride, Stride], bool] = {}
         self._apart: dict[tuple[Dim, Stride, Dim, Stride], bool] = {}
         self._quotients: dict[tuple[Dim, Dim], Dim | None] = {}
         self._values: dict[Stride, int | None] = {}
-        self.witness = self._find_witness(source, (*source, *layout.strides, *target))
-        self.concrete = all(type(value) is int for value in (*source, *layout.strides))
+        strides: tuple[Stride, ...] = () if layout is None else layout.strides
+        self.witness = self._find_witness(source, (*source, *strides, *target))
+        self.concrete = all(type(value) is int for value in (*source, *strides))
         self.nonempty = all(at_least(size, 1, facts) for size in source)
 
     def _find_witness(self, source: Sizes, values: Sequence[Stride]) -> dict[str, int] | None:
@@ -901,6 +902,16 @@ def _mixes_axes(steps: Pipeline, source: Sizes, sizes: _Sizes) -> bool:
         if len(joined) > 1 and axis != [piece for i in joined for piece in pieces[i]]:
             return True
     return False
+
+
+def _reshape_mixes_axes(source: Shape, target: Shape, facts: Facts | None = None) -> bool:
+    """Whether reshaping `source` to `target` cuts an axis and joins a piece of it with another axis."""
+    if run_at(source) is not None or run_at(target) is not None:
+        return not _shapes_equal(source, target, facts)
+    if _shapes_equal(source, target, facts):
+        return False
+    src, tgt = cast(Sizes, source), cast(Sizes, target)
+    return _mixes_axes((AdapterStep(AdapterOp.RESHAPE, (tgt,)),), src, _Sizes(src, None, tgt, facts))
 
 
 def _named_axes(axis: Any, rank: int) -> set[int]:

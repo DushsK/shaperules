@@ -28,9 +28,11 @@ from ._demand import (
     slot_accepts,
     slot_proven,
 )
+from ._read import as_integer
 from .chains import Ref, Step, _resolve
 from .dims import AnyDim, Dim, Run, Shape, as_shape, equal, exact_div, prod, run_at, unequal
 from .facts import Facts
+from .reshaping import _one_size, _text_integer
 
 
 def _shape_at(arg: Any, known: Mapping[str | int, Shape]) -> Shape | None:
@@ -641,18 +643,34 @@ def _solve_reshape(
     newshape = _argument(step, "newshape")
     if isinstance(newshape, Sequence) and not isinstance(newshape, (str, bytes)):
         dims = list(newshape)
-        if -1 not in dims and "-1" not in dims:
+        if not isinstance(newshape, tuple):
+            edits.append(_replace_fields(step, ("newshape", tuple(dims))))
+        holes = [i for i, d in enumerate(dims) if _is_minus_one(d)]
+        if not holes:
             for i in range(len(dims)):
-                left = _size_left(in_shape, (*dims[:i], *dims[i + 1:]))
+                left = _size_left(in_shape, (*dims[:i], *dims[i + 1:]), facts)
                 for size in (-1,) if left is None else (left, -1):
                     edits.append(_replace_fields(step, ("newshape", (*dims[:i], size, *dims[i + 1:]))))
+        elif len(holes) == 1:
+            i = holes[0]
+            left = _size_left(in_shape, (*dims[:i], *dims[i + 1:]), facts)
+            if left is not None:
+                edits.append(_replace_fields(step, ("newshape", (*dims[:i], left, *dims[i + 1:]))))
+    elif _one_size(newshape):
+        edits.append(_replace_fields(step, ("newshape", (newshape,))))
     edits.append(_replace_fields(step, ("newshape", (-1,))))
     for target in rearranged_targets(out_demand, in_shape, facts=facts, limit=limit):
         edits.append(_replace_fields(step, ("newshape", target)))
     return edits
 
 
-def _size_left(in_shape: Shape | None, others: Sequence[Any]) -> Dim | None:
+def _is_minus_one(item: Any) -> bool:
+    """Whether `item` spells `-1` as a `reshape` placeholder."""
+    value = _text_integer(item) if isinstance(item, str) else as_integer(item)
+    return type(value) is int and value == -1
+
+
+def _size_left(in_shape: Shape | None, others: Sequence[Any], facts: Facts | None = None) -> Dim | None:
     """The size that one more axis has where `others` and it hold the elements of `in_shape`, None where not known."""
     if in_shape is None or run_at(in_shape) is not None:
         return None
@@ -662,7 +680,12 @@ def _size_left(in_shape: Shape | None, others: Sequence[Any]) -> Dim | None:
         return None
     if run_at(sizes) is not None or any(isinstance(size, AnyDim) for size in sizes):
         return None
-    return exact_div(prod(cast(tuple[Dim, ...], in_shape)), prod(cast(tuple[Dim, ...], sizes)))
+    total = prod(cast(tuple[Dim, ...], in_shape))
+    rest = prod(cast(tuple[Dim, ...], sizes))
+    left = exact_div(total, rest)
+    if left is None and facts is not None:
+        left = exact_div(facts.simplify(total), facts.simplify(rest))
+    return left
 
 
 def _solve_broadcast_to(
@@ -677,6 +700,9 @@ def _solve_broadcast_to(
     edits: list[Step] = []
     for target in instantiate_targets(out_demand, None, facts=facts, limit=limit):
         edits.append(_replace_fields(step, ("target", target)))
+    target_arg = _argument(step, "target")
+    if _one_size(target_arg):
+        edits.append(_replace_fields(step, ("target", (target_arg,))))
     return edits
 
 
