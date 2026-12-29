@@ -2655,3 +2655,106 @@ def test_non_tuple_reshape_allow_guarded_keeps_plain_repairs_first() -> None:
         guarded = strict.repair_graph(chain, allow_guarded=True)
         assert [str(r) for r in guarded[:len(plain)]] == [str(r) for r in plain]
         assert [sr.fmt_shape(r.result) for r in guarded[:len(plain)]] == [sr.fmt_shape(r.result) for r in plain]
+
+
+def test_guarded_repair_on_8_layer_free_name_mlp_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #436: an 8-layer MLP with free names skips redundant SMT work and caps implication cases."""
+    from shaperules import _smt
+
+    inputs: dict[str, tuple[str, ...]] = {"x": ("b", "t", "d0")}
+    steps: list[Step] = []
+    last = Ref("x")
+    for i in range(8):
+        inputs[f"w{i}"], inputs[f"bias{i}"] = (f"a{i}", f"c{i}"), (f"e{i}",)
+        steps.append(Step("matmul", last, Ref(f"w{i}")))
+        steps.append(Step("broadcast", Ref(2 * i), Ref(f"bias{i}")))
+        last = Ref(2 * i + 1)
+    chain = Chain(inputs, steps)
+
+    unique_calls = 0
+    orig_unique = _smt.unique_from_stated
+
+    def count_unique(*args: Any, **kwargs: Any) -> Any:
+        nonlocal unique_calls
+        unique_calls += 1
+        return orig_unique(*args, **kwargs)
+
+    way_calls = 0
+    orig_way = graph._way_implies
+
+    def count_way(
+        when: Condition,
+        way: Condition,
+        guards: Sequence[Condition],
+        where: Callable[[Condition], sr.Facts | None],
+        *,
+        budget: list[int] | None = None,
+    ) -> bool:
+        nonlocal way_calls
+        before = None if budget is None else budget[0]
+        res = orig_way(when, way, guards, where, budget=budget)
+        if before is not None and budget is not None and budget[0] < before:
+            way_calls += 1
+        return res
+
+    monkeypatch.setattr(_smt, "unique_from_stated", count_unique)
+    monkeypatch.setattr(graph, "_way_implies", count_way)
+
+    made, found = contexts(monkeypatch, lambda: sr.repair_graph(chain, allow_guarded=True))
+    assert len(found) == 64
+    assert str(found[0]) == "no edit"
+    assert unique_calls == 0
+    assert way_calls <= graph._MAX_IMPLIES_CASES
+    assert made <= 50
+
+
+def test_implies_early_out_budget_and_where_light(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`_implies` skips empty guards, preserves syntactic hits at zero budget, and uses `where_light`."""
+    from shaperules import _smt
+
+    known = _Known(sr.Facts())
+    a_eq_1 = compare("A", "==", 1)
+    b_eq_2 = compare("B", "==", 2)
+    c_eq_3 = compare("C", "==", 3)
+    when = all_of(a_eq_1, any_of(b_eq_2, c_eq_3))
+
+    def fail_cases_of(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("_cases_of should not be called when guards are empty or budget is spent")
+
+    monkeypatch.setattr(graph, "_cases_of", fail_cases_of)
+    assert not _implies(when, (), known, budget=[10])
+    assert not _implies(when, (a_eq_1,), known, budget=[0])
+    monkeypatch.undo()
+
+    # Syntactic match consumes no budget.
+    budget = [1]
+    assert _implies(when, (a_eq_1,), known, budget=budget)
+    assert budget == [1]
+
+    # Non-syntactic check spends budget and returns False once exhausted.
+    budget = [1]
+    assert not _implies(when, (compare("A", "<=", 2),), known, budget=budget)
+    assert budget == [0]
+    assert not _implies(all_of(compare("A", "<=", 2), b_eq_2), (compare("A", "<=", 2),), known, budget=budget)
+
+    # `_Known.where_light` skips `_smt.unique_from_stated` and does not pollute `_Known._held`.
+    unique_calls = 0
+    orig_unique = _smt.unique_from_stated
+
+    def count_unique(*args: Any, **kwargs: Any) -> Any:
+        nonlocal unique_calls
+        unique_calls += 1
+        return orig_unique(*args, **kwargs)
+
+    monkeypatch.setattr(_smt, "unique_from_stated", count_unique)
+    multi_eq = all_of(compare("a", "==", "b + 1"), compare("a", "==", "2*b"))
+    fresh_known = _Known(sr.Facts())
+    light = fresh_known.where_light(multi_eq)
+    assert light is not None
+    assert unique_calls == 0
+    assert multi_eq not in fresh_known._held
+
+    full = fresh_known.where(multi_eq)
+    assert full is not None
+    assert unique_calls > 0
+    assert fresh_known.where_light(multi_eq) is full

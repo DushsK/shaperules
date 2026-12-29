@@ -1484,3 +1484,67 @@ def test_chained_quadratic_equalities_stay_bounded(monkeypatch: pytest.MonkeyPat
     chain = sr.Facts().equal("a", "b + 1").equal("b", "c + 2").equal("c", 3)
     assert chain.simplify("a") == 6
 
+
+def test_plain_eq_facts_skip_smt_while_preserving_coupled_proofs(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #436: pure `plain_eq` + bounds/exclusions/divisors skip SMT; coupled proofs remain exact."""
+    from shaperules import _smt, dims
+
+    unique_calls = 0
+    prove_poly_calls = 0
+    orig_unique = _smt.unique_from_stated
+    orig_prove = _smt.prove_poly
+
+    def count_unique(*args: Any, **kwargs: Any) -> Any:
+        nonlocal unique_calls
+        unique_calls += 1
+        return orig_unique(*args, **kwargs)
+
+    def count_prove(*args: Any, **kwargs: Any) -> Any:
+        nonlocal prove_poly_calls
+        prove_poly_calls += 1
+        return orig_prove(*args, **kwargs)
+
+    monkeypatch.setattr(_smt, "unique_from_stated", count_unique)
+    monkeypatch.setattr(_smt, "prove_poly", count_prove)
+
+    facts = (
+        sr.Facts()
+        .equal("a", "b")
+        .equal("c", "d")
+        .not_equal("a", 1)
+        .not_equal("c", 1)
+        .multiple_of("a", 2)
+        .at_least("e", 2)
+        .at_most("e", 10)
+    )
+    assert dims.equal("a", "b", facts) is True
+    assert dims.equal("a", "c", facts) is False
+    assert dims.equal("a", "e", facts) is False
+    assert dims.equal("b + e", "a + e", facts) is True
+    assert unique_calls == 0
+    assert prove_poly_calls == 0
+
+    monkeypatch.undo()
+
+    # Nonlinear equality: c <= 2, c != 1 => c in {0, 2} => c*c == 2*c.
+    nl = sr.Facts().at_most("c", 2).not_equal("c", 1)
+    assert dims.equal("c*c", "2*c", nl) is True
+
+    # Floor equality: x % 2 == 0 => 2*(x//2) == x.
+    ev = sr.Facts().multiple_of("x", 2)
+    assert dims.equal("2*(x//2)", "x", ev) is True
+
+    # 3-cycle inequality: a <= b, b <= c, c <= a => a == c.
+    cyc = sr.Facts().at_most("a", "b").at_most("b", "c").at_most("c", "a")
+    assert dims.equal("a", "c", cyc) is True
+
+    # Pairwise inequality: x <= 1, y <= 1, x != y => x + y == 1.
+    pair = sr.Facts().at_most("x", 1).at_most("y", 1).not_equal("x", "y")
+    assert dims.equal("x + y", 1, pair) is True
+
+    # Mix of plain_eq and two non-eq inequalities still triggers SMT / exact propagation.
+    mixed = sr.Facts().equal("x", "z").at_most("z", "2 - y").at_most("y", "x").at_least("y", 1)
+    assert dims.equal("x", 1, mixed) is True
+    assert dims.equal("y", 1, mixed) is True
+    assert dims.equal("z", 1, mixed) is True
+
