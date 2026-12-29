@@ -118,7 +118,7 @@ jobs:
         if: github.event_name != 'pull_request'
         run: |
           uv venv --python ${{ matrix.python }} /tmp/tested
-          uv pip install --python /tmp/tested/bin/python dist/*.whl numpy pytest pytest-xdist hypothesis
+          uv pip install --python /tmp/tested/bin/python dist/*.whl 'numpy>=2.1,<2.6' pytest pytest-xdist hypothesis towncrier
           /tmp/tested/bin/python -c "import shaperules; assert '/tmp/tested/' in shaperules.__file__, shaperules.__file__"
           /tmp/tested/bin/python -m pytest -o addopts="-n auto --dist worksteal" tests
 
