@@ -12,6 +12,7 @@ integer form.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from math import gcd
 from typing import TYPE_CHECKING, Any, cast
 
 from . import forms
@@ -27,13 +28,18 @@ from .dims import (
     add,
     at_least,
     bounds,
+    can_be,
+    exact_div,
     floordiv,
     fmt,
+    neg,
     never_negative,
     never_positive,
     normalize,
     sub,
+    unequal,
 )
+from .facts import _form_divisor
 from .forms import PolyForm
 from .outcome import Known, Outcome, Refused, Unknown
 
@@ -67,12 +73,26 @@ def placed(
     return walk
 
 
+def _resolve(value: Dim, facts: Facts | None) -> Dim:
+    """Simplify `value` under `facts` and collapse it to an integer when `facts` pin its bounds."""
+    if facts is None or isinstance(value, (int, AnyDim)):
+        return value
+    simplified = facts.simplify(value)
+    if not isinstance(simplified, AnyDim):
+        value = simplified
+    if isinstance(value, PolyForm):
+        low, high = bounds(value, facts)
+        if low is not None and low == high:
+            return low
+    return value
+
+
 def part(value: object) -> Dim | None:
     """A start, stop or step: an integer of either sign, a size such as `k` or `n - 1`, or None."""
     if value is None:
         return None
     if isinstance(value, (PolyForm, AnyDim)):
-        return normalize(value)
+        return _resolve(normalize(value), ACTIVE.get())
     if is_scalar_int(value):
         return int(cast(Any, value))
     raise TypeError(f"slice indices must be integers, sizes or None, not {type(value).__name__}")
@@ -87,6 +107,8 @@ def step_sign(step: Dim | None) -> int | None:
     """
     if step is None:
         return 1
+    if isinstance(step, PolyForm):
+        step = _resolve(step, ACTIVE.get())
     if isinstance(step, int):
         return (step > 0) - (step < 0)
     if isinstance(step, AnyDim):
@@ -300,22 +322,169 @@ def bound_at(size: Dim, bound: Dim | None, forward: bool, default: Dim) -> tuple
     return (lower if below_sign < 0 else moved), False
 
 
+def _remove_mono(mono: forms.Monomial, divisor: forms.Monomial) -> forms.Monomial | None:
+    """Return `mono` with every atom in `divisor` removed once, or None if not divisible."""
+    rest = list(mono)
+    for atom in divisor:
+        try:
+            rest.remove(atom)
+        except ValueError:
+            return None
+    return tuple(rest)
+
+
+def _poly_divmod(numer: Dim, denom: PolyForm) -> tuple[Dim, Dim] | None:
+    """Split `numer` as `q * denom + r` with polynomial division, or None when unresolvable."""
+    exact = exact_div(numer, denom)
+    if exact is not None:
+        return exact, 0
+    if isinstance(numer, int):
+        return 0, numer
+    if isinstance(numer, AnyDim) or not denom.terms:
+        return None
+    lead_mono, lead_coeff = denom.terms[0]
+    remainder = numer
+    quotient = forms.ZERO
+    for _ in range(4 * forms.MAX_TERMS):
+        if not remainder.terms:
+            break
+        matched: tuple[forms.Monomial, int] | None = None
+        for mono, c in remainder.terms:
+            rest = _remove_mono(mono, lead_mono)
+            if rest is None:
+                continue
+            if c % lead_coeff == 0:
+                matched = (rest, c // lead_coeff)
+                break
+            if rest == () and len(denom.terms) == 1 and lead_coeff > 0 and c // lead_coeff != 0:
+                matched = (rest, c // lead_coeff)
+                break
+        if matched is None:
+            break
+        rest, q = matched
+        term = PolyForm(((rest, q),))
+        quotient = forms.add(quotient, term)
+        remainder = forms.sub(remainder, forms.mul(term, denom))
+        if len(remainder.terms) > forms.MAX_TERMS or len(quotient.terms) > forms.MAX_TERMS:
+            return None
+    norm_q = normalize(quotient)
+    norm_r = normalize(remainder)
+    if isinstance(norm_q, AnyDim) or isinstance(norm_r, AnyDim):
+        return None
+    return norm_q, norm_r
+
+
+def _symbolic_ceil_div(span: Dim, k: Dim) -> Dim | None:
+    """Prove `ceil(span / k)` where `k` is already known to be at least 1, or return None."""
+
+    def _check_pair(s: Dim, d: Dim) -> Dim | None:
+        if isinstance(s, AnyDim) or isinstance(d, AnyDim):
+            return None
+        if isinstance(d, int):
+            if d <= 0:
+                return None
+            if isinstance(s, int):
+                return _ceil_div(s, d) if s > 0 else 0
+            if never_negative(s):
+                return _ceil_div(s, d)
+            if never_positive(s):
+                return 0
+            return None
+        dm = _poly_divmod(s, d)
+        if dm is None:
+            return None
+        q, r = dm
+        if r == 0:
+            return q if never_negative(q) else None
+        if at_least(r, 1) and never_negative(sub(d, r)):
+            if never_negative(q) or (never_negative(add(q, 1)) and never_negative(s)):
+                out = add(q, 1)
+                return None if isinstance(out, AnyDim) else out
+        rem_neg = neg(r)
+        if (
+            not isinstance(rem_neg, AnyDim)
+            and at_least(rem_neg, 1)
+            and never_negative(sub(sub(d, 1), rem_neg))
+            and (at_least(q, 1) or (never_negative(q) and never_negative(s)))
+        ):
+            return q
+        return None
+
+    found = _check_pair(span, k)
+    if found is not None:
+        return found
+    facts = ACTIVE.get()
+    if facts is not None and facts._fixed:
+        for s_span, s_k in facts._ways(span, k):
+            if (s_span, s_k) == (span, k):
+                continue
+            found = _check_pair(s_span, s_k)
+            if found is not None:
+                return found
+    return None
+
+
+def _symbolic_step_length(size: Dim, start: Dim | None, stop: Dim | None, step: Dim) -> Outcome[Dim]:
+    """Prove the length of a slice with a non-integer symbolic step, or return Unknown.
+
+    Never returns `Known` unless `step != 0` is proven, since callers such as
+    `indexing._with_steps` rely on a zero-step slice not resolving to `Known`.
+    """
+    unknown: Outcome[Dim] = Unknown(f"a slice whose step is the size {fmt(step)} has no formula", Known(ANY))
+    if isinstance(step, AnyDim):
+        return unknown
+    sign = step_sign(step)
+    if sign == 0:
+        raise ValueError("slice step cannot be zero")
+    if sign is None:
+        if not isinstance(size, AnyDim) and bounds(size) == (0, 0) and unequal(step, 0):
+            return Known(0)
+        return unknown
+    forward = sign == 1
+    k = step if forward else neg(step)
+    if isinstance(k, AnyDim):
+        return unknown
+    if not isinstance(size, AnyDim) and bounds(size) == (0, 0):
+        return Known(0)
+    if isinstance(size, AnyDim) or isinstance(start, AnyDim) or isinstance(stop, AnyDim):
+        return unknown
+    if _crossed(start, stop, sign):
+        return Known(0)
+    first, first_sure = bound_at(size, start, forward, 0 if forward else add(size, -1))
+    last, last_sure = bound_at(size, stop, forward, size if forward else -1)
+    if first_sure and first == (size if forward else -1):
+        return Known(0)
+    if first is None or last is None or not (first_sure and last_sure):
+        return unknown
+    span = sub(last, first) if forward else sub(first, last)
+    if isinstance(span, AnyDim):
+        return unknown
+    if (isinstance(span, int) and span <= 0) or (not isinstance(span, int) and never_positive(span)):
+        return Known(0)
+    count = _symbolic_ceil_div(span, k)
+    return Known(count) if count is not None else unknown
+
+
 def length(size: Dim, item: slice) -> Outcome[Dim]:
     """How many elements a slice selects from an axis: `indexing.slice_length` with its arguments read."""
     start, stop, step = (part(item.start), part(item.stop), part(item.step))
     if step == 0:
         raise ValueError("slice step cannot be zero")
     if step is not None and not isinstance(step, int):
-        # `ceil(n / k)` has no formula here, and a step of 0 raises.
-        return Unknown(f"a slice whose step is the size {fmt(step)} has no formula", Known(ANY))
+        return _symbolic_step_length(size, start, stop, step)
     stride = 1 if step is None else step
     if not isinstance(size, AnyDim) and bounds(size) == (0, 0):
         # An empty axis, as the facts may hold a name to be: no slice selects anything.
         return Known(0)
     if isinstance(start, AnyDim) or isinstance(stop, AnyDim):
         return Unknown("a bound of the slice is not known", Known(ANY))
-    if isinstance(size, int) and isinstance(start, (int, type(None))) and isinstance(stop, (int, type(None))):
-        return Known(slice_count(size, slice(start, stop, stride)))
+    if isinstance(start, (int, type(None))) and isinstance(stop, (int, type(None))):
+        if isinstance(size, int):
+            return Known(slice_count(size, slice(start, stop, stride)))
+        if isinstance(size, PolyForm):
+            low, high = bounds(size)
+            if low is not None and low == high and low >= 0:
+                return Known(slice_count(low, slice(start, stop, stride)))
     if isinstance(size, AnyDim):
         if start is None and stop is None and abs(stride) == 1:
             return Known(ANY)
@@ -383,7 +552,8 @@ def length_split(size: Dim, item: slice) -> Split | Known[Sizes] | Refused | Non
     if isinstance(size, AnyDim) or any(isinstance(one, AnyDim) for one in (start, stop, step)):
         return None
     if not isinstance(step, (int, type(None))):
-        return None
+        ans = _symbolic_step_length(size, start, stop, step)
+        return Known((ans.value,)) if isinstance(ans, Known) else None
     stride = 1 if step is None else step
     if not isinstance(start, (int, type(None))) or not isinstance(stop, (int, type(None))):
         return _sized_split(size, start, stop, stride)
@@ -404,13 +574,47 @@ Stretch = tuple[int, int | None, Dim, tuple[int, int] | None]
 length is `ceil((a*size + b) / k)`, or None where it is a constant."""
 
 
+def _combine_congruence(m1: int, r1: int, m2: int, r2: int) -> tuple[int, int]:
+    """Combine `x ≡ r1 (mod m1)` and `x ≡ r2 (mod m2)` via the Chinese remainder theorem."""
+    if m1 <= 1:
+        return m2, r2
+    if m2 <= 1:
+        return m1, r1
+    g = gcd(m1, m2)
+    if (r2 - r1) % g != 0:
+        return (m1, r1) if m1 >= m2 else (m2, r2)
+    m = (m1 // g) * m2
+    t = (((r2 - r1) // g) * pow(m1 // g, -1, m2 // g)) % (m2 // g)
+    return m, (r1 + m1 * t) % m
+
+
+def _size_congruence(size: Dim, facts: Facts | None) -> tuple[int, int]:
+    """Return `(mod, rem)` such that `size ≡ rem (mod mod)` holds under `facts`."""
+    if not isinstance(size, PolyForm):
+        return 1, 0
+    divisors = {} if facts is None else facts._divisors
+    candidates: list[PolyForm] = [size]
+    if facts is not None and facts._fixed:
+        simplified = facts.simplify(size)
+        if isinstance(simplified, PolyForm) and simplified != size:
+            candidates.append(simplified)
+    m, r = 1, 0
+    for form in candidates:
+        step = _form_divisor(form, divisors)
+        if step > 1:
+            m, r = _combine_congruence(m, r, step, forms.constant(form) % step)
+    return m, r
+
+
 def _stretch_lengths(
     size: Dim, start: int | None, stop: int | None, stride: int, least: int = 0, most: int | None = None
 ) -> list[tuple[int, int | None, Dim]]:
     """The length of a slice with integer bounds on each stretch of sizes, as `(low, high, length)`.
 
     The stretches run from size `least` up to `most`, or with no end, and
-    two next to each other never have the same length.
+    two next to each other never have the same length. Unreachable residues
+    under divisor, excluded-value, and singleton `can_be` constraints are
+    omitted so adjacent stretches can merge.
     """
     marks = {least}
     for bound in (start, stop):
@@ -424,12 +628,45 @@ def _stretch_lengths(
             marks.add(max(least, 1 - k - beta))
         elif alpha == -1:
             marks.add(max(least, beta + k))
+    facts = ACTIVE.get()
+    mod_step, rem = _size_congruence(size, facts)
+    linear: tuple[str, int, int] | None = None
+    excluded: frozenset[int] = frozenset()
+    if facts is not None and facts._excluded and isinstance(size, PolyForm):
+        linear = forms.as_linear(size)
+        if linear is None and facts._fixed:
+            simplified = facts.simplify(size)
+            if isinstance(simplified, PolyForm):
+                linear = forms.as_linear(simplified)
+        if linear is not None:
+            excluded = facts._excluded.get(linear[0], frozenset())
     found: list[Stretch] = []
     for low, high in _stretches(marks):
         if most is not None:
             if low > most:
                 break
             high = most if high is None else min(high, most)
+        if mod_step > 1:
+            first = low + (rem - low) % mod_step
+            if high is not None:
+                last = high - (high - rem) % mod_step
+                if first > last:
+                    continue
+                low, high = first, last
+            else:
+                low = first
+        if linear is not None and excluded:
+            _, a, c = linear
+            step_by = mod_step if mod_step > 1 else 1
+            while (high is None or low <= high) and (low - c) % a == 0 and (low - c) // a in excluded:
+                low += step_by
+            if high is not None:
+                while low <= high and (high - c) % a == 0 and (high - c) // a in excluded:
+                    high -= step_by
+                if low > high:
+                    continue
+        if high is not None and low == high and isinstance(size, PolyForm) and not can_be(size, low):
+            continue
         alpha, beta = _span(low, start, stop, stride)
         entry: Stretch
         if alpha == 0 or alpha * low + beta <= -k:
@@ -506,6 +743,11 @@ def _integer_bounds(size: Dim, start: int | None, stop: int | None, stride: int)
     low, high = bounds(size)
     least = 0 if low is None else max(0, low)
     found = _stretch_lengths(size, start, stop, stride, least, None if high is None or high < least else high)
+    if not found:
+        return Unknown(
+            f"the slice over an axis of size {fmt(size)} has no reachable sizes",
+            Known(ANY),
+        )
     if len(found) == 1:
         return Known(found[0][2])
     likely = found[-1][2]
