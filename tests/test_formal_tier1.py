@@ -23,7 +23,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import shaperules as sr
@@ -857,9 +857,30 @@ def test_cases_compare_builder_universal(left: Dim | int, op: str, right: Dim | 
     _check_not(z3, solver, env, _z3_cond(cond, env) == raw, label=f"compare({left}, {op}, {right})", require_unsat=True)
 
 
+def _has_nonlinear(cond: Condition) -> bool:
+    """Whether `cond` contains any degree >= 2 polynomial term."""
+    stack: list[Condition] = [cond]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, cases.Divides):
+            if isinstance(item.size, PolyForm) and _smt.is_nonlinear(item.size):
+                return True
+        elif isinstance(item, cases.Compare):
+            for side in (item.left, item.right):
+                if isinstance(side, PolyForm) and _smt.is_nonlinear(side):
+                    return True
+        elif isinstance(item, (cases.AllOf, cases.AnyOf)):
+            stack.extend(item.parts)
+    return False
+
+
 @given(
     _st_condition(max_depth=2),
     st.dictionaries(st.sampled_from(_NAMES), st.integers(0, 6), max_size=3),
+)
+@example(
+    cond=divides(PolyForm(terms=((("c", "c"), 1), (("b",), 1))), 3),
+    values={"b": 1},
 )
 @_FAST
 def test_cases_substitute_universal(cond: Condition, values: dict[str, int]) -> None:
@@ -867,14 +888,23 @@ def test_cases_substitute_universal(cond: Condition, values: dict[str, int]) -> 
     z3, ctx, env, solver = _new_ctx()
     for name, val in values.items():
         solver.add(env.var(name) == z3.IntVal(val, ctx=ctx))
+    nonlinear = _has_nonlinear(cond)
     _check_not(
         z3,
         solver,
         env,
         _z3_cond(subbed, env) == _z3_cond(cond, env),
         label=f"Condition.substitute({cond}, {values})",
-        require_unsat=True,
+        require_unsat=not nonlinear,
     )
+    if nonlinear:
+        free = [name for name in cond.names() if name not in values]
+        limit = 12 if len(free) <= 2 else 6
+        for combo in itertools.product(range(limit), repeat=len(free)):
+            assign = {**values, **dict(zip(free, combo, strict=True))}
+            assert subbed.holds(assign) == cond.holds(assign), (
+                f"Condition.substitute({cond}, {values}) disagreed at {assign}"
+            )
 
 
 @given(_st_fact_steps(), _st_condition(max_depth=2))
