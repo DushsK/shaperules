@@ -194,7 +194,7 @@ REDUCTIONS = MappingProxyType({
     "max": _NEEDS_ELEMENTS, "min": _NEEDS_ELEMENTS, "amax": _NEEDS_ELEMENTS, "amin": _NEEDS_ELEMENTS,
     "nanmax": _NEEDS_ELEMENTS, "nanmin": _NEEDS_ELEMENTS, "ptp": _NEEDS_ELEMENTS,
     "mean": _STRICT, "std": _STRICT, "var": _STRICT, "nanmedian": _STRICT,
-    "median": _STRICT_BEFORE_2_5, "nanquantile": _STRICT_BEFORE_2_5, "nanpercentile": _STRICT_BEFORE_2_5,
+    "nanquantile": _STRICT, "nanpercentile": _STRICT, "median": _STRICT_BEFORE_2_5,
     "average": _AVERAGE,
     "argmax": _ARG, "argmin": _ARG,
     "nanargmax": _NANARG, "nanargmin": _NANARG,
@@ -239,8 +239,10 @@ ARGUMENTS = Arguments(
         "arg_reduce", "reduce_shape:argmax", "reduce_shape:argmin", "cumulative", "repeat", "concatenate",
         "argpartition",
     }),
+    ravel_axis_by_dtype=frozenset({"reduce_shape:nanargmax", "reduce_shape:nanargmin"}),
     numpy_casts=True,
     declared_types=False,
+    int32_arguments=MappingProxyType({}),
 )
 
 _TYPES = generated.load("numpy")
@@ -258,11 +260,12 @@ NUMPY = Library(
         squeeze_repeated_axis=RepeatedAxisOrder.REPEATED_FIRST,
         squeeze_needs_an_axis=None,
     ),
-    joins=Joins(empty_1d_operand=EmptyOperand.JOINED, scalars_first=False, flat_axis=True),
-    # NumPy 2.5 refuses the repeated axis first; 2.1 indexes the shapes first and raises IndexError.
+    joins=Joins(empty_1d_operand=EmptyOperand.JOINED, scalars_first=False, flat_axis=True, stack_none_is_zero=False),
+    # NumPy always refuses a repeated axis paired with an out-of-range one (ValueError on 2.5, IndexError or
+    # ValueError on 2.1); Refused does not promise which fault wins.
     products=Products(
         contracted_one_broadcasts=False,
-        repeated_axis_out_of_range=RepeatedAxisOrder.DEPENDS,
+        repeated_axis_out_of_range=RepeatedAxisOrder.REPEATED_FIRST,
         vecdot_broadcasts_first=False,
         dot_vectors_only=False,
         outer_vectors_only=False,
@@ -275,12 +278,13 @@ NUMPY = Library(
         expand_dims_one_axis=False,
         repeat_scalar_axis=ScalarRepeat.ONE_AXIS,
         repeat_one_count=False,
+        repeat_python_count=False,
         repeat_negative_refused=False,
         tile_negative_refused=False,
         diff_needs_an_axis=False,
         diff_axis_first=False,
         searchsorted_batched=False,
-        pad_constant_only=False,
+        pad_last_axes=None,
         pad_modes=None,
         pad_negative=PadNegative.REFUSED,
         pad_single_widths=True,
@@ -289,6 +293,8 @@ NUMPY = Library(
         broadcast_needs_shapes=False,
         like_shape=True,
         int_as_shape=frozenset({"tile", "reshape", "broadcast_to", "broadcast"}),
+        reshape_takes_list=True,
+        reshape_negative_unknown=None,
     ),
     arguments=ARGUMENTS,
     # The rules name NumPy's exceptions.

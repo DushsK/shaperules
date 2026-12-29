@@ -25,7 +25,6 @@ it appears, as a size's name stands for one integer.
 from __future__ import annotations
 
 import ast
-import itertools
 import keyword
 import sys
 import unicodedata
@@ -34,12 +33,14 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Final, TypeAlias, TypeVar, cast
 
-from . import forms
+from . import _points, _smt, forms
 from ._context import ACTIVE
-from ._read import as_integer, integer, is_bool, is_scalar_int
+from ._read import _AxisInt, as_integer, integer, is_bool, is_scalar_int
 from .forms import PolyForm
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from .facts import Facts
 
 
@@ -67,7 +68,10 @@ ANY: Final = AnyDim()
 Dim: TypeAlias = int | PolyForm | AnyDim
 """The size of one axis: an integer, a formula over names, or `ANY`."""
 
-DimLike: TypeAlias = int | str | PolyForm | AnyDim
+if TYPE_CHECKING:
+    DimLike: TypeAlias = int | np.integer[Any] | str | PolyForm | AnyDim
+else:
+    DimLike: TypeAlias = int | str | PolyForm | AnyDim
 """What the functions of this library accept for a size.
 
 A string is a formula, read by `parse`: `"n"`, `"2*n+1"`, `"(n+1)//2"`,
@@ -139,8 +143,9 @@ class RunNotModelled(ValueError):
         super().__init__(f"a run of axes is not modelled here yet: {fmt_shape(shape)}")
         self.shape = shape
 
-
-_fresh_ids = itertools.count(1)
+    def __reduce__(self) -> tuple[type[RunNotModelled], tuple[Shape]]:
+        # An exception is pickled and copied by its `args`, here the message: rebuilt from the shape instead.
+        return (type(self), (self.shape,))
 
 
 def normalize(value: PolyForm | int | AnyDim) -> Dim:
@@ -173,16 +178,18 @@ def sym(name: str) -> Dim:
     """A named size: one non-negative integer, the same wherever the name appears.
 
     Args:
-        name: The name. Any non-empty text without spaces; a dotted name
-            (`pkg.mod.N`) is fine. It is read in Unicode's NFKC form, as
-            Python and `parse` read a name: the micro sign `µ` is the Greek
-            letter `μ`.
+        name: The name. Python identifiers that are not keywords, joined by
+            dots (such as `"n"` or `"pkg.mod.N"`). It is read in Unicode's
+            NFKC form, as Python and `parse` read a name: the micro sign
+            `µ` is the Greek letter `μ`.
 
     Returns:
         The size `name`.
 
     Raises:
-        ValueError: When the name is empty or holds whitespace.
+        ValueError: When the name is not dot-separated non-keyword Python
+            identifiers (for example, empty, with whitespace, a keyword,
+            a digit, or `#`).
         TypeError: When the name is not text.
     """
     if type(name) is not str:
@@ -214,6 +221,12 @@ def fresh(label: str = "d") -> Dim:
     a mask selects: it equals itself and is not known to equal anything
     else.
 
+    The numbers count from the start of the process. In another process,
+    where a pickle or a worker takes it, the name is `label#1.` and 16 hex
+    digits that stand for the process that made it, so it is never one of
+    that process's own; back in this one it is `label#1` again. The child of
+    a fork has the names made before the fork, and makes its own after it.
+
     Args:
         label: A prefix for the generated name, to make it readable.
 
@@ -226,7 +239,7 @@ def fresh(label: str = "d") -> Dim:
         label = unicodedata.normalize("NFKC", label)
     if not _readable(label):
         raise ValueError(f"not a size label: {label!r}")
-    return forms.atom(f"{label}#{next(_fresh_ids)}")
+    return forms.atom(forms.fresh_name(label))
 
 
 def dim(value: DimLike) -> Dim:
@@ -398,8 +411,10 @@ def run_at(value: Shape) -> int | None:
         The index of the run among the entries, or None for a shape
         without one.
     """
-    kinds = list(map(type, value))
-    return kinds.index(Run) if Run in kinds else None
+    for index, item in enumerate(value):
+        if isinstance(item, Run):
+            return index
+    return None
 
 
 def any_run(shapes: Iterable[Shape]) -> bool:
@@ -411,7 +426,7 @@ def any_run(shapes: Iterable[Shape]) -> bool:
     Returns:
         True when one of them holds a run.
     """
-    return Run in map(type, itertools.chain.from_iterable(shapes))
+    return any(isinstance(item, Run) for shape in shapes for item in shape)
 
 
 def run_names(value: Shape) -> tuple[str, ...]:
@@ -650,7 +665,7 @@ def mul(a: DimLike, b: DimLike) -> Dim:
     return normalize(forms.mul(_poly(x), y))
 
 
-def prod(dims: Iterable[DimLike]) -> Dim:
+def prod(dims: Iterable[DimLike | Run]) -> Dim:
     """The product of sizes: the number of elements of a shape.
 
     Args:
@@ -662,11 +677,11 @@ def prod(dims: Iterable[DimLike]) -> Dim:
     """
     out: Dim = 1
     for d in dims:
-        out = mul(out, d)
+        out = mul(out, d)  # type: ignore[arg-type]
     return out
 
 
-def floordiv(a: DimLike, b: int) -> Dim:
+def floordiv(a: DimLike, b: _AxisInt) -> Dim:
     """A size divided by a positive integer, rounded down.
 
     Args:
@@ -749,25 +764,6 @@ def _read(value: DimLike | int) -> Dim | int:
     return dim_or_int(value)
 
 
-def _has_floor(form: PolyForm) -> bool:
-    return any(isinstance(a, forms.Floor) for mono, _ in form.terms for a in mono)
-
-
-def _needs_smt(expr: Dim | int, known: Facts | None, *, check_frobenius: bool = False) -> bool:
-    if not isinstance(expr, PolyForm):
-        return False
-    for mono, _ in expr.terms:
-        if len(mono) > 1 or any(isinstance(a, forms.Floor) for a in mono):
-            return True
-    if known is not None and known._complex_names and any(n in known._complex_names for n in forms.names(expr)):
-        return True
-    if check_frobenius:
-        from . import _smt
-
-        return _smt.frobenius_candidate(expr)
-    return False
-
-
 def equal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
     """Whether two sizes are equal for every assignment of their names.
 
@@ -792,9 +788,7 @@ def equal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
         return True
     diff = _difference(a, b)
     if known is None:
-        if isinstance(diff, PolyForm) and _has_floor(diff):
-            from . import _smt
-
+        if isinstance(diff, PolyForm) and forms.has_floor(diff):
             return _smt.prove_poly((), diff, "==", 0) is True
         return False
     if known.bounds(diff) == (0, 0):
@@ -804,10 +798,8 @@ def equal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
     low, high = known.bounds(a)
     if low is not None and low == high and known.bounds(b) == (low, high):
         return True
-    if _needs_smt(diff, known):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated, diff, "==", 0) is True
+    if _smt.needs_smt(diff, known):
+        return _points.prove_poly(known, diff, "==", 0) is True
     return False
 
 
@@ -853,7 +845,10 @@ def unequal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
     if forms.provably_ne(a, b):
         return True
     if known is None:
-        return False
+        diff = _difference(a, b)
+        if not _smt.needs_smt(diff, None, check_frobenius=True):
+            return False
+        return _smt.prove_poly((), diff, "!=", 0) is True
     if known._fixed:
         sa, sb = known.simplify(a), known.simplify(b)
         if isinstance(sa, int):
@@ -888,14 +883,12 @@ def unequal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
         high_b is not None and low_a is not None and high_b < low_a
     ):
         return True
-    if _needs_smt(diff, known, check_frobenius=True):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated, diff, "!=", 0) is True
+    if _smt.needs_smt(diff, known, check_frobenius=True):
+        return _points.prove_poly(known, diff, "!=", 0) is True
     return False
 
 
-def can_be(value: DimLike, target: int, facts: Facts | None = None) -> bool:
+def can_be(value: DimLike, target: _AxisInt, facts: Facts | None = None) -> bool:
     """Whether a size may equal an integer for some assignment of its names.
 
     Args:
@@ -943,15 +936,13 @@ def can_be(value: DimLike, target: int, facts: Facts | None = None) -> bool:
             if step > 1 and (target - forms.constant(value)) % step != 0:
                 return False
     diff = _difference(value, target)
-    if _needs_smt(diff, known, check_frobenius=True):
-        from . import _smt
-
-        if _smt.prove_poly(known._stated if known is not None else (), diff, "!=", 0) is True:
+    if _smt.needs_smt(diff, known, check_frobenius=True):
+        if _points.prove_poly(known, diff, "!=", 0) is True:
             return False
     return True
 
 
-def at_least(value: DimLike, bound: int, facts: Facts | None = None) -> bool:
+def at_least(value: DimLike, bound: _AxisInt, facts: Facts | None = None) -> bool:
     """Whether a size is provably no smaller than an integer.
 
     Every size is at least 0. Beyond that, the proof is the form's own
@@ -983,14 +974,12 @@ def at_least(value: DimLike, bound: int, facts: Facts | None = None) -> bool:
     low = bounds(value, known)[0]
     if low is not None and low >= bound:
         return True
-    if _needs_smt(value, known):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated if known is not None else (), value, ">=", bound) is True
+    if _smt.needs_smt(value, known):
+        return _points.prove_poly(known, value, ">=", bound) is True
     return False
 
 
-def at_most(value: DimLike, bound: int, facts: Facts | None = None) -> bool:
+def at_most(value: DimLike, bound: _AxisInt, facts: Facts | None = None) -> bool:
     """Whether a size is provably no larger than an integer.
 
     Args:
@@ -1016,10 +1005,8 @@ def at_most(value: DimLike, bound: int, facts: Facts | None = None) -> bool:
     high = bounds(value, known)[1]
     if high is not None and high <= bound:
         return True
-    if _needs_smt(value, known):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated if known is not None else (), value, "<=", bound) is True
+    if _smt.needs_smt(value, known):
+        return _points.prove_poly(known, value, "<=", bound) is True
     return False
 
 
@@ -1062,10 +1049,8 @@ def never_negative(value: DimLike | int, facts: Facts | None = None) -> bool:
     low = bounds(value, known)[0]
     if (low is not None and low >= 0) or _never_negative_shifted(value, known):
         return True
-    if _needs_smt(value, known):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated if known is not None else (), value, ">=", 0) is True
+    if _smt.needs_smt(value, known):
+        return _points.prove_poly(known, value, ">=", 0) is True
     return False
 
 
@@ -1097,16 +1082,14 @@ def never_positive(value: DimLike | int, facts: Facts | None = None) -> bool:
     high = bounds(value, known)[1]
     if (high is not None and high <= 0) or _never_negative_shifted(forms.neg(value), known):
         return True
-    if _needs_smt(value, known):
-        from . import _smt
-
-        return _smt.prove_poly(known._stated if known is not None else (), value, "<=", 0) is True
+    if _smt.needs_smt(value, known):
+        return _points.prove_poly(known, value, "<=", 0) is True
     return False
 
 
 def _never_negative_shifted(value: PolyForm, known: Facts | None) -> bool:
     """Whether a form is at least 0 with each name written as its least size under the facts plus a new name."""
-    if known is None or any(isinstance(a, forms.Floor) for m, _ in value.terms for a in m):
+    if known is None or forms.has_floor(value):
         return False
     moved = forms.shifted(value, {x: low for x in forms.names(value) if (low := known.low(forms.atom(x)))})
     least = None if moved is None else forms.lower_bound(moved)
@@ -1184,7 +1167,7 @@ def _integers(sizes: Mapping[str, int] | Mapping[DimLike, int]) -> Mapping[str, 
     if not isinstance(sizes, Mapping):
         raise TypeError(f"the sizes are a mapping from names to integers, not {type(sizes).__name__}")
     for name, size in sizes.items():
-        if type(size) is not int or size < 0 or type(name) is not str or not name.isascii():
+        if type(size) is not int or size < 0 or type(name) is not str or not name.isascii() or "#" in name:
             break
     else:
         return cast("Mapping[str, int]", sizes)
@@ -1205,7 +1188,8 @@ def _integers(sizes: Mapping[str, int] | Mapping[DimLike, int]) -> Mapping[str, 
 def _size_name(name: object) -> str:
     """The name a size is given for: text, as `sym` reads it, or the size of one name."""
     if isinstance(name, str):
-        return name if name.isascii() else unicodedata.normalize("NFKC", name)
+        # A worker that got our `k#1` gives it back in its text as `k#1.` and our tag.
+        return forms.imported(name if name.isascii() else unicodedata.normalize("NFKC", name))
     if isinstance(name, PolyForm):
         single = forms.as_name(name)
         if single is None:
@@ -1222,7 +1206,10 @@ def _substitute(value: Dim, sizes: Mapping[str, int]) -> Dim:
         if result < 0:
             raise ValueError(f"{fmt(value)} is negative for these sizes")
         return result
-    out = normalize(forms.substitute(value, sizes))
+    raw = forms.substitute_bounded(value, sizes)
+    if raw is None:
+        return ANY
+    out = normalize(raw)
     if (isinstance(out, int) and out < 0) or (isinstance(out, PolyForm) and forms.never_size(out)):
         raise ValueError(f"{fmt(value)} is negative for these sizes, whatever the other names are")
     return out
@@ -1247,9 +1234,11 @@ def substitute_shape(
 
     Raises:
         ValueError: When the names given make a size negative, or never a
-            size whatever the names left are, or a size given is negative.
-        TypeError: When a size given is not an integer, or a name is not
-            text or a name's size.
+            size whatever the names left are, a size given is negative, or
+            two spellings of one run name are given two sizes.
+        TypeError: When a size given is not an integer, a name is not
+            text or a name's size, or `runs` is not a mapping from names
+            to sequences of sizes.
     """
     sizes = _integers(sizes)
     named = {} if runs is None else _run_sizes(runs)
@@ -1269,9 +1258,20 @@ _V = TypeVar("_V")
 
 def _run_sizes(runs: Mapping[str, _V]) -> Mapping[str, _V]:
     """The sizes of runs by name, each name read in NFKC form as `Run` reads it."""
+    if not isinstance(runs, Mapping):
+        raise TypeError(f"runs is a mapping from names to sizes, not {type(runs).__name__}")
+    for name, value in runs.items():
+        if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+            raise TypeError(f"the sizes of run {name!r} are a sequence, not {type(value).__name__}")
     if all(not isinstance(name, str) or name.isascii() for name in runs):
         return runs
-    return {unicodedata.normalize("NFKC", name) if isinstance(name, str) else name: v for name, v in runs.items()}
+    out: dict[str, _V] = {}
+    for name, value in runs.items():
+        key = unicodedata.normalize("NFKC", name) if isinstance(name, str) else name
+        if key in out and out[key] != value:
+            raise ValueError(f"run {key!r} is given two sizes: {out[key]!r} and {value!r}")
+        out[key] = value
+    return out
 
 
 def fmt(value: DimLike | Run, display: Callable[[str], str] | None = None) -> str:
@@ -1286,8 +1286,8 @@ def fmt(value: DimLike | Run, display: Callable[[str], str] | None = None) -> st
     Returns:
         The text. `parse` reads it back to the same size when every name
         is Python identifiers that are not keywords, joined by dots, and
-        `display` is None. `sym` takes other names, `if` or `k#1`, which
-        `parse` refuses; a name from `fresh` is deliberately one of them.
+        `display` is None. `sym` takes only those names; a name from
+        `fresh`, such as `k#1`, is deliberately one `parse` refuses.
 
     Raises:
         TypeError: When the value is not a size or a run. A bool is not

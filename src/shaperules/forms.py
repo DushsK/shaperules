@@ -27,10 +27,14 @@ does no coercion; `shaperules.dims` builds the friendlier `Dim` on top of it.
 from __future__ import annotations
 
 import ast
+import itertools
+import os
+import re
+import secrets
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
-from math import gcd, lcm
-from typing import NamedTuple, NoReturn, TypeAlias
+from math import gcd, inf, lcm
+from typing import Any, NamedTuple, NoReturn, TypeAlias, cast
 
 MAX_TERMS = 64
 """The most terms a size keeps. `shaperules.dims` reads a larger one as `ANY`."""
@@ -109,6 +113,9 @@ class PolyForm(NamedTuple):
 
     terms: tuple[tuple[Monomial, int], ...]
 
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        return pickled(PolyForm, (self.terms,), again=_in_order)
+
     # A form is a tuple, and a tuple's operators would act on it as one:
     # `n * 0` would be `()` and `n < m` would compare terms. A size has none.
 
@@ -172,7 +179,7 @@ def _poly_key(form: PolyForm) -> tuple[object, ...]:
 
 @lru_cache(maxsize=4096)
 def _mono_key(mono: Monomial) -> tuple[object, ...]:
-    if all(isinstance(a, str) for a in mono):
+    if not mono or type(mono[-1]) is str:
         return (-len(mono), tuple((0, a) for a in mono))
     return (-len(mono), tuple(_atom_key(a) for a in mono))
 
@@ -214,6 +221,18 @@ def atom(value: Atom) -> PolyForm:
         The form `value`.
     """
     return PolyForm((((value,), 1),))
+
+
+def monomial(atoms: Iterable[Atom]) -> PolyForm:
+    """The form of a product of atoms.
+
+    Args:
+        atoms: The atoms to multiply together.
+
+    Returns:
+        The canonical monomial form, or `const(1)` when empty.
+    """
+    return PolyForm(((_sorted_atoms(atoms), 1),))
 
 
 def add(a: PolyForm, b: PolyForm) -> PolyForm:
@@ -362,6 +381,177 @@ def as_linear(value: object) -> tuple[str, int, int] | None:
     if len(mono) != 1 or not isinstance(mono[0], str):
         return None
     return mono[0], a, constant(value)
+
+
+def _in_order(terms: tuple[tuple[Monomial, int], ...]) -> PolyForm:
+    """The form of terms whose names may have changed: its atoms and terms sorted anew. Its divisions are in order."""
+    out: dict[Monomial, int] = {}
+    for m, c in terms:
+        mono = _sorted_atoms(m)
+        out[mono] = out.get(mono, 0) + c
+    return _build(out)
+
+
+FRESH = re.compile(r"[^#]+#([0-9]{1,18})(?:\.([0-9a-f]{16}))?")
+"""A name `shaperules.dims.fresh` made: `label#number`, and the tag of the process that made it where that is another.
+
+The dot sorts before the digits, so the names of one process sort alike with
+their tags and without.
+"""
+
+
+class _Process:
+    """Where the fresh names of this process come from.
+
+    A name is a number that counts within the process, and its text is the
+    same in every process. So a pickle holds it with a tag, drawn at random
+    for each process. The child of a fork has the names its parent made
+    before, and they stay the parent's: `lineage` holds `(last number, tag)`
+    for each process this one was forked from, up to the fork, then its own.
+
+    No lock is needed, which a fork could leave locked: nothing here changes
+    but `numbers`, by one `next`, and `heirs`, by one `setdefault`.
+    """
+
+    def __init__(self, before: tuple[tuple[float, str], ...] = (), first: int = 1) -> None:
+        self.pid = os.getpid()
+        self.lineage = (*before, (inf, secrets.token_hex(8)))
+        self.numbers = itertools.count(first)
+        self.heirs: dict[int, _Process] = {}
+
+    def heir(self) -> _Process:
+        """The state of the child of a fork, asked for there. The numbers go on."""
+        first = next(self.numbers)
+        *before, (_, tag) = self.lineage
+        return _Process((*before, (first - 1, tag)), first)
+
+    def tag(self, number: int) -> str:
+        """The tag of the process that made the name of a number."""
+        return next(tag for last, tag in self.lineage if number <= last)
+
+
+_process = _Process()
+_forking = _process
+
+
+def _here() -> _Process:
+    """The state of this process, made anew where the process is the child of a fork.
+
+    The hooks below may not have run yet: another hook can ask before them,
+    and C code can fork without them. Two threads that ask at once get one
+    state.
+    """
+    global _process
+    here, pid = _process, os.getpid()
+    if here.pid != pid:
+        here = _process = here.heirs.setdefault(pid, here.heir())
+    return here
+
+
+def _before_fork() -> None:
+    global _forking
+    _forking = _here()
+
+
+def _after_fork() -> None:
+    # In a PID namespace of its own a child can have the process id of its parent, which `_here` takes for the parent.
+    global _process
+    if _process is _forking:
+        _process = _process.heir()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(before=_before_fork, after_in_child=_after_fork)
+
+
+def fresh_name(label: str) -> str:
+    """A name no other call returns in this process: `label#1`, `label#2`, and so on.
+
+    Args:
+        label: The text it starts with.
+
+    Returns:
+        The name.
+    """
+    return f"{label}#{next(_here().numbers)}"
+
+
+def exported(name: str) -> str:
+    """A name as a pickle holds it: a fresh name with the tag of the process that made it.
+
+    Args:
+        name: The name, as this process has it.
+
+    Returns:
+        `k#1.` and 16 hex digits for the fresh name `k#1` of this process,
+        or of one it was forked from. Any other name as it is, a fresh name
+        of another process among them, which has its tag.
+    """
+    found = FRESH.fullmatch(name) if "#" in name else None
+    return name if found is None or found[2] else f"{name}.{_here().tag(int(found[1]))}"
+
+
+def imported(name: str) -> str:
+    """A name read from a pickle, as this process has it: the inverse of `exported`.
+
+    Args:
+        name: The name, as `exported` gives it.
+
+    Returns:
+        `k#1` where the tag says that this process made the name, or one it
+        was forked from before the fork. Any other name as it is, so a fresh
+        name of another process keeps its tag and is no name of this one.
+    """
+    found = FRESH.fullmatch(name) if "#" in name else None
+    return name[:-17] if found is not None and found[2] == _here().tag(int(found[1])) else name
+
+
+def pickled(
+    build: Callable[..., Any], args: tuple[Any, ...], again: Callable[..., Any] | None = None
+) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+    """What `__reduce__` returns for an object that `build(*args)` makes, so that its fresh names keep their origin.
+
+    Every class that holds a name as text, not in a form, must pickle this
+    way.
+
+    Args:
+        build: Makes the object. A function or a class of a module.
+        args: What it is given. The names among them, in tuples and
+            frozensets and as the keys of dicts, are written by `exported`
+            and read by `imported`. Other objects pickle in their own way.
+        again: Called in place of `build` where there is a fresh name: the
+            names read back may sort in another order than those written.
+
+    Returns:
+        `(build, args)` where there is no fresh name, else the call that
+        reads the names first.
+    """
+    if not _has_fresh(args):
+        return build, args
+    return _unpickled, (again or build, _renamed(args, exported))
+
+
+def _unpickled(build: Callable[..., Any], args: tuple[Any, ...]) -> Any:
+    return build(*_renamed(args, imported))
+
+
+def _has_fresh(value: object) -> bool:
+    if isinstance(value, str):
+        return "#" in value
+    # A form and a division are tuples too.
+    return isinstance(value, (tuple, frozenset, dict)) and any(map(_has_fresh, value))
+
+
+def _renamed(value: Any, rename: Callable[[str], str]) -> Any:
+    """A value with each name in it renamed. The names inside a form are left: it pickles by itself."""
+    kind = type(value)
+    if kind is str:
+        return rename(value)
+    if kind is tuple or kind is frozenset:
+        return kind(_renamed(item, rename) for item in value)
+    if kind is dict:
+        return {rename(name): item for name, item in value.items()}
+    return value
 
 
 def floor_div(form: PolyForm, div: int) -> PolyForm:
@@ -563,9 +753,10 @@ def within(form: PolyForm, depth: int = MAX_DEPTH, atoms: int = MAX_ATOMS) -> bo
             left -= len(m)
             if left < 0:
                 return False
-            for a in m:
-                if isinstance(a, Floor) and (room == 0 or not walk(a.inner, room - 1)):
-                    return False
+            if m and type(m[-1]) is not str:
+                for a in m:
+                    if isinstance(a, Floor) and (room == 0 or not walk(a.inner, room - 1)):
+                        return False
         return True
 
     return walk(form, depth)
@@ -573,15 +764,32 @@ def within(form: PolyForm, depth: int = MAX_DEPTH, atoms: int = MAX_ATOMS) -> bo
 
 def _collect(form: PolyForm, found: set[str]) -> None:
     for m, _ in form.terms:
-        for a in m:
-            if isinstance(a, str):
-                found.add(a)
-            else:
-                _collect(a.inner, found)
+        if not m:
+            continue
+        if type(m[-1]) is str:
+            found.update(cast(tuple[str, ...], m))
+        else:
+            for a in m:
+                if isinstance(a, str):
+                    found.add(a)
+                else:
+                    _collect(a.inner, found)
 
 
 def _names_only(form: PolyForm) -> bool:
     return all(isinstance(a, str) for m, _ in form.terms for a in m)
+
+
+def has_floor(form: PolyForm) -> bool:
+    """Whether a form contains any `Floor` atom.
+
+    Args:
+        form: A canonical form.
+
+    Returns:
+        True when any term contains a `Floor` atom.
+    """
+    return not _names_only(form)
 
 
 def lower_bound(form: PolyForm) -> int | None:
@@ -857,6 +1065,93 @@ def evaluate(form: PolyForm, sizes: Mapping[str, int]) -> int:
     return total
 
 
+def _mul_bounded(a: PolyForm, b: PolyForm, max_terms: int) -> PolyForm | None:
+    """The product of two forms, returning None as soon as accumulated terms exceed `max_terms` or fail `within`."""
+    if not a.terms or not b.terms:
+        return ZERO
+    if len(a.terms) > max_terms or len(b.terms) > max_terms:
+        return None
+    plain = all(not m or type(m[-1]) is str for m, _ in a.terms) and all(
+        not m or type(m[-1]) is str for m, _ in b.terms
+    )
+    out: dict[Monomial, int] = {}
+    for ma, ca in a.terms:
+        for mb, cb in b.terms:
+            if not mb:
+                m = ma
+            elif not ma:
+                m = mb
+            elif plain:
+                m = tuple(sorted(ma + mb))
+            else:
+                m = _sorted_atoms(ma + mb)
+            total = out.get(m, 0) + ca * cb
+            if total == 0:
+                out.pop(m, None)
+            else:
+                if m not in out and len(out) >= max_terms:
+                    return None
+                out[m] = total
+    result = _build(out)
+    if len(result.terms) > max_terms or not within(result):
+        return None
+    return result
+
+
+def _pow(base: PolyForm, exp: int) -> PolyForm:
+    """`base` raised to a positive integer exponent, by repeated squaring."""
+    acc: PolyForm | None = None
+    cur = base
+    while exp:
+        if exp & 1:
+            acc = cur if acc is None else mul(acc, cur)
+        exp >>= 1
+        if exp:
+            cur = mul(cur, cur)
+    assert acc is not None
+    return acc
+
+
+def _pow_bounded(
+    base: PolyForm,
+    exp: int,
+    max_terms: int,
+    cache: dict[tuple[PolyForm, int], PolyForm | None],
+) -> PolyForm | None:
+    """`base` raised to a positive integer exponent within `max_terms` and `within`, caching powers."""
+    if exp == 1:
+        return base
+    key = (base, exp)
+    if key in cache:
+        return cache[key]
+    acc: PolyForm | None = None
+    cur: PolyForm | None = base
+    bit = 1
+    rem = exp
+    while rem:
+        if rem & 1:
+            assert cur is not None
+            acc = cur if acc is None else _mul_bounded(acc, cur, max_terms)
+            if acc is None:
+                cache[key] = None
+                return None
+        rem >>= 1
+        if rem:
+            sq_key = (base, bit << 1)
+            if sq_key in cache:
+                cur = cache[sq_key]
+            else:
+                assert cur is not None
+                cur = _mul_bounded(cur, cur, max_terms)
+                cache[sq_key] = cur
+            if cur is None:
+                cache[key] = None
+                return None
+            bit <<= 1
+    cache[key] = acc
+    return acc
+
+
 def substitute(form: PolyForm, values: Mapping[str, int | PolyForm]) -> PolyForm:
     """Replace names by integers or by forms, and bring the result to its spelling.
 
@@ -871,27 +1166,164 @@ def substitute(form: PolyForm, values: Mapping[str, int | PolyForm]) -> PolyForm
         return form
     out = ZERO
     for m, c in form.terms:
-        term = const(c)
+        coeff = c
+        single: list[Atom] = []
+        rest: list[tuple[PolyForm, int]] = []
+        counts: dict[Atom, int] = {}
         for a in m:
+            counts[a] = counts.get(a, 0) + 1
+        for a, k in counts.items():
             if isinstance(a, str):
                 given = values.get(a)
-                factor = atom(a) if given is None else const(given) if isinstance(given, int) else given
+                if given is None:
+                    single.extend((a,) * k)
+                    continue
+                if isinstance(given, int):
+                    if given == 0:
+                        coeff = 0
+                        break
+                    if given != 1:
+                        coeff *= given**k
+                    continue
+                factor = given
             else:
                 factor = floor_div(substitute(a.inner, values), a.div)
-            term = mul(term, factor)
+            if not factor.terms:
+                coeff = 0
+                break
+            if len(factor.terms) == 1:
+                fm, fc = factor.terms[0]
+                if fc != 1:
+                    coeff *= fc**k
+                single.extend(fm * k)
+            else:
+                rest.append((factor, k))
+        if coeff == 0:
+            continue
+        term = PolyForm(((_sorted_atoms(single), coeff),)) if single else const(coeff)
+        for factor, k in rest:
+            power = factor if k == 1 else _pow(factor, k)
+            term = mul(term, power)
         out = add(out, term)
     return out
 
 
+def substitute_bounded(
+    form: PolyForm,
+    values: Mapping[str, int | PolyForm],
+    *,
+    max_terms: int = MAX_TERMS,
+) -> PolyForm | None:
+    """Replace names by integers or by forms within `max_terms` terms and `within` limits.
+
+    Expands term by term and factor by factor (using binary exponentiation
+    with cached powers for repeated atoms), returning None as soon as a
+    substituted division, an intermediate product, or the running sum
+    exceeds `max_terms` terms or fails `within` (past `MAX_DEPTH` or
+    `MAX_ATOMS` atoms).
+
+    Args:
+        form: A canonical form.
+        values: An integer or a form for some of the names.
+        max_terms: The most terms allowed in any intermediate or final form.
+
+    Returns:
+        The canonical form, or None past `max_terms` terms or `MAX_ATOMS`
+        atoms (or `MAX_DEPTH`).
+    """
+    pow_cache: dict[tuple[PolyForm, int], PolyForm | None] = {}
+    floor_cache: dict[Floor, PolyForm] = {}
+
+    def _sub(part: PolyForm, room: int) -> PolyForm | None:
+        if not any(n in values for n in names(part)):
+            return part
+        out = ZERO
+        for m, c in part.terms:
+            coeff = c
+            single: list[Atom] = []
+            rest: list[tuple[PolyForm, int]] = []
+            counts: dict[Atom, int] = {}
+            for a in m:
+                counts[a] = counts.get(a, 0) + 1
+            for a, k in counts.items():
+                if isinstance(a, str):
+                    given = values.get(a)
+                    if given is None:
+                        if len(single) + k > MAX_ATOMS:
+                            return None
+                        single.extend((a,) * k)
+                        continue
+                    if isinstance(given, int):
+                        if given == 0:
+                            coeff = 0
+                            break
+                        if given != 1:
+                            coeff *= given**k
+                        continue
+                    factor = given
+                    if len(factor.terms) > max_terms or not within(factor, depth=room):
+                        return None
+                else:
+                    if room == 0:
+                        return None
+                    cached = floor_cache.get(a)
+                    if cached is not None:
+                        factor = cached
+                        if not within(factor, depth=room):
+                            return None
+                    else:
+                        inner = _sub(a.inner, room - 1)
+                        if inner is None:
+                            return None
+                        factor = atom(a) if inner is a.inner else floor_div(inner, a.div)
+                        if len(factor.terms) > max_terms or not within(factor, depth=room):
+                            return None
+                        floor_cache[a] = factor
+                if not factor.terms:
+                    coeff = 0
+                    break
+                if len(factor.terms) == 1:
+                    fm, fc = factor.terms[0]
+                    if len(single) + len(fm) * k > MAX_ATOMS:
+                        return None
+                    if fc != 1:
+                        coeff *= fc**k
+                    single.extend(fm * k)
+                else:
+                    rest.append((factor, k))
+            if coeff == 0:
+                continue
+            term: PolyForm | None = PolyForm(((_sorted_atoms(single), coeff),)) if single else const(coeff)
+            assert term is not None
+            if len(term.terms) > max_terms or not within(term, depth=room):
+                return None
+            for factor, k in rest:
+                power = _pow_bounded(factor, k, max_terms, pow_cache)
+                if power is None:
+                    return None
+                term = _mul_bounded(term, power, max_terms)
+                if term is None:
+                    return None
+            out = add(out, term)
+            if len(out.terms) > max_terms or not within(out, depth=room):
+                return None
+        return out
+
+    return _sub(form, MAX_DEPTH)
+
+
 def shifted(form: PolyForm, by: Mapping[str, int]) -> PolyForm | None:
-    """The form with each name `x` of `by` written as `x + by[x]`, when that holds at most `MAX_TERMS` terms.
+    """The form with each name `x` of `by` written as `x + by[x]`, within `MAX_TERMS` terms and `MAX_ATOMS` atoms.
 
     A term of `d` names so written becomes `2**d` terms: `n*m` by 2 each
-    is `m*n + 2*m + 2*n + 4`. Written out, the shift of a product of many
-    names would take a time that doubles with each name, only to be read
-    as `ANY` by `shaperules.dims`. So the form is written term by term, and
-    each term factor by factor, and this gives up as soon as a term, or the
-    sum so far, holds more than `MAX_TERMS` terms.
+    is `m*n + 2*m + 2*n + 4`. A nested division can also multiply its
+    atoms at each level even when the outer form keeps few terms. Written
+    out, such a shift would take a time that grows exponentially, only to
+    be read as `ANY` by `shaperules.dims`. So the form is written term by
+    term, and each term factor by factor, and this gives up as soon as a
+    shifted division, a term, or the sum so far holds more than
+    `MAX_TERMS` terms or fails `within` (past `MAX_DEPTH` or `MAX_ATOMS`
+    atoms).
 
     Shifted by integers above 0, every factor of a term has positive
     coefficients, and a term never loses a term as it is written: one past
@@ -905,7 +1337,8 @@ def shifted(form: PolyForm, by: Mapping[str, int]) -> PolyForm | None:
             divisions too.
 
     Returns:
-        The canonical form, or None past `MAX_TERMS` terms.
+        The canonical form, or None past `MAX_TERMS` terms or `MAX_ATOMS`
+        atoms (or `MAX_DEPTH`).
     """
     if not any(n in by for n in names(form)):
         return form
@@ -918,14 +1351,16 @@ def shifted(form: PolyForm, by: Mapping[str, int]) -> PolyForm | None:
                 factor = add(atom(a), const(step)) if step else atom(a)
             else:
                 inner = shifted(a.inner, by)
-                if inner is None:
+                if inner is None or not within(inner):
                     return None
                 factor = atom(a) if inner is a.inner else floor_div(inner, a.div)
+                if not within(factor):
+                    return None
             term = mul(term, factor)
-            if len(term.terms) > MAX_TERMS:
+            if len(term.terms) > MAX_TERMS or not within(term):
                 return None
         out = add(out, term)
-        if len(out.terms) > MAX_TERMS:
+        if len(out.terms) > MAX_TERMS or not within(out):
             return None
     return out
 
@@ -982,6 +1417,10 @@ def from_repr(text: str | ast.AST) -> PolyForm:
     strings and tuples are accepted, so the text is never evaluated as
     code. The spellings of the forms before 0.6.0 (`LinForm`, `MonoForm`
     and `DivForm`) are read too, and give the same size.
+
+    A name `shaperules.dims.fresh` made is `k#1` in the `repr`, with no
+    word of the process that made it: read in another process, it is that
+    process's `k#1`. A pickle keeps the two apart.
 
     Args:
         text: The `repr` of a form, or its parsed expression.
@@ -1058,7 +1497,7 @@ def _read(node: ast.AST) -> PolyForm:
 
 def _read_atom(node: ast.AST) -> PolyForm:
     if type(node) is ast.Constant:
-        return atom(_str(node))
+        return atom(imported(_str(node)))
     kind, kw = _call(node)
     if kind != "Floor" or set(kw) != {"inner", "div"}:
         raise ValueError("not an atom")

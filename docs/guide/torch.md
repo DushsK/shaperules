@@ -99,7 +99,7 @@ Known(value=(2, 3))
 
 ### Reductions
 
-- **One axis, not a tuple**, for `max`, `min`, `prod`, `median`, the quantile family, `argmax` and `argmin`. `max`, `min`, `median` and `prod` take `keepdims` only beside an axis, and `count_nonzero` takes no `keepdims`: `keepdims=True` answers `Unknown`.
+- **One axis, not a tuple**, for `max`, `min`, `prod`, `median`, the quantile family, `argmax` and `argmin`. `max`, `min`, `median` and `prod` take `keepdims` only beside an axis, and `count_nonzero` takes no `keepdims`: `keepdims=True` answers `Unknown`. For `sum` and `mean`, the answer with `axis=None` and `keepdims=True` applies only when `dim=None` is written out: `torch.sum(x, keepdim=True)` and `torch.mean(x, keepdim=True)` raise `TypeError` without it, while `std`, `var`, `amax`, `amin`, `argmax`, `argmin`, `all`, `any`, `nansum` and `nanmean` accept `keepdim=True` alone.
 - **`axis=()`** is every axis for `sum`, `mean`, `std`, `var` and a few more, and no axis for `any` and `all`; the reductions of one axis refuse it.
 - **Empty input.** `median` refuses an empty axis given, and the quantile family an empty tensor over any axis.
 - **The nameless `reduce`** answers `Unknown` where the reductions differ: a tuple of axes, `axis=()`, and `keepdims=True`, which `count_nonzero` does not take. Ask `reduce_shape` by name.
@@ -122,7 +122,7 @@ the reductions of torch differ for a tuple of axes, which some take and some ref
 
 - **Products.** `dot` and `outer` take vectors only; `tensordot` refuses a negative count of axes, and takes `axes` as an int or a pair of sequences; `vecdot` broadcasts its operands first.
 - **`clip`** needs a bound, and **`expand_dims`** takes one axis.
-- **`pad`** pads every axis only in mode `"constant"`, and a negative width crops.
+- **`pad`** pads every axis only in mode `"constant"`. Modes `"reflect"`, `"edge"` (torch's `replicate`) and `"wrap"` (`circular`) pad the last axes of a batch: the last three at most of an array of two to five axes, and never the first. Write a width of 0 for each axis before them, which stands for the short list `F.pad` takes. Any other call in these modes is refused, as is every other mode. Each width must be less than the axis for `"reflect"`, and at most the axis for `"wrap"`. `"reflect"` and `"edge"` refuse an empty axis, but for the first of three axes or more where axis 1 is not padded. A negative width crops in all four modes. Where `"wrap"` crops one side of an axis and pads the other by more than what is left, the answer is `Unknown`. torch has these three modes for most element types only, and refuses `bool` in `"reflect"` and `"edge"`: a shape rule does not read the element type.
 - **`diff`** needs a tensor with an axis, and takes `prepend` and `append` only with the tensor's axes.
 - **`searchsorted`** takes a batch of sorted arrays.
 - **Shapes asked for.** `tile`, `reshape` and `broadcast_to` take a shape as a sequence, never one integer, and `-1` in `broadcast_to`'s target keeps the tensor's size at that axis, as `expand` does.
@@ -136,6 +136,14 @@ Known(value=(2,))
 'clip-bounds'
 >>> torch.pad((5,), -1)
 Known(value=(3,))
+>>> images = ("b", 3, "h", "w")
+>>> widths = ((0, 0), (0, 0), (1, 1), (1, 1))
+>>> sr.fmt_shape(torch.pad(images, widths, "edge", facts=sr.Facts().at_least("h", 1).at_least("w", 1)).value)
+'(b, 3, h+2, w+2)'
+>>> torch.pad(images, widths, "reflect").reason
+"pad: mode 'reflect' refuses the widths (1, 1) of axis 2, of size h, unless the axis is at least 2 long"
+>>> torch.pad((2, 3, 8, 8), 1, "reflect").refusal.kind
+'pad-mode'
 >>> torch.searchsorted((2, 5), (2, 3))
 Known(value=(2, 3))
 >>> torch.tile((3,), 2).refusal.kind
@@ -187,7 +195,7 @@ Known(value='uint16')
 
 **Products.** `product_dtype` has no ranks either, and torch's tables ask the products of vectors, and each pair they refuse as two matrices too. `matmul` and `inner` of two tensors of one `float8` type, other than `float8_e8m0fnu`, raise `NotImplementedError` for two vectors and answer for two matrices, so the answer is `Unknown`. `inner` answers where an operand has two axes or more. `matmul` answers only where the second operand has two axes and the first one or two: `(2,) @ (2, 2)` and `(2, 2) @ (2, 2)` answer, and `(2, 2) @ (2,)` and a batch of three axes raise.
 
-**Sizes.** The tables ask each cell at two sizes, `(1,)` and `(3,)`. Where torch refuses at one and answers at the other the cell is `~` and the answer `Unknown`, and the reason says so: torch multiplies two `float8_e4m3fn` tensors of shape `(3,)` and refuses two of shape `(1,)`.
+**Sizes.** In the tables built by `library_cell`, a cell refused at shape `(1,)` is asked again at `(3,)`, and where torch refuses at one and answers at the other the cell is `~` and the answer `Unknown`, and the reason says so: torch multiplies two `float8_e4m3fn` tensors of shape `(3,)` and refuses two of shape `(1,)`. Cells that succeed at `(1,)` and the Python-number value tables are asked at `(1,)` only. `bfloat16 ** 0j` succeeds at `()` and `(1,)` (`bcomplex32`) and raises `NotImplementedError` at `(3,)` and `(0,)`, so `torch.bugs` keeps `power` of `bfloat16` and `0j` and answers `Unknown` for both `ufunc_dtype` and `ufunc_dtypes`.
 
 ### Operators
 
@@ -245,7 +253,7 @@ A few calls answer `Unknown` for known sizes, by torch's own behaviour rather th
 - `concatenate` with `axis=None` and `count_nonzero` with `keepdims=True`, which have no counterpart in torch: `torch.cat` takes no `dim=None`, and `torch.count_nonzero` no `keepdim`.
 - `reduce_dtype` of `count_nonzero` of a `uint16`, `uint32`, `uint64` or `float8` tensor, which torch refuses with no axis and counts over one.
 
-`torch.bugs` is empty: no call is kept from its rule.
+`torch.bugs` holds `ufunc_dtype` and `ufunc_dtypes` for `power` of `bfloat16` and `0j`, which torch answers on one element only and refuses on 0 or 3 elements.
 
 ## Limits
 

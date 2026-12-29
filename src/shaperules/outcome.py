@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Generic, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, NoReturn, TypeAlias, TypeVar
 
 if TYPE_CHECKING:
     from .cases import Cases
@@ -57,7 +57,9 @@ class Refusal:
             `"join-mismatch"` and `"stack-mismatch"` it is the axis where
             the sizes disagree: counted from the end (-1 is the last) for
             the two that broadcast, an index into the shapes for the two
-            joins. For `"kth-out-of-bounds"` it is the axis as written, or
+            joins. It is None for those four where each axis fits on its own
+            and no sizes fit them all at once, as the message says. For
+            `"kth-out-of-bounds"` it is the axis as written, or
             None for `axis=None`. For `"index-mask-shape"` it is the axis
             the mask does not fit. For `"index-out-of-bounds"` it is the
             axis as the message counts it: from the front, or from the
@@ -68,7 +70,10 @@ class Refusal:
             named at the start of the message. A caller that writes its
             own message reads it here.
         sizes: The sizes that disagree, for a refusal about sizes that met
-            and never fit, else empty. For `"kth-out-of-bounds"` it is the
+            and never fit, else empty. For `"join-mismatch"` and
+            `"stack-mismatch"`, it is empty when no two sizes on that axis
+            disagree on their own and only three or more sizes together
+            conflict. For `"kth-out-of-bounds"` it is the
             size of the axis, or of the flattened array, and then the index
             of `kth` outside it, as written: the first, in the order
             written, that is outside it at every size the refusal covers.
@@ -106,9 +111,10 @@ class UnsupportedArgument(TypeError):
     """An argument given to a rule in a form shaperules does not support: a `TypeError`, not a `Refused`.
 
     Every rule checks each argument against the forms its kind takes, by
-    exact type, before it reads any of them: an axis is an `int`, a NumPy
-    integer or a 0-d integer array, a shape a tuple, a list or a text, and
-    so on (`docs/reference/arguments.md`). Any other form raises this,
+    exact type, before it reads any of them: an axis is an `int` or a
+    signed or small unsigned NumPy integer, a shape a tuple, a list or a
+    text, and so on (`docs/reference/arguments.md`). Any other form raises
+    this,
     whatever the library would do with it: the error is about the call to
     shaperules, not a claim that the library raises. The message names the
     rule, the argument, the forms it takes and the type given.
@@ -197,7 +203,7 @@ class Refused:
 
     refusal: Refusal
 
-    def unwrap(self) -> None:
+    def unwrap(self) -> NoReturn:
         """Raise the refusal.
 
         Raises:
@@ -270,9 +276,9 @@ class Unknown(Generic[T_co]):
             it (see `shaperules.cases`). None when the rule does not
             write them: outside the trial (`broadcast`, `index` with
             integers and slices, `squeeze`, `reshape`), or where a size
-            is `ANY` or a shape holds a run of axes. Written the first
-            time it is read, and left out of `==`, so an answer compares
-            as it did before cases were written.
+            is `ANY`, a shape holds a run of axes, or a layout has too
+            many. Written the first time it is read, and left out of `==`,
+            so an answer compares as it did before cases were written.
     """
 
     reason: str
@@ -281,8 +287,11 @@ class Unknown(Generic[T_co]):
     doubts: tuple[Doubt, ...] = field(default=(), repr=False)
     partial: tuple[Any, ...] | None = field(default=None, repr=False)
     # The cases, or what writes them on first read: most callers never read
-    # them, and writing them can cost far more than the rule itself.
-    _cases: Cases | Callable[[], Cases | None] | None = field(default=None, init=False, repr=False, compare=False)
+    # them, and writing them can cost far more than the rule itself. A text
+    # says why they could not be written, where that is not `reason`.
+    _cases: Cases | str | Callable[[], Cases | str | None] | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     @property
     def cases(self) -> Cases | None:
@@ -291,13 +300,13 @@ class Unknown(Generic[T_co]):
         if callable(held):
             held = held()
             object.__setattr__(self, "_cases", held)
-        return held
+        return None if isinstance(held, str) else held
 
     def __getstate__(self) -> list[Any]:
         # A pickle holds the cases, not the function that writes them.
-        return [self.reason, self.likely, self.doubts, self.partial, self.cases]
+        return [self.reason, self.likely, self.doubts, self.partial, self.cases or self._cases]
 
-    def unwrap(self) -> None:
+    def unwrap(self) -> NoReturn:
         """Raise, since nothing is proven.
 
         Raises:

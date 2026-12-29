@@ -182,6 +182,15 @@ def test_a_formula_that_fixes_no_name_is_unknown() -> None:
     assert answer.likely is None
 
 
+def test_a_monotone_cubic_is_matched_and_undecided_reason_is_accurate() -> None:
+    # Issue #375: strictly monotone univariate equations are solved; Z3 `unknown` is reported honestly.
+    assert sr.match_shapes({"x": ("n*n*n+n",)}, {"x": (1010,)}) == Known(Bindings({"n": 10}))
+    assert kind(sr.match_shapes({"x": ("n*n*n+n",)}, {"x": (1011,)})) == "match-size"
+    undecided = sr.match_shapes({"x": ("b*b - 3*c",)}, {"x": (2,)})
+    assert isinstance(undecided, Unknown)
+    assert undecided.reason == "could not decide whether the shapes fix b, c: x axis 0 is 2 = b*b-3*c"
+
+
 def test_a_formula_no_sizes_can_give_is_refused_at_once() -> None:
     answer = sr.match_shapes({"x": ("a + b + 2",)}, {"x": (1,)})
     assert isinstance(answer, Refused)
@@ -286,6 +295,15 @@ def test_known_known_runs_and_facts_are_checked() -> None:
         sr.match_shapes({"x": ("n",)}, {"x": (1,)}, known=[("n", 1)])  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         sr.match_shapes({"x": ("*B",)}, {"x": (1,)}, known_runs={"B": 1})  # type: ignore[dict-item]
+    for bad_val in ("23", b"23", bytearray(b"23"), {1: 2}):
+        with pytest.raises(TypeError):
+            sr.match_shapes({"x": ("*B",)}, {"x": (2, 3)}, known_runs={"B": bad_val})  # type: ignore[dict-item]
+    for bad_runs in ({"B": (2, 3), "\uff22": (4, 5)}, {"\uff22": (4, 5), "B": (2, 3)}):
+        with pytest.raises(ValueError, match="run 'B' is given two sizes"):
+            sr.match_shapes({"x": ("*B",)}, {"x": (2, 3)}, known_runs=bad_runs)
+    assert sr.match_shapes({"x": ("*B",)}, {"x": (2, 3)}, known_runs={"B": (2, 3), "\uff22": (2, 3)}) == Known(
+        Bindings(dims={}, runs={"B": (2, 3)})
+    )
     with pytest.raises(ValueError):
         sr.match_shapes({"x": ("*B",)}, {"x": (1,)}, known_runs={"*B": (1,)})
     with pytest.raises(TypeError):

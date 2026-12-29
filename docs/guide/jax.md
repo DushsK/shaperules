@@ -88,6 +88,8 @@ The answer is JAX's wherever the two differ. These are the main differences, eac
 
 - **An integer out of range is clamped.** `x[7]` of an array of 5 elements is its last element, where NumPy raises. It is refused only on an empty axis. Index arrays are clamped too, and on an empty axis refused only where the result holds an element.
 - **A list as the whole key is refused**, `x[[0, 1]]`, with `TypeError`. A list inside a tuple is an array of positions.
+- **In 32-bit mode, index arrays and `searchsorted` cannot index an axis of `2**31` or more elements.** When the indexed axis is proven at least `2**31` (or `2**63` in 64-bit mode), the rule refuses as `argument-overflow` (raising `Exception`, covering `OverflowError`); at `2**31 - 1`, and when a different axis is `2**31` (`(2**31, 4)[:, i]`), the answer stays `Known`. Named sizes are not bounded by default, so `searchsorted(("n",), (3,))` stays `Known` even though JAX raises for `n >= 2**31`.
+- **An integer index or slice bound past `int32` differs between eager and traced calls in 32-bit mode.** The `argument-overflow` refusal of `x[2**31]` is that of the eager call, which raises `OverflowError` while traced `jit` accepts it on an axis longer than `2**31` (and raises when the axis is shorter, such as `n = 5`). Conversely, a slice bound past `int32` (`x[2**31:]`) is `Known` for traced `jit`, while the eager call raises `OverflowError`.
 
 ```python
 >>> jax.index((5,), 7)
@@ -100,6 +102,14 @@ Known(value=())
 'TypeError'
 >>> jax.index((5, 4), ([0, 1], slice(None)))
 Known(value=(2, 4))
+>>> jax.index((2**31,), sr.IntArray((2,))).refusal.kind
+'argument-overflow'
+>>> jax.searchsorted((2**31,), (3,)).refusal.kind
+'argument-overflow'
+>>> jax.index((2**31 - 1,), sr.IntArray((2,)))
+Known(value=(2,))
+>>> sr.library("jax", x64=True).searchsorted((2**31,), (3,))
+Known(value=(3,))
 
 ```
 
@@ -107,7 +117,7 @@ Known(value=(2, 4))
 
 - **An axis of an array with no axes is refused in every function but `repeat`**, where NumPy takes axis 0 in `sum` and some others.
 - **Several axes are a tuple in every reduction.** JAX hashes the axes of `nansum`, `nanmean`, `nanmax`, `nanmin`, `nanprod`, `count_nonzero` and the quantile family, and a list has no hash. Under both NumPy and JAX, the axes of every reduction are `None`, an axis-range integer, or a `tuple` of them; a `list` raises `sr.UnsupportedArgument` ([Supported arguments](../reference/arguments.md#under-torch-and-jax)).
-- **The quantile family** (`quantile`, `percentile`, `median` and their `nan` forms) gives `(1,)` for `keepdims=True` on an array with no axes, and `median` refuses an empty axis. The nameless `reduce` answers `Unknown` there, with `()` as the likely reading: ask `reduce_shape` by name.
+- **The quantile family** (`quantile`, `percentile`, `median` and their `nan` forms) gives `(1,)` for `keepdims=True` on an array with no axes, and `median` refuses an empty axis. The nameless `reduce` answers `Unknown` there, with `()` as the likely reading: ask `reduce_shape` by name. A shape that is a run alone may have no axes, so with `axis=()` and `keepdims=True` the family and `reduce` answer `Unknown` for `("*B",)`, likely `(*B,)`, unless the facts give the run an axis: `Facts().rank_at_least("B", 1)`.
 - **`nanargmax` and `nanargmin` refuse a tuple of axes** with `TypeError` whatever the element type, as `argmax` does, where NumPy looks along the axes of a float array for NaN first and may raise `AxisError` there.
 - **`stack` checks the axis first**, and `average` answers where its result is empty, where NumPy raises `ZeroDivisionError`.
 
@@ -192,7 +202,7 @@ JAX's operators are its functions, and a 0-d array promotes as any array of its 
 ```python
 >>> jax.ufunc_dtype("power", "bool", 2, operator=True)
 Known(value='int32')
->>> sr.ufunc_dtype("power", "bool", 2, operator=True)
+>>> sr.ufunc_dtype("power", "bool", 2, operator=True).likely
 Known(value='int8')
 
 ```

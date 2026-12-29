@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pytest
 
 import shaperules as sr
@@ -26,6 +27,7 @@ from shaperules import _dialect
 from shaperules._libraries import NUMPY, generated, raises
 from shaperules._libraries.array_api_strict import ARRAY_API_STRICT
 from shaperules._libraries.records import Promotion
+from shaperules.chains import Chain, Ref, Step
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -109,7 +111,10 @@ def test_it_differs_from_numpy_where_it_was_measured_to() -> None:
     assert differing(NUMPY.axes, ARRAY_API_STRICT.axes) == {"squeeze_needs_an_axis"}
     assert differing(NUMPY.joins, ARRAY_API_STRICT.joins) == set()
     assert differing(NUMPY.products, ARRAY_API_STRICT.products) == {"outer_vectors_only", "vecdot_pads"}
-    assert differing(NUMPY.functions, ARRAY_API_STRICT.functions) == {"like_shape"}
+    assert differing(NUMPY.functions, ARRAY_API_STRICT.functions) == {
+        "int_as_shape", "like_shape", "repeat_python_count", "reshape_takes_list",
+    }
+    assert NUMPY.functions.int_as_shape - ARRAY_API_STRICT.functions.int_as_shape == {"reshape"}
     assert ARRAY_API_STRICT.arguments == NUMPY.arguments
 
 
@@ -219,6 +224,23 @@ MEASURED: list[tuple[str, tuple[Any, ...], dict[str, Any], str]] = [
     # squeeze with its axes named.
     ("squeeze", ((1, 2),), {}, "ValueError"),
     ("squeeze", ((1, 2), 0), {}, "(2,)"),
+    # reshape by a tuple only, NumPy integers in it too, where broadcast_to takes one size and a list (#353).
+    ("reshape", ((2, 3), -1), {}, "TypeError"),
+    ("reshape", ((2, 3), 6), {}, "TypeError"),
+    ("reshape", ((2, 3), np.int64(6)), {}, "TypeError"),
+    ("reshape", ((), []), {}, "TypeError"),
+    ("reshape", ((2, 3), [6]), {}, "TypeError"),
+    ("reshape", ((2, 3), [2, -1]), {}, "TypeError"),
+    ("reshape", ((2, 3), (-1,)), {}, "(6,)"),
+    ("reshape", ((2, 3), (np.int64(2), -1)), {}, "(2, 3)"),
+    ("broadcast_to", ((3,), 3), {}, "(3,)"),
+    ("broadcast_to", ((3,), [2, 3]), {}, "(2, 3)"),
+    # repeat by one Python int, whatever the axis.
+    ("repeat", ((2, 3), 2, 0), {}, "(4, 3)"),
+    ("repeat", ((2, 3), np.int64(2), 0), {}, "TypeError"),
+    ("repeat", ((2, 3), np.uint8(2)), {}, "TypeError"),
+    ("repeat", ((2, 3), 2, np.int64(0)), {}, "(4, 3)"),
+    ("tile", ((2, 3), (np.int64(2),)), {}, "(2, 6)"),
     # result_type needs an array or a type beside Python numbers, and promotes no integer with a float.
     ("result_type", (1, 2.0), {}, "ValueError"),
     ("result_type", ("int8", 1), {}, "int8"),
@@ -261,11 +283,73 @@ def test_a_shape_argument_of_zeros_like_has_no_counterpart() -> None:
     assert _strict().like((2, 3)) == sr.Known((2, 3))
 
 
+def test_a_step_with_a_shape_or_count_it_does_not_take_never_runs() -> None:
+    """`requires` never gives the guard `True` to a chain with such a step, which NumPy runs (#353)."""
+    strict = _strict()
+    for step in (Step("reshape", Ref("x"), -1), Step("reshape", Ref("x"), [-1]), Step("repeat", Ref("x"), np.int64(2))):
+        assert str(strict.requires(Chain({"x": ("n", "m")}, [step])).guard) == "False", step
+        assert str(sr.requires(Chain({"x": ("n", "m")}, [step])).guard) == "True", step
+    for step in (Step("reshape", Ref("x"), (-1,)), Step("repeat", Ref("x"), 2)):
+        assert str(strict.requires(Chain({"x": ("n", "m")}, [step])).guard) == "True", step
+    # Sizes that are names are refused by how they are written, not left open.
+    assert _kind(strict.reshape(("n",), "n")) == _kind(strict.reshape(("n",), ["n"])) == "shape-not-a-tuple"
+    assert strict.reshape(("n",), ("n",)) == strict.reshape(("n",), "n,") == sr.Known((sr.dim("n"),))
+    # Several counts stand for an array of them, and a count that is a name for a Python int.
+    assert strict.repeat((2, 3), [1, 2], 0) == sr.Known((3, 3))
+    assert strict.repeat(("n",), "k") == sr.repeat(("n",), "k")
+
+
 def test_vecdot_with_a_run_is_answered_where_the_axis_is_each_operands_own() -> None:
     strict = _strict()
     assert strict.vecdot(("*B", 3), (3,)) == sr.Known((sr.Run("B"),))
     assert isinstance(strict.vecdot(("*B", 3), (3,), axis=-2), sr.Unknown)
     assert _kind(strict.vecdot(("*B", 3), (3,), axis=0)) == "vecdot-axis"
+
+
+def test_index_with_a_run_refuses_keys_refused_at_every_length() -> None:
+    """Issue #332: `index-every-axis` reads `min_rank`, and `index-mask-alone` holds whenever every run has an axis."""
+    strict = _strict()
+    some = sr.Facts().rank_at_least("B", 1)
+    two = sr.Facts().rank_at_least("B", 2)
+    mask = sr.Mask((), 1)
+    # Keys naming fewer axes than `min_rank` are refused at every length allowed by the facts.
+    refused_cases: list[tuple[tuple[object, ...], object, sr.Facts | None, str, range]] = [
+        (("*B",), (), some, "index-every-axis", range(1, 4)),
+        ((2, "*B"), 0, some, "index-every-axis", range(1, 4)),
+        (("*B",), (0,), two, "index-every-axis", range(2, 4)),
+        (("k", "*C"), (..., mask), None, "index-mask-alone", range(0, 4)),
+        (("k", "*C"), (mask, ...), None, "index-mask-alone", range(0, 4)),
+        (("k", "*C"), (mask, 0), None, "index-mask-alone", range(0, 4)),
+        (("*B",), (..., mask), some, "index-mask-alone", range(1, 4)),
+    ]
+    for shape, key, facts, expected_kind, lengths in refused_cases:
+        answer = strict.index(shape, key, facts=facts)  # type: ignore[arg-type]
+        assert _kind(answer) == expected_kind, (shape, key, facts, answer)
+        for length in lengths:
+            concrete = tuple(
+                d
+                for entry in shape
+                for d in ((3,) * length if entry in ("*B", "*C") else (5 if entry == "k" else entry,))
+            )
+            assert _kind(strict.index(concrete, key)) == expected_kind, (shape, length, key)  # type: ignore[arg-type]
+    # Without facts (or when a short run leaves no axis for the mask), the answer stays `Unknown`.
+    for shape, key, facts, short in [
+        (("*B",), (), None, 0),
+        (("*B",), (..., mask), None, 0),
+        (("k", "*C"), (0, mask), None, 0),
+        (("*B",), (0, mask), some, 1),
+    ]:
+        answer = strict.index(shape, key, facts=facts)  # type: ignore[arg-type]
+        assert isinstance(answer, sr.Unknown), (shape, key, facts, answer)
+        # At the shortest allowed length, the key is accepted; at length 3, it is refused.
+        for length, expect_refused in ((short, False), (3, True)):
+            concrete = tuple(
+                d
+                for entry in shape
+                for d in ((3,) * length if entry in ("*B", "*C") else (5 if entry == "k" else entry,))
+            )
+            got = strict.index(concrete, key)  # type: ignore[arg-type]
+            assert isinstance(got, sr.Refused) is expect_refused, (shape, key, length, got)
 
 
 # --- the rules held -------------------------------------------------------------------
@@ -296,3 +380,80 @@ def test_it_is_public_as_measured() -> None:
     small = sr.library(NAME, max_axes=8)
     assert small is sr.library(NAME, max_axes=8) and small is not strict
     assert _kind(small.expand_dims((1,) * 8, 0)) == "too-many-axes"
+
+
+def test_it_takes_32_axes_an_operand_where_it_calls_broadcast_arrays() -> None:
+    """`broadcast_shapes`, `broadcast_arrays` and `vecdot` delegate to `np.broadcast_arrays` (32-axis operand cap)."""
+    assert dict(ARRAY_API_STRICT.operand_axes) == {"broadcast": 32, "broadcast_arrays": 32, "vecdot": 32}
+    w32, w33 = (1,) * 32, (1,) * 33
+    lib = sr.library(NAME, max_axes=64)
+    plain = sr.library(NAME)
+    # 33-axis calls refuse as `too-many-axes` with `RuntimeError`.
+    for answer in (
+        lib.broadcast(w33, w33),
+        lib.broadcast(w33, ()),
+        lib.broadcast((1,) * 32 + (2,), (3,)),
+        lib.broadcast_arrays(w33, w33),
+        lib.broadcast_arrays(w33, ()),
+        lib.broadcast_arrays((1,) * 32 + (2,), (3,)),
+        lib.vecdot(w33, w33),
+        lib.vecdot(w33, ()),
+        lib.vecdot((), w33),
+        lib.vecdot(w33, w33, -1),
+        lib.vecdot(a=w33, b=w33, axis=-2),
+        lib.vecdot(w33, b=w33, axis=-33),
+        lib.vecdot((2,) + w32, (3,) + w32),
+    ):
+        assert isinstance(answer, sr.Refused), answer
+        assert (answer.refusal.kind, answer.refusal.raises) == ("too-many-axes", "RuntimeError"), answer
+    # 32-axis calls succeed.
+    assert lib.broadcast(w32, w32) == sr.Known(w32)
+    assert lib.broadcast_arrays(w32, w32) == sr.Known(w32)
+    assert lib.vecdot(w32, w32) == sr.Known((1,) * 31)
+    assert lib.vecdot(w32, w32, axis=-32) == sr.Known((1,) * 31)
+    # `vecdot` checks `axis` and contracted sizes before `np.broadcast_arrays`.
+    core = lib.vecdot(w32 + (2,), w32 + (3,))
+    assert isinstance(core, sr.Refused) and (core.refusal.kind, core.refusal.raises) == ("vecdot-core", "ValueError")
+    core_scalar = lib.vecdot(w32 + (2,), ())
+    assert isinstance(core_scalar, sr.Refused)
+    assert (core_scalar.refusal.kind, core_scalar.refusal.raises) == ("vecdot-core", "ValueError")
+    bad_axis = lib.vecdot(w33, w33, axis=0)
+    assert isinstance(bad_axis, sr.Refused)
+    assert (bad_axis.refusal.kind, bad_axis.refusal.raises) == ("vecdot-axis", "ValueError")
+    oor_axis = lib.vecdot(w33, w33, axis=-34)
+    assert isinstance(oor_axis, sr.Refused) and oor_axis.refusal.kind == "axis-out-of-range"
+    # Symbolic contracted sizes and runs that leave `axis` open stay `Unknown` (not unsound `RuntimeError`).
+    assert isinstance(lib.vecdot(w32 + ("n",), w32 + (3,)), sr.Unknown)
+    assert isinstance(lib.vecdot(("*B",) + w33, w33, axis=-34), sr.Unknown)
+    # Operands past `max_axes` are left to the rule, and `max_axes=None` stays unchanged.
+    assert lib.vecdot((1,) * 65, (1,) * 65) == sr.Known((1,) * 64)
+    assert plain.broadcast(w33, w33) == sr.Known(w33)
+    assert plain.broadcast_arrays(w33, w33) == sr.Known(w33)
+    assert plain.vecdot(w33, w33) == sr.Known(w32)
+    # `max_axes` result refusals not from `operand_axes` still name `Exception`.
+    res = lib.expand_dims((1,) * 64, 0)
+    assert isinstance(res, sr.Refused) and (res.refusal.kind, res.refusal.raises) == ("too-many-axes", "Exception")
+
+
+def test_repeat_negative_count_intp_overflow() -> None:
+    """`array-api-strict` shares NumPy's signed 64-bit `size * count` wraparound in `repeat`."""
+    strict = sr.library(NAME)
+    intp = 2**63
+    for shape, repeats, axis in (
+        ((2,), -intp, None),
+        ((2,), -intp, 0),
+        ((2,), [-intp], 0),
+        ((4,), -(intp // 2), 0),
+        ((2,), -(intp // 2) - 1, 0),
+    ):
+        answer = strict.repeat(shape, repeats, axis)
+        assert isinstance(answer, sr.Unknown) and "overflows signed 64-bit intp" in answer.reason, (
+            shape, repeats, axis, answer
+        )
+    for shape, repeats, axis in (
+        ((2,), -(intp // 2), 0),
+        ((3,), -intp, 0),
+        ((1,), -intp, 0),
+    ):
+        assert _kind(strict.repeat(shape, repeats, axis)) == "negative-size"
+    assert strict.repeat((0,), -intp, 0) == sr.Known((0,))

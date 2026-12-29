@@ -9,19 +9,26 @@ array with an element, the stride of an axis longer than 1.
 """
 from __future__ import annotations
 
+import copy
+import pickle
+import threading
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
 import shaperules as sr
-from shaperules import ANY, Known, Refused, Unknown
+from shaperules import ANY, Known, Refused, Unknown, _smt
 from shaperules import layout as L
+from shaperules.facts import _given
 
 from .oracle import EXCEPTIONS, LARGE, assignments, at, satisfiable, seen, shapes
 from .test_facts import facts
 from .test_shape_rules import RUNS, keys
+from .test_smt import _condition_limits, _forget
 
 ITEM = np.dtype(np.int64).itemsize
 
@@ -586,6 +593,89 @@ def test_layout_cases_for_copy_and_contiguity() -> None:
         assert not lies_as(real, got.value, base, {"n": n})
 
 
+def z3_checks(monkeypatch: pytest.MonkeyPatch, call: Callable[[], Any]) -> tuple[int, Any]:
+    """How many checks a call makes of Z3 when nothing was asked before, and what it returns."""
+    _forget()
+    made: list[str] = []
+    check = _smt._check
+    with monkeypatch.context() as patched:
+        patched.setattr(_smt, "_check", lambda *args: made.append(check(*args)) or made[-1])
+        out = call()
+    return len(made), out
+
+
+def test_facts_do_not_make_a_reshape_write_its_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #322: a fact about another name made this call take 30 s."""
+    before = L.f_order(("w",) * 4)
+    plain, _ = z3_checks(monkeypatch, lambda: L.reshape(before, ("n",) * 4))
+    checks, answer = z3_checks(
+        monkeypatch, lambda: L.reshape(before, ("n",) * 4, facts=sr.Facts().at_least("other", 1))
+    )
+    assert isinstance(answer, Unknown) and callable(answer._cases) and checks <= plain + 5
+    checks, cases = z3_checks(monkeypatch, lambda: answer.cases)
+    # An open question makes six checks, one for each pass of the solver.
+    assert checks < 1000 and len(cases.expanded()) <= 5
+    # The work of one check is held too: the full limit made this read take 30 s.
+    limits, again = _condition_limits(
+        monkeypatch, lambda: L.reshape(before, ("n",) * 4, facts=sr.Facts().at_least("other", 1)).cases
+    )
+    assert again == cases and limits and max(limits) <= 2_000
+    for w in range(4):
+        for n in range(4):
+            arr = np.zeros((w,) * 4, order="F")
+            view = w == n and (w <= 1 or np.shares_memory(arr, arr.reshape((n,) * 4)))
+            assert cases.valid.holds({"w": w, "n": n, "other": 1}) == view
+
+
+def test_layout_cases_are_narrowed_by_the_facts_of_the_call() -> None:
+    """Issue #322: the cases are written when they are read, under the facts the call was given and no others."""
+    t = L.transpose(L.c_order(("n", "m"))).unwrap()
+    two, one = sr.Facts().at_least("n", 2), sr.Facts().at_least("n", 1).at_most("n", 1)
+
+    def ask() -> Unknown[Any]:
+        answer = L.reshape(t, (-1,), facts=two)
+        assert isinstance(answer, Unknown) and callable(answer._cases)
+        return answer
+
+    want = ask().cases
+    assert want is not None and str(want.valid) == "m <= 1"
+    assert _given(one, lambda: ask().cases) == want
+    answer = ask()
+    assert answer.cases is answer.cases
+    for made in (pickle.loads(pickle.dumps(ask())), copy.deepcopy(ask()), copy.copy(ask())):
+        assert made == answer and made.cases == want
+    read: list[Any] = []
+    shared = ask()
+    threads = [threading.Thread(target=lambda: read.append(shared.cases)) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert read == [want] * 4
+    # Facts that leave one case do not change the answer, only its cases.
+    settled = L.reshape(L.f_order((4, "a+1", "a")), ("4*a+4", "a"), facts=sr.Facts().at_least("a", 1))
+    assert isinstance(settled, Unknown) and settled.cases is not None
+    assert [(str(c.when), type(c.then)) for c in settled.cases.expanded()] == [("True", Refused)]
+
+
+@pytest.mark.parametrize("facts", [None, sr.Facts().at_least("n", 1)])
+def test_layout_cases_that_ran_out(monkeypatch: pytest.MonkeyPatch, facts: sr.Facts | None) -> None:
+    """Issue #323: an answer without cases keeps why, also when it is pickled or asked for again."""
+    names = tuple("abcdef")
+    checks, answer = z3_checks(
+        monkeypatch, lambda: L.reshape(L.f_order(names), (-1, 2), facts=facts)
+    )
+    assert isinstance(answer, Unknown) and "must divide by 2" in answer.reason
+    checks, cases = z3_checks(monkeypatch, lambda: answer.cases)
+    assert cases is None and answer._cases == "too many layout cases" and checks < 700
+    again = pickle.loads(pickle.dumps(answer))
+    assert again == answer and again.cases is None and again._cases == answer._cases
+    squeezed = L.squeeze(L.c_order(tuple("abcdefghi")), facts=facts)
+    assert isinstance(squeezed, Unknown) and squeezed.cases is None and squeezed._cases == "too many layout cases"
+    indexed = L.index(L.c_order(tuple("abcdefghi")), (slice(1, None),) * 9, facts=facts)
+    assert isinstance(indexed, Unknown) and indexed.cases is None and indexed._cases == "too many layout cases"
+
+
 @RUNS
 @given(shapes(min_rank=1, max_rank=3), st.lists(shuffles, max_size=2), reshapes)
 def test_layout_reshape_ravel_and_contiguity_cases_match_numpy(
@@ -673,3 +763,121 @@ def test_layout_index_cases_match_numpy(base: tuple[str, ...], key: Any) -> None
             assert got.value.shape == () and value(got.value.offset, sizes) in (None, int(real))
         else:
             assert not lies_as(real, got.value, owner, sizes)
+
+
+def test_contiguous_and_ravel_likely_match_single_case_331() -> None:
+    # Conflicting strides that no value fits (issue #331, item 7).
+    for strides in (("m", "m", 1), ("m", "m - 1", 1), ("m", "m + 1", 1)):
+        strided = L.Layout((2, 2, 2), strides)
+        contig = L.c_contiguous(strided)
+        assert isinstance(contig, Unknown)
+        assert [c.then for c in contig.cases.expanded()] == [Known(False)]  # type: ignore[union-attr]
+        assert contig.likely == Known(False)
+        raveled = L.ravel(strided)
+        assert isinstance(raveled, Unknown)
+        assert isinstance(raveled.likely, Known) and raveled.likely.value.view is False
+
+
+def test_layout_index_cases_bounded_324() -> None:
+    # Issue #324: 20 distinct sliced axes exceed the 256-case limit immediately instead of expanding 3**20 cases.
+    shape_20 = tuple(f"x{i}" for i in range(20))
+    key_20 = (slice(-5, -1),) * 20
+    for known in (None, sr.Facts().at_least("x0", 1)):
+        ans = L.index(L.c_order(shape_20), key_20, facts=known)
+        assert isinstance(ans, Unknown)
+        assert ans.cases is None
+
+    # Six equal axes have 3**6 choices but only 3 cases, which layout.index still returns.
+    ans_6 = L.index(L.c_order(("n",) * 6), (slice(-5, -1),) * 6)
+    assert isinstance(ans_6, Unknown) and ans_6.cases is not None
+    expanded = ans_6.cases.expanded()
+    assert len(expanded) == 3
+    assert [str(c.when) for c in expanded] == ["n >= 5", "n >= 1 and n <= 4", "n == 0"]
+    assert [L.text(c.then.value) for c in expanded] == [
+        "shape (4, 4, 4, 4, 4, 4), strides (n*n*n*n*n, n*n*n*n, n*n*n, n*n, n, 1), "
+        "offset n*n*n*n*n*n-4*n*n*n*n*n-4*n*n*n*n-4*n*n*n-4*n*n-4*n-5",
+        "shape (n-1, n-1, n-1, n-1, n-1, n-1), strides (n*n*n*n*n, n*n*n*n, n*n*n, n*n, n, 1), offset 0",
+        "shape (0, 0, 0, 0, 0, 0), strides (0, 0, 0, 0, 0, 1), offset 0",
+    ]
+
+
+def test_large_computed_shapes_in_layout_and_public_gate() -> None:
+    """Internally computed shapes >= 2**63 work through layout rules, while public constructors stay gated."""
+    big = 2**63
+    reshaped = L.reshape(L.c_order((2**62, 2)), (-1,)).unwrap()
+    assert reshaped.view is True and reshaped.layout.shape == (big,) and reshaped.layout.strides == (1,)
+
+    raveled = L.ravel(L.c_order((2**62, 2))).unwrap()
+    assert raveled.view is True and raveled.layout.shape == (big,) and raveled.layout.strides == (1,)
+
+    transposed = L.transpose(L.c_order((2, 2**62))).unwrap()
+    copied = L.reshape(transposed, (-1,)).unwrap()
+    assert copied.view is False and copied.layout.shape == (big,) and copied.layout.strides == (1,)
+    assert L.ravel(transposed).unwrap() == copied
+
+    # Follow-up layout calls on an internally computed layout with axis >= 2**63 work without gate failures.
+    lay = reshaped.layout
+    assert L.reshape(lay, (-1,)).unwrap().layout.shape == (big,)
+    assert L.ravel(lay).unwrap().layout.shape == (big,)
+    assert L.transpose(lay).unwrap().shape == (big,)
+    assert L.squeeze(lay).unwrap().shape == (big,)
+    assert L.index(lay, slice(None)).unwrap().shape == (big,)
+    assert L.reshape(lay, (2**62, 2)).unwrap().layout.shape == (2**62, 2)
+    in_place = L.in_place(lay, lay)
+    assert isinstance(in_place, Refused) and in_place.refusal.kind == "argument-overflow"
+
+    # Lazy .cases on wide layouts (reshape, ravel, squeeze, index) and _substitute pinning to 2**63 also work.
+    n = sr.dim("n")
+    wide_sym = L.Layout._from_parts((big, n), (n, 1), 0)
+    wide_t = L.transpose(wide_sym).unwrap()
+    assert (rs_cases := L.reshape(wide_t, (-1,)).cases) is not None and rs_cases.valid.holds({"n": 0})
+    assert (rv_cases := L.ravel(wide_t).cases) is not None and rv_cases.valid.holds({"n": 1})
+    assert L.squeeze(wide_sym).cases is not None
+    assert L.index(wide_sym, (slice(None), slice(-1, None))).cases is not None
+    assert L.c_order(("n",))._substitute({"n": big}) == L.Layout._from_parts((big,), (1,), 0)
+
+    # Caller-supplied public constructors and literal target shapes >= 2**63 remain strictly gated.
+    for call in (
+        lambda: L.Layout((big,), (1,)),
+        lambda: L.c_order((big,)),
+        lambda: L.f_order((big,)),
+        lambda: L.reshape(L.c_order((2**62, 2)), (big,)),
+    ):
+        with pytest.raises(sr.UnsupportedArgument):
+            call()
+
+
+def test_invalid_offset_names_offset_not_stride() -> None:
+    """`Layout`, `c_order`, and `f_order` blame `offset` rather than `stride` for an invalid offset."""
+    for bad in (object(), 1.5, True):
+        with pytest.raises(sr.UnsupportedArgument, match=r"Layout: offset must be") as info:
+            L.Layout((2, 3), (3, 1), offset=bad)  # type: ignore[arg-type]
+        assert info.value.argument == "offset"
+        assert info.value.rule == "Layout"
+    for name, fn in (("layout.c_order", L.c_order), ("layout.f_order", L.f_order)):
+        with pytest.raises(sr.UnsupportedArgument, match=rf"{name}: offset must be") as info:
+            fn((2, 3), offset=1.5)  # type: ignore[arg-type]
+        assert info.value.argument == "offset"
+        assert info.value.rule == name
+    with pytest.raises(sr.UnsupportedArgument, match=r"Layout: stride must be") as info:
+        L.Layout((2, 3), (1.5, 1))  # type: ignore[arg-type]
+    assert info.value.argument == "stride"
+
+
+def test_layout_squeeze_cases_report_failing_axis() -> None:
+    """`_layout_squeeze_cases` keeps a refusal per axis so each case reports the matching axis and message."""
+    lay = L.c_order(("m", "n"))
+    for axis in ((0, 1), (-2, -1)):
+        ans = L.squeeze(lay, axis=axis)
+        assert isinstance(ans, Unknown) and ans.cases is not None
+        for sizes in ({"m": 1, "n": 3}, {"m": 3, "n": 1}, {"m": 3, "n": 3}):
+            got = ans.cases.at(sizes)
+            expected = sr.squeeze(("m", "n"), axis=axis).cases.at(sizes)  # type: ignore[union-attr]
+            assert got == expected, (axis, sizes, got, expected)
+        both_one = ans.cases.at({"m": 1, "n": 1})
+        assert isinstance(both_one, Known) and both_one.value == L.Layout((), (), 0)
+    assert ans.cases.at({"m": 1, "n": 3}) == sr.Refused(
+        sr.Refusal("squeeze-size", "squeeze: axis 1 of (m, n) has size n, not 1", axis=1)
+    )
+
+

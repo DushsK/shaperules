@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import itertools
 import os
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -124,7 +125,7 @@ def _check_named_reduction(name: str, shape: tuple[str | int, ...], axis: object
         with pytest.raises(np.exceptions.AxisError):
             function(np.zeros((), np.int8), axis=axis, keepdims=keepdims)
         return
-    quirk = ("median", "quantile", "percentile", "nanquantile", "nanpercentile")
+    quirk = ("median", "quantile", "percentile")
     old_numpy = isinstance(answer, sr.Unknown) and "before NumPy 2.5" in answer.reason
     if name in quirk and isinstance(axis, tuple) and len(axis) != 1 and old_numpy:
         # NumPy 2.1 to 2.4 raise for these over several axes or none when
@@ -543,16 +544,25 @@ def reshape_targets(draw: st.DrawFn) -> tuple[str | int, ...]:
     return tuple(target)
 
 
+def _one_or_tuple(sizes: list[Any]) -> Any:
+    """One size alone as it is, and any other number of them as a tuple."""
+    return sizes[0] if len(sizes) == 1 else tuple(sizes)
+
+
 @RUNS
-@given(shapes(max_rank=3), reshape_targets())
-def test_reshape(shape: tuple[str, ...], target: tuple[str | int, ...]) -> None:
-    asked = [-1 if d == -1 else seen([d])[0] for d in target]
-    answer = sr.reshape(seen(shape), asked)
+@given(shapes(max_rank=3), reshape_targets(), st.sampled_from([tuple, list, _one_or_tuple]))
+@example(("2", "3"), (-1,), _one_or_tuple)  # array-api-strict takes only a tuple (#353)
+@example(("2", "3"), ("2", -1), list)
+def test_reshape(
+    shape: tuple[str, ...], target: tuple[str | int, ...], written: Callable[[list[Any]], Any]
+) -> None:
+    # The library is given the shape written as the rule is: a tuple, a list or one size.
+    answer = sr.reshape(seen(shape), written([-1 if d == -1 else seen([d])[0] for d in target]))
     named = [d for d in target if d != -1]
 
     def numpy_call(real: list[tuple[int, ...]]) -> object:
         rest = iter(real[1])
-        return xp.reshape(empty(real[0]), tuple(-1 if d == -1 else next(rest) for d in target))
+        return xp.reshape(empty(real[0]), written([-1 if d == -1 else next(rest) for d in target]))
 
     check(answer, [shape, tuple(named)], numpy_call)
 
@@ -732,13 +742,15 @@ def test_concatenate_names_the_axis_numpy_names_at_most_sizes() -> None:
 
 @numpy_only
 def test_tensordot_with_an_axis_named_twice_and_one_out_of_range() -> None:
-    # NumPy 2.5 refuses the axis named twice first and 2.1 indexes the shapes first, so the answer is likely the
-    # newest version's.
+    # NumPy always raises (ValueError on 2.5, IndexError or ValueError on 2.1), so report Exception.
     answer = sr.tensordot((2, 3), (2, 3), ([0, 0], [0, 5]))
-    assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Refused)
-    assert answer.likely.refusal.kind == "tensordot-axes"
+    assert isinstance(answer, sr.Refused)
+    assert (answer.refusal.kind, answer.refusal.raises) == ("tensordot-axes", "Exception")
     with pytest.raises((ValueError, IndexError)):
         np.tensordot(empty((2, 3)), empty((2, 3)), ([0, 0], [0, 5]))
+    plain = sr.tensordot((2, 3), (2, 3), ([0, 0], [0, 1]))
+    assert isinstance(plain, sr.Refused)
+    assert (plain.refusal.kind, plain.refusal.raises) == ("tensordot-axes", "ValueError")
 
 
 @numpy_only
@@ -968,15 +980,6 @@ tensordot_axes = st.one_of(
 def _check_tensordot(
     answer: sr.Outcome[sr.Shape], a: tuple[str | int, ...], b: tuple[str | int, ...], axes: object
 ) -> None:
-    if isinstance(answer, sr.Unknown) and "depends on the NumPy version" in answer.reason:
-        # A repeated axis and one out of range: NumPy 2.5 raises
-        # ValueError, older versions IndexError.
-        for sizes in assignments(a, b):
-            real_a, real_b = at(a, sizes), at(b, sizes)
-            if real_a is not None and real_b is not None:
-                with pytest.raises((ValueError, IndexError)):
-                    np.tensordot(empty(real_a), empty(real_b), axes)  # type: ignore[arg-type]
-        return
     check(answer, [a, b], lambda real: xp.tensordot(empty(real[0]), empty(real[1]), axes))  # type: ignore[arg-type]
 
 
@@ -1123,6 +1126,43 @@ def test_pad_of_known_sizes(shape: tuple[int, ...], pad_width: object, mode: str
     check(answer, [shape], lambda real: xp.pad(empty(real[0]), pad_width, mode=mode))  # type: ignore[call-overload]
 
 
+@st.composite
+def pads_of_the_last_axes(draw: st.DrawFn, sizes: st.SearchStrategy[Any]) -> list[tuple[Any, Any]]:
+    """Widths of two to five axes, most often 0 for the first of them, as a batch is padded."""
+    rank = draw(st.integers(2, 5))
+    first = draw(st.integers(0, rank))
+    return [(0, 0)] * first + [(draw(sizes), draw(sizes)) for _ in range(rank - first)]
+
+
+@pytest.mark.skipif(LIBRARY.startswith("jax"), reason="JAX pads every axis in every mode, which test_pad asks")
+@RUNS
+@given(st.data(), pads_of_the_last_axes(st.integers(-2, 3)), st.sampled_from(["edge", "reflect", "wrap"]))
+def test_pad_of_the_last_axes(data: st.DataObject, pad_width: list[tuple[int, int]], mode: str) -> None:
+    # torch's F.pad takes these modes for the last axes only, by a form of its own for each number of axes (#354).
+    rank = len(pad_width)
+    shape = data.draw(st.one_of(concrete_shapes(rank, rank), shapes(rank, rank)))
+    answer = sr.pad(seen(shape), pad_width, mode)
+    check(answer, [shape], lambda real: xp.pad(empty(real[0]), pad_width, mode=mode))  # type: ignore[call-overload]
+
+
+@pytest.mark.skipif(LIBRARY.startswith("jax"), reason="JAX pads every axis in every mode, which test_pad asks")
+@RUNS
+@given(
+    st.data(),
+    pads_of_the_last_axes(st.one_of(formulas(), st.integers(0, 2))),
+    st.sampled_from(["edge", "reflect", "wrap"]),
+)
+def test_pad_of_the_last_axes_by_sizes(data: st.DataObject, pad_width: list[tuple[Any, Any]], mode: str) -> None:
+    rank = len(pad_width)
+    shape = data.draw(shapes(rank, rank))
+    answer = sr.pad(seen(shape), _counts_seen(pad_width), mode)  # type: ignore[arg-type]
+    check(
+        answer,
+        [shape, _formulas_in(pad_width)],
+        lambda real: xp.pad(empty(real[0]), _counts_at(pad_width, real[1]), mode=mode),  # type: ignore[call-overload]
+    )
+
+
 optional_shapes = st.one_of(st.none(), shapes(max_rank=3))
 
 
@@ -1167,7 +1207,8 @@ def test_tile_of_known_sizes(shape: tuple[int, ...], repetitions: object) -> Non
     check(sr.tile(shape, repetitions), [shape], lambda real: xp.tile(empty(real[0]), repetitions))  # type: ignore[arg-type]
 
 
-counts = st.one_of(st.integers(-1, 3), st.lists(st.integers(-1, 3), max_size=4))
+# array-api-strict takes no NumPy integer as the one count (#353).
+counts = st.one_of(integers(-1, 3), st.lists(st.integers(-1, 3), max_size=4))
 
 
 @RUNS
@@ -1230,9 +1271,34 @@ def _tiled(shape: tuple[int, ...], repetitions: object) -> object:
 @given(shapes(max_rank=3), st.one_of(formulas(), st.lists(size_counts, max_size=4).map(tuple)))
 # An array empty at every size, -1 beside a size of 0 and k-1 beside k: NumPy only reshapes it, once likely refused.
 @example(("0", "k", "0"), ("0", -1, "k-1", 0))
+# Refused at every size on the fixed axis even though an earlier repetition may be negative (#312).
+@example(("k", "2"), ("n - 1", -1))
 def test_tile_by_sizes(shape: tuple[str, ...], repetitions: object) -> None:
     answer = sr.tile(seen(shape), _counts_seen(repetitions))  # type: ignore[arg-type]
     check(answer, [shape, _formulas_in(repetitions)], lambda real: _tiled(real[0], _counts_at(repetitions, real[1])))
+
+
+@numpy_only
+def test_tile_refused_at_every_size_with_symbolic_rep() -> None:
+    """Issue #312: when `full` stops at a symbolic repetition, compare `empty` with `answer`."""
+    from shaperules.chains import Chain, Ref, Step
+
+    for shape, repetitions in (
+        (("k", 2), ("n - 1", -1)),
+        (("k", 1), ("n - 1", -1)),
+        (("k", 2), ("1 - n", -1)),
+    ):
+        answer = sr.tile(shape, repetitions)
+        assert isinstance(answer, sr.Refused) and answer.refusal.kind == "negative-size", (shape, repetitions, answer)
+        for k in range(6):
+            for n in range(6):
+                with pytest.raises(ValueError):
+                    np.tile(np.zeros((k, shape[1])), (n - 1 if repetitions[0] == "n - 1" else 1 - n, -1))
+    needs = sr.requires(Chain({"x": ("k", 2)}, [Step("tile", Ref("x"), ("n - 1", -1))]))
+    assert needs.guard == sr.cases.FALSE and needs.complete
+    # Where the negative repetition is on the axis that may be empty, the two readings still differ.
+    kept_unknown = sr.tile(("k", 2), (-1, "n - 1"))
+    assert isinstance(kept_unknown, sr.Unknown)
 
 
 @RUNS
@@ -1260,6 +1326,9 @@ size_widths = st.one_of(
 
 @RUNS
 @given(shapes(max_rank=3), size_widths, st.sampled_from(["constant", "edge", "reflect", "wrap", "empty", "maximum"]))
+@example(("n", "3"), [(0, "k - 2"), (0, -1)], "constant")
+@example(("0",), "k", "edge")
+@example(("3",), "1 - k", "constant")
 def test_pad_by_sizes(shape: tuple[str, ...], pad_width: object, mode: str) -> None:
     answer = sr.pad(seen(shape), _counts_seen(pad_width), mode)  # type: ignore[arg-type]
     check(
@@ -1624,3 +1693,238 @@ def test_an_axis_of_any_integer_kind(kind: object) -> None:
     with pytest.raises(TypeError):
         sr.reduce((3, 4), True)
     assert sr.arg_reduce((3, 4), (0, 1)).refusal.kind == "axis-not-integer"  # type: ignore[union-attr]
+
+
+@numpy_only
+def test_nanquantile_nanpercentile_and_tensordot_are_not_unknown_by_version() -> None:
+    """Issue #313: `nanquantile`/`nanpercentile` with empty kept axis are `Known`, and `tensordot` is `Refused`."""
+    from shaperules.chains import Chain, Ref, Step
+
+    for name in ("nanquantile", "nanpercentile"):
+        assert sr.reduce_shape(name, (0, 3), axis=()) == sr.Known((0, 3))
+        assert sr.reduce_shape(name, (0, 3, 2), axis=(1, 2)) == sr.Known((0,))
+        needs = sr.requires(Chain({"x": (0, 3)}, [Step("reduce_shape", name, Ref("x"), ())]))
+        assert str(needs.guard) == "True" and needs.complete
+    refused = sr.tensordot((2,), (3,), ([0, 0], [0, -2]))
+    assert isinstance(refused, sr.Refused)
+    assert (refused.refusal.kind, refused.refusal.raises) == ("tensordot-axes", "Exception")
+    with pytest.raises((ValueError, IndexError)):
+        np.tensordot(np.zeros(2), np.zeros(3), ([0, 0], [0, -2]))
+    empty_td = sr.tensordot((), (), ([0, 0], [0, 0]))
+    assert isinstance(empty_td, sr.Refused)
+    assert (empty_td.refusal.kind, empty_td.refusal.raises) == ("tensordot-axes", "Exception")
+    with pytest.raises((ValueError, IndexError)):
+        np.tensordot(np.zeros(()), np.zeros(()), ([0, 0], [0, 0]))
+
+
+@numpy_only
+def test_likely_readings_with_runs_331() -> None:
+    # Joint checks still run on axes outside a run (issue #331, item 1).
+    for answer, kind in (
+        (sr.broadcast(("*B", "n", "n"), (2, 3)), "broadcast"),
+        (sr.broadcast(("n", "*B", "n"), (2, "*B", 3)), "broadcast"),
+        (sr.broadcast_to(("*B", "n", "n"), ("*B", 2, 3)), "broadcast-to"),
+        (sr.broadcast_to(("n", "*B", "n"), (2, "*B", 3)), "broadcast-to"),
+        (sr.broadcast_to(("n", "n"), ("*B", 2, 3)), "broadcast-to"),
+        (sr.matmul(("*B", "n", 4, "n"), (2, 3, 5)), "matmul-core"),
+        (sr.matmul(("n", "*B", 4, "n"), (2, "*B", 3, 5)), "matmul-core"),
+        (sr.vecdot(("*B", "n", "n"), (2, 3)), "vecdot-core"),
+        (sr.vecdot(("*B", "n", "n"), ("*B", 2, 3)), "vecdot-core"),
+    ):
+        assert isinstance(answer, sr.Unknown), answer
+        assert isinstance(answer.likely, sr.Refused), (answer, answer.likely)
+        assert answer.likely.refusal.kind == kind
+    # Refusal kinds passed to `_with_runs` (`vecdot-batch`, `matmul-batch`) must not reach Z3 as constraint kinds.
+    import shaperules
+
+    torch_vecdot = shaperules.library("torch").vecdot(("*B", "0", "0"), ("*B", "m-1"), axis=0)
+    assert isinstance(torch_vecdot, sr.Unknown)
+    assert isinstance(sr.matmul(("*B", "0", "0", 4, 3), ("*B", "m-1", 3, 5)), sr.Unknown)
+
+
+@numpy_only
+def test_negative_operand_size_in_joint_checks_331() -> None:
+    # Sizes with negative terms rule out or join constraints (issue #331, item 2).
+    assert isinstance(sr.matmul(("n-5", "n"), (3,)), sr.Refused)
+    assert isinstance(sr.dot(("n-5", "n"), (3,)), sr.Refused)
+    assert isinstance(sr.inner(("n-5", "n"), (3,)), sr.Refused)
+    assert isinstance(sr.tensordot(("n-5", "n"), (3,), ([1], [0])), sr.Refused)
+    assert isinstance(sr.tensordot(("n", "m", "n-m"), (3, 4), ([0, 1], [0, 1])), sr.Refused)
+    bcast = sr.broadcast(("n", "m", "n-m"), (3, 4, 1))
+    assert isinstance(bcast, sr.Unknown)
+    assert isinstance(bcast.likely, sr.Refused) and bcast.likely.refusal.kind == "broadcast"
+    # A run does not hide a negative operand size forced by core sizes.
+    assert isinstance(sr.dot(("*B", "n-5", "n"), (3,)), sr.Refused)
+    assert isinstance(sr.inner(("*B", "n-5", "n"), (3,)), sr.Refused)
+
+
+@numpy_only
+def test_slice_length_respects_facts_331() -> None:
+    # on_a_long_axis / bound_at respect active facts (issue #331, item 3).
+    low = sr.Facts().at_most("k", 1)
+    length = sr.slice_length(4, slice(sr.sym("n"), sr.sym("k")), facts=low)
+    assert isinstance(length, sr.Unknown) and length.likely == sr.Known(0)
+    assert sr.dims.bounds(length.likely.value, low) == (0, 0)
+    # Coupled facts where span <= 0 also clamp likely length to 0.
+    ordered = sr.Facts().at_most("k", "n").at_most("n", 3)
+    coupled = sr.slice_length(4, slice(sr.sym("n"), sr.sym("k")), facts=ordered)
+    assert coupled == sr.Known(0) or (isinstance(coupled, sr.Unknown) and coupled.likely == sr.Known(0))
+
+
+@numpy_only
+def test_index_array_empty_by_facts_331() -> None:
+    # An index array made empty by facts is never out of bounds (issue #331, item 4).
+    zero = sr.Facts().equal("n", 0)
+    n, m = sr.sym("n"), sr.sym("m")
+    assert sr.index((0, 0), sr.IntArray(("n",)), facts=zero) == sr.Known((n, 0))
+    assert sr.index((0, 3), sr.IntArray(("n",)), facts=zero) == sr.Known((n, 3))
+    assert sr.index((0, 0), sr.IntArray(("n", "m")), facts=zero) == sr.Known((n, m, 0))
+
+
+@numpy_only
+def test_partition_empty_when_large_331() -> None:
+    # partition / argpartition read empty-when-large arrays as likely valid (issue #331, item 5).
+    for answer in (
+        sr.partition(("2 - m",), 3),
+        sr.argpartition(("2 - m",), 3),
+        sr.partition(("n", "2 - m"), 2**63 - 1, axis=0),
+        sr.argpartition(("n", "2 - m"), 2**63 - 1, axis=0),
+    ):
+        assert isinstance(answer, sr.Unknown), answer
+        assert isinstance(answer.likely, sr.Known), answer
+    # When no axis is empty when large, the 2**63 branch stays likely refused.
+    huge = sr.partition(("n", "m"), 2**63 - 1, axis=0)
+    assert isinstance(huge, sr.Unknown) and isinstance(huge.likely, sr.Refused)
+    assert huge.likely.refusal.kind == "kth-out-of-bounds"
+
+
+@numpy_only
+def test_negative_when_large_counts_331() -> None:
+    # Counts negative wherever no name is 0 or 1 are likely refused (issue #331, item 6).
+    for answer, kind in (
+        (sr.like((3,), "1 - n"), "negative-size"),
+        (sr.tile((3,), "1 - n"), "negative-size"),
+        (sr.repeat((3,), "1 - n"), "negative-size"),
+        (sr.repeat((2,), [1, "1 - n"], axis=0), "negative-size"),
+        (sr.pad((3,), "1 - n"), "pad-width"),
+        (sr.broadcast_to((1,), ("1 - n",)), "broadcast-to-negative"),
+        (sr.squeeze(("n",), 0), "squeeze-size"),
+    ):
+        assert isinstance(answer, sr.Unknown), answer
+        assert isinstance(answer.likely, sr.Refused), (answer, answer.likely)
+        assert answer.likely.refusal.kind == kind
+    # A count such as `n - 1` stays likely the result shape.
+    for answer in (
+        sr.like((3,), "n - 1"),
+        sr.tile((3,), "n - 1"),
+        sr.repeat((3,), "n - 1"),
+        sr.broadcast_to((1,), ("n - 1",)),
+    ):
+        assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Known)
+    # On an axis empty when large, NumPy skips the negative count.
+    for answer in (sr.tile(("2 - m",), "1 - n"), sr.repeat(("2 - m",), "1 - n", axis=0)):
+        assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Known)
+
+
+@numpy_only
+def test_joint_conflict_sizes_on_one_axis_369() -> None:
+    # Issue #369: when only 3+ sizes together conflict on one axis, Refusal.sizes must be empty.
+    three = [("m+2", "k"), ("m*n", "k"), ("2*n+1", "k")]
+    for answer in (sr.concatenate(three, axis=1), sr.stack(three)):
+        assert isinstance(answer, sr.Refused)
+        assert answer.refusal.axis == 0
+        assert answer.refusal.sizes == ()
+    five = [("a", "k"), ("b", "k"), *three]
+    for answer in (sr.concatenate(five, axis=1), sr.stack(five)):
+        assert isinstance(answer, sr.Refused)
+        assert answer.refusal.axis == 0
+        assert answer.refusal.sizes == ()
+    # When a pair on that axis is individually unequal, sizes still holds that pair.
+    pair = sr.concatenate([("n", "k"), (2, "k"), (3, "k")], axis=1)
+    assert isinstance(pair, sr.Refused)
+    assert [sr.fmt(size) for size in pair.refusal.sizes] == ["2", "3"]
+    pair_stack = sr.stack([("n", "k"), (2, "k"), (3, "k")])
+    assert isinstance(pair_stack, sr.Refused)
+    assert [sr.fmt(size) for size in pair_stack.refusal.sizes] == ["2", "3"]
+
+
+@numpy_only
+@pytest.mark.parametrize("name", ["nanargmax", "nanargmin"])
+def test_nanargmax_nanargmin_ravel_axis_by_dtype(name: str) -> None:
+    ravel = -(2**31)
+    for empty_shape in ((0,), (2, 0)):
+        for kd in (False, True):
+            ans = sr.reduce_shape(name, empty_shape, ravel, keepdims=kd)
+            assert isinstance(ans, sr.Refused)
+            assert ans.refusal.kind == "reduce-empty" and ans.refusal.raises == "ValueError"
+    for shape, kd, likely in (
+        ((), False, ()),
+        ((), True, ()),
+        ((2, 3), False, ()),
+        ((2, 3), True, (1, 1)),
+        (("n", 3), False, ()),
+        (("n", 3), True, (1, 1)),
+        (("*B",), False, ()),
+    ):
+        ans = sr.reduce_shape(name, shape, ravel, keepdims=kd)
+        assert isinstance(ans, sr.Unknown) and ans.likely == sr.Known(likely), (name, shape, kd, ans)
+        assert sr.reduce_shape(name, shape, np.int32(ravel), keepdims=kd) == ans
+    # Proven empty via Facts still refuses with ValueError for every dtype.
+    empty_sym = sr.reduce_shape(name, ("n", 3), ravel, facts=sr.Facts().equal("n", 0))
+    assert isinstance(empty_sym, sr.Refused)
+    assert empty_sym.refusal.kind == "reduce-empty" and empty_sym.refusal.raises == "ValueError"
+
+
+@numpy_only
+def test_repeat_negative_count_intp_overflow() -> None:
+    """Signed 64-bit `size * count` overflow in `repeat` wraps negative counts to non-negative sizes."""
+    intp = 2**63
+    # Wrapped value >= 0: NumPy returns `(0,)` or fails allocation instead of raising `ValueError` for negative size.
+    for shape, repeats, axis in (
+        ((2,), -intp, None),
+        ((2,), -intp, 0),
+        ((2,), [-intp], 0),
+        ((2,), np.int64(-intp), 0),
+        ((4,), -intp, 0),
+        ((4,), -(intp // 2), 0),
+        ((2, 2), -(intp // 2), None),
+        ((2,), -(intp // 2) - 1, 0),
+        ((2,), [-(intp // 2) - 1], 0),
+        ((2, 3), -(intp // 2), 1),
+        ((5,), -(intp // 5) - 1, 0),
+    ):
+        answer = sr.repeat(shape, repeats, axis)
+        assert isinstance(answer, sr.Unknown) and "overflows signed 64-bit intp" in answer.reason, (
+            shape, repeats, axis, answer
+        )
+    # No overflow, or wrapped value still negative: stays Refused('negative-size').
+    for shape, repeats, axis in (
+        ((2,), -(intp // 2), 0),
+        ((2,), [-(intp // 2)], 0),
+        ((2, 2), -(intp // 2), 0),
+        ((3,), -intp, 0),
+        ((3,), [-intp], 0),
+        ((5,), -(intp // 2), 0),
+        ((1,), -intp, 0),
+    ):
+        answer = sr.repeat(shape, repeats, axis)
+        assert isinstance(answer, sr.Refused) and answer.refusal.kind == "negative-size", (
+            shape, repeats, axis, answer
+        )
+    # Empty axis stays Known.
+    assert sr.repeat((0,), -intp, 0) == sr.Known((0,))
+    assert sr.repeat((2, 0), -(intp // 2), 1) == sr.Known((2, 0))
+    # Symbolic and Facts-pinned cases.
+    assert isinstance(sr.repeat(("n",), -intp, 0), sr.Unknown)
+    assert isinstance(sr.repeat(("n",), -(intp // 2), 0), sr.Unknown)
+    assert isinstance(sr.repeat(("n",), -intp, 0, facts=sr.Facts().at_most("n", 1)), sr.Unknown)
+    assert sr.repeat(("n",), -intp, 0, facts=sr.Facts().equal("n", 3)).refusal.kind == "negative-size"  # type: ignore[union-attr]
+    assert isinstance(sr.repeat(("n",), -intp, 0, facts=sr.Facts().equal("n", 2)), sr.Unknown)
+    assert isinstance(sr.repeat((2,), f"k - {intp}", 0, facts=sr.Facts().equal("k", 0)), sr.Unknown)
+    assert sr.repeat((3,), f"k - {intp}", 0, facts=sr.Facts().equal("k", 0)).refusal.kind == "negative-size"  # type: ignore[union-attr]
+    assert isinstance(sr.repeat((2,), "1 - k", 0, facts=sr.Facts().at_least("k", intp // 2 + 2)), sr.Unknown)
+    # Bounded symbolic size where overflow is impossible keeps doubted_empty (likely Refused).
+    bounded = sr.repeat(("n",), -(intp // 2), 0, facts=sr.Facts().at_most("n", 2))
+    assert isinstance(bounded, sr.Unknown) and isinstance(bounded.likely, sr.Refused)
+    assert bounded.likely.refusal.kind == "negative-size"
+

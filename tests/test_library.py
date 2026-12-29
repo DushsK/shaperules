@@ -13,9 +13,11 @@ import importlib.util
 import pkgutil
 import re
 import sys
+import threading
 from collections.abc import Callable, Iterator
 from functools import partial
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, cast
 
 import numpy as np
@@ -956,9 +958,20 @@ def measured_joins() -> Joins:
         # No counterpart: Unknown, with no likely reading, before the operands are read.
         assert isinstance(flat, sr.Unknown) and flat.likely is None
         assert isinstance(sr.concatenate([(), (2, 3)], axis=None), sr.Unknown)
+    stacked = sr.stack([(2, 3), (2, 3)], None)  # type: ignore[arg-type]
+    if isinstance(stacked, sr.Known) and stacked == sr.stack([(2, 3), (2, 3)], 0):
+        stack_none_is_zero = True
+    else:
+        assert kind(stacked) == "axis-not-integer"
+        stack_none_is_zero = False
     assert kind(sr.vstack([(0,), (2, 3)])) == kind(sr.column_stack([(0,), (2, 3)])) == "join-mismatch"
     assert kind(sr.diff((2, 3), axis=0, prepend=(0,))) == "join-rank"
-    return Joins(empty_1d_operand=empty, scalars_first=scalars_first, flat_axis=flat_axis)
+    return Joins(
+        empty_1d_operand=empty,
+        scalars_first=scalars_first,
+        flat_axis=flat_axis,
+        stack_none_is_zero=stack_none_is_zero,
+    )
 
 
 def test_the_join_decisions_are_as_the_rules_answer() -> None:
@@ -968,7 +981,10 @@ def test_the_join_decisions_are_as_the_rules_answer() -> None:
 def joins_variants() -> Iterator[Joins]:
     """NumPy's join record with one field changed to each other value it can take."""
     values: dict[str, list[object]] = {
-        "empty_1d_operand": list(EmptyOperand), "scalars_first": [False, True], "flat_axis": [False, True],
+        "empty_1d_operand": list(EmptyOperand),
+        "scalars_first": [False, True],
+        "flat_axis": [False, True],
+        "stack_none_is_zero": [False, True],
     }
     assert set(values) == {field.name for field in dataclasses.fields(Joins)}
     for field, options in values.items():
@@ -1276,7 +1292,8 @@ def test_vecdot_broadcasting_first() -> None:
     # NumPy refuses a sequence before it reads the shapes: the rule refuses it with its TypeError (#146).
     for shapes in (((3,), (3,)), ((), ()), ((2, 3), (3,))):
         assert kind(run(lambda shapes=shapes: sr.vecdot(*shapes, axis=(0,)))) == "axis-not-integer"
-        for axis in (None, True, 1.0):
+        assert kind(run(lambda shapes=shapes: sr.vecdot(*shapes, axis=None))) == "axis-not-integer"
+        for axis in (True, 1.0):
             with pytest.raises(TypeError):
                 run(lambda shapes=shapes, axis=axis: sr.vecdot(*shapes, axis=axis))
     # Two vectors are summed whatever the axis, with sizes that must be equal.
@@ -1386,8 +1403,10 @@ def test_tensordot_with_a_run_answers_as_at_each_length_of_it(order: RepeatedAxi
                             assert isinstance(got, sr.Known) and sr.substitute_shape(got.value, {}) == expected, where
                         else:
                             assert isinstance(got, sr.Refused), where
-                            assert (got.refusal.kind, got.refusal.raises) == (answer.refusal.kind,
-                                                                              answer.refusal.raises), where
+                            assert got.refusal.kind == answer.refusal.kind, where
+                            assert got.refusal.raises == answer.refusal.raises or (
+                                answer.refusal.raises == "Exception" and got.refusal.raises == "ValueError"
+                            ), where
     assert settled > 100
     # The calls of the review: a repeat beside an axis out of range only while the run is short.
     for a, b, axes in [((2,), (3, "*B"), ([0, 0], [0, 1])), ((1, 3), (2, "*B"), ([-1, -1], [0, 2])),
@@ -1467,6 +1486,15 @@ def measured_functions() -> Functions:
     else:
         assert counts == sr.Known((3,)) and kind(sr.repeat((2,), [1, -1])) == "negative-size"
 
+    # One count as a NumPy integer: taken, or refused as array-api-strict refuses it, before the axis is read.
+    numpy_count = sr.repeat((3,), np.int64(2))
+    repeat_python_count = isinstance(numpy_count, sr.Refused)
+    if repeat_python_count:
+        assert kind(numpy_count) == kind(sr.repeat((3,), np.uint8(2), axis=5)) == "repeat-count-type"
+    else:
+        assert numpy_count == sr.Known((6,))
+    assert sr.repeat((3,), 2) == sr.Known((6,))
+
     # One integer as a shape, rule by rule.
     int_as_shape: set[str] = set()
     for name, one_int, shape in (
@@ -1507,6 +1535,26 @@ def measured_functions() -> Functions:
         assert isinstance(sr.broadcast_to((), (0, -1)), sr.Unknown)
     else:
         assert kind(kept) == kind(sr.broadcast_to((), (0, -1))) == "broadcast-to-negative"
+    # A list as the shape of `reshape`; `broadcast_to` takes one whatever the library.
+    listed = sr.reshape((2, 3), [3, -1])
+    reshape_takes_list = listed == sr.Known((3, 2))
+    if not reshape_takes_list:
+        assert kind(listed) == kind(sr.reshape(("n",), ["n"])) == kind(sr.reshape((2,), [])) == "shape-not-a-tuple"
+    assert sr.reshape((2, 3), (3, -1)) == sr.reshape((2, 3), "3, -1") == sr.Known((3, 2))
+    assert sr.broadcast_to((1,), [4]) == sr.Known((4,))
+    current = _context.current()
+    probe = dataclasses.replace(current, arguments=dataclasses.replace(current.arguments, negative_size=False))
+    token = _context.LIBRARY.set(probe)
+    try:
+        negative_reshaped = sr.reshape((6,), (-2, -3))
+        reshape_negative_unknown = negative_reshaped.reason if isinstance(negative_reshaped, sr.Unknown) else None
+        if reshape_negative_unknown is not None:
+            assert kind(sr.reshape((6,), (-2, 3))) == "reshape-size"
+            assert isinstance(sr.reshape((0,), (0, -2)), sr.Unknown)
+        else:
+            assert kind(negative_reshaped) == "reshape-size"
+    finally:
+        _context.LIBRARY.reset(token)
     # A sequence of one is a shape whatever the library.
     assert sr.tile((2, 3), (2,)) == sr.Known((2, 6)) and sr.reshape((2, 3), (6,)) == sr.Known((6,))
     assert sr.broadcast_to((1,), (4,)) == sr.Known((4,))
@@ -1572,11 +1620,14 @@ def measured_functions() -> Functions:
     for mode in missing:
         assert "has no mode" in cast(sr.Unknown, sr.pad((2, 3), 1, mode=mode)).reason
     edge = sr.pad((2, 3), 1, mode="edge")
-    constant_only = isinstance(edge, sr.Refused)
-    if constant_only:
+    last_axes = None
+    if isinstance(edge, sr.Refused):
         for mode in PAD_MODES[1:]:
             if mode not in missing:
                 assert kind(sr.pad((2, 3), 1, mode=mode)) == kind(sr.pad((), 0, mode=mode)) == "pad-mode", mode
+        last_axes = frozenset(
+            mode for mode in PAD_MODES[1:] if sr.pad((2, 3), ((0, 0), (1, 1)), mode) == sr.Known((2, 5))
+        )
     elif "reflect" not in missing:
         assert edge == sr.Known((4, 5)) and sr.pad((), 0, mode="reflect") == sr.Known(())
     assert sr.pad((2, 3), 1) == sr.Known((4, 5))
@@ -1599,7 +1650,7 @@ def measured_functions() -> Functions:
     else:
         pad_negative = PadNegative.REFUSED
         assert kind(on_scalar) == kind(cropped) == "pad-width"
-    if not constant_only:
+    if last_axes is None:
         assert kind(sr.pad((3,), -1, mode="edge")) == "pad-width"
 
     singles = sr.pad((2, 3), [(1,), (2,)])
@@ -1629,12 +1680,13 @@ def measured_functions() -> Functions:
         expand_dims_one_axis=one_axis,
         repeat_scalar_axis=scalar_axis,
         repeat_one_count=repeat_one_count,
+        repeat_python_count=repeat_python_count,
         repeat_negative_refused=repeat_negative,
         tile_negative_refused=tile_negative,
         diff_needs_an_axis=diff_needs_an_axis,
         diff_axis_first=diff_axis_first,
         searchsorted_batched=searchsorted_batched,
-        pad_constant_only=constant_only,
+        pad_last_axes=last_axes,
         pad_modes=pad_modes,
         pad_negative=pad_negative,
         pad_single_widths=single_widths,
@@ -1643,6 +1695,8 @@ def measured_functions() -> Functions:
         broadcast_needs_shapes=broadcast_needs_shapes,
         like_shape=like_shape,
         int_as_shape=frozenset(int_as_shape),
+        reshape_takes_list=reshape_takes_list,
+        reshape_negative_unknown=reshape_negative_unknown,
     )
 
 
@@ -1657,12 +1711,13 @@ def functions_variants() -> Iterator[Functions]:
         "expand_dims_one_axis": [False, True],
         "repeat_scalar_axis": list(ScalarRepeat),
         "repeat_one_count": [False, True],
+        "repeat_python_count": [False, True],
         "repeat_negative_refused": [False, True],
         "tile_negative_refused": [False, True],
         "diff_needs_an_axis": [False, True],
         "diff_axis_first": [False, True],
         "searchsorted_batched": [False, True],
-        "pad_constant_only": [False, True],
+        "pad_last_axes": [None, frozenset(), frozenset({"edge", "reflect", "wrap"})],
         "pad_modes": [None, frozenset({"constant", "edge"})],
         "pad_negative": list(PadNegative),
         "pad_single_widths": [False, True],
@@ -1671,6 +1726,8 @@ def functions_variants() -> Iterator[Functions]:
         "broadcast_needs_shapes": [False, True],
         "like_shape": [False, True],
         "int_as_shape": [frozenset(), frozenset({"tile"}), frozenset({"tile", "reshape", "broadcast_to", "broadcast"})],
+        "reshape_takes_list": [False, True],
+        "reshape_negative_unknown": [None, "reshape: negative size"],
     }
     assert set(values) == {field.name for field in dataclasses.fields(Functions)}
     for field, options in values.items():
@@ -1723,6 +1780,51 @@ def test_named_sizes_cropped_by_pad() -> None:
     # A cut is only taken in constant mode; the other modes refuse it where it falls on an axis.
     assert kind(run(lambda: sr.pad((3,), -1, mode="edge"))) == "pad-width"
     assert run(lambda: sr.pad((), -1, mode="edge")) == sr.Known(())
+
+
+def test_a_cropped_axis_leaves_the_doubt_of_another() -> None:
+    """Issue #351: a width certain to crop one axis hid that a width of another may be negative."""
+    run = functions_under(pad_negative=PadNegative.CROPS)
+    long = sr.Facts().at_least("n", 8)
+    for widths, likely in (([(0, "n-8"), (0, -1)], ("n-4", 5)), ([(0, -1), (0, "n-8")], (3, "n-2"))):
+        answer = run(lambda widths=widths: sr.pad((4, 6), widths))
+        assert isinstance(answer, sr.Unknown) and answer.reason.endswith("may be negative"), widths
+        assert answer.likely == sr.Known(as_shape(likely)), widths
+        # A width that is a size, or that the facts hold to one, leaves none.
+        assert run(lambda widths=widths: sr.pad((4, 6), widths, facts=long)) == sr.Known(as_shape(likely)), widths
+    assert run(lambda: sr.pad((4, 6), [(0, "n"), (0, -1)])) == sr.Known(as_shape(("n+4", 5)))
+    # Two axes in doubt are both named, and a likely refusal of either is the answer's.
+    both = run(lambda: sr.pad(("m", 6), [(0, -1), (0, "n-8")]))
+    assert "of size m, below 0" in both.reason and "(0, n-8) of axis 1" in both.reason
+    assert both.likely == sr.Known(as_shape(("m-1", "n-2")))
+    assert kind(run(lambda: sr.pad(("m", 1), [(0, -1), (0, "-n")])).likely) == "pad-width"
+    # Any width that leaves each axis at least 0 long crops, whichever its sign.
+    assert run(lambda: sr.pad((8, "n"), [(0, "n-8"), (0, "k")])) == sr.Known(as_shape(("n", "k+n")))
+    # The axis is cut before it is padded: 3 more after do not help the 2 elements that 3 before cut.
+    assert kind(run(lambda: sr.pad((2, 6), [(-3, 3), (0, "n-8")]))) == "pad-width"
+    # A certain refusal of one axis stands beside the doubt of another.
+    assert kind(run(lambda: sr.pad((4, 6), [(0, "n-8"), (0, -7)]))) == "pad-width"
+
+
+def test_a_pad_that_fits_only_at_0_or_1_is_likely_refused() -> None:
+    """Issue #351: the likely reading of an axis of 0 extended by `k`, which NumPy accepts at `k = 0` only."""
+    for mode in ("edge", "reflect", "symmetric", "wrap", "mean"):
+        for widths in ("k", (0, "k"), ("k", 0)):
+            answer = sr.pad((0,), widths, mode)
+            assert isinstance(answer, sr.Unknown) and kind(answer.likely) == "pad-empty-axis", (mode, widths)
+    assert sr.pad(("n",), "k", "edge").likely == sr.Known(as_shape(("n + 2*k",)))  # type: ignore[union-attr]
+    # `1 - k` is negative at every size but 0 and 1 of `k`; `k - 1` is not.
+    for shape in ((3,), ()):
+        assert kind(sr.pad(shape, "1 - k").likely) == "pad-width", shape  # type: ignore[union-attr]
+        assert isinstance(sr.pad(shape, "k - 1").likely, sr.Known), shape  # type: ignore[union-attr]
+    # Neither width is negative at every size, and one of the two is at each.
+    assert kind(sr.pad((2,), [("k - 9", "-k")])) == "pad-width"
+    assert isinstance(sr.pad((2,), [("k - 2", "-k")]), sr.Unknown)
+    # Where a negative width crops, the call is refused only where the axis is cut below 0.
+    run = functions_under(pad_negative=PadNegative.CROPS)
+    assert run(lambda: sr.pad((3,), [(0, "1 - k")])).likely == sr.Known(as_shape(("4 - k",)))
+    assert kind(run(lambda: sr.pad(("2 - m",), -1)).likely) == "pad-width"
+    assert kind(run(lambda: sr.pad(("k",), [(-1, "-k")]))) == "pad-width"
 
 
 def test_named_sizes_in_batched_searchsorted() -> None:
@@ -1798,16 +1900,21 @@ def measured_keepdims() -> None:
             KEEPDIMS_CALLS["reduce"](value)
 
 
-def measured_ravel_axis() -> frozenset[str]:
-    """The rules that read the axis -2**31 as no axis: each answers as it does for `axis=None`."""
-    found: set[str] = set()
+def measured_ravel_axis() -> tuple[frozenset[str], frozenset[str]]:
+    """The rules that read the axis -2**31 as no axis, always or depending on the element type."""
+    always: set[str] = set()
+    by_dtype: set[str] = set()
     for rule, call in AXIS_CALLS.items():
         ravelled = call(-(2**31))
         if kind(ravelled) == "axis-out-of-range":
             continue
-        assert ravelled == call(None) and call(np.int32(-(2**31))) == ravelled, rule
-        found.add(rule)
-    return frozenset(found)
+        if isinstance(ravelled, sr.Unknown):
+            assert ravelled.likely == call(None) and call(np.int32(-(2**31))) == ravelled, rule
+            by_dtype.add(rule)
+        else:
+            assert ravelled == call(None) and call(np.int32(-(2**31))) == ravelled, rule
+            always.add(rule)
+    return frozenset(always), frozenset(by_dtype)
 
 
 def measured_arguments() -> Arguments:
@@ -1879,13 +1986,30 @@ def measured_arguments() -> Arguments:
         assert isinstance(sr.pad((3,), 1, "foo"), sr.Unknown)
     assert sr.pad((3,), (1, 1)) == sr.Known((5,))
     measured_keepdims()
+    ravel_axis, ravel_axis_by_dtype = measured_ravel_axis()
+    int32_probes: dict[str, Callable[[], sr.Outcome[Any]]] = {
+        "index": lambda: sr.index((1,), (slice(2**31, None),)),
+        "pad": lambda: sr.pad((1,), 2**31),
+        "tile": lambda: sr.tile((1,), (2**31,)),
+        "repeat": lambda: sr.repeat((1,), 2**31),
+        "like": lambda: sr.like((), (2**31,)),
+        "reshape": lambda: sr.reshape((), (2**31,)),
+        "broadcast_to": lambda: sr.broadcast_to((1,), (2**31,)),
+    }
+    int32_arguments: dict[str, str] = {}
+    for rule, probe in int32_probes.items():
+        answer = probe()
+        if isinstance(answer, sr.Refused) and answer.refusal.kind == "argument-overflow":
+            int32_arguments[rule] = answer.refusal.raises
     return dataclasses.replace(
         stated_arguments(stated),
         several_axes=several,
         int_as_axes=int_as_axes,
         negative_size=negative_size,
         pad_width_signed=pad_width_signed,
-        ravel_axis=measured_ravel_axis(),
+        ravel_axis=ravel_axis,
+        ravel_axis_by_dtype=ravel_axis_by_dtype,
+        int32_arguments=int32_arguments,
     )
 
 
@@ -1919,8 +2043,20 @@ def arguments_variants() -> Iterator[Any]:
         "keepdims_after_repeated": [frozenset()],
         "empty_in_c": [frozenset()],
         "ravel_axis": [frozenset()],
+        "ravel_axis_by_dtype": [frozenset()],
         "numpy_casts": [False],
         "declared_types": [True],
+        "int32_arguments": [
+            MappingProxyType({
+                "index": "ValueError",
+                "pad": "TypeError",
+                "tile": "TypeError",
+                "repeat": "TypeError",
+                "like": "OverflowError",
+                "reshape": "OverflowError",
+                "broadcast_to": "OverflowError",
+            }),
+        ],
     }
     assert set(values) == {field.name for field in dataclasses.fields(Arguments)}
     for field, options in values.items():
@@ -2064,6 +2200,7 @@ PIECE_WRITERS = {
     "either", "meet_split", "nonempty_split", "stretch_split", "stretch_to_split", "length_split", "_integer_split",
     "_mask_axis_split", "_positions_split", "_two_cases", "_divided", "_divided_factored", "_zero_step_cases",
     "_signed_cases", "_shorten_split", "_tile_split", "_repeat_one_split", "_repeat_many_split", "_pad_split",
+    "_pad_needs_split",
     "_layout_contiguous_cases", "_layout_ravel_cases", "_layout_reshape_cases", "_layout_index_cases",
     "_layout_squeeze_cases",
 }
@@ -2077,6 +2214,9 @@ def writers(answer: sr.Unknown[Any]) -> set[str]:
 
 def test_no_case_is_written_from_the_library() -> None:
     answers = list(unwritten(golden().GROUPS))
+    # The golden calls are NumPy's: torch's modes that pad the last axes write theirs in a piece of its own.
+    batched = functions_under(pad_last_axes=frozenset({"reflect"}), pad_negative=PadNegative.CROPS)
+    answers.append(batched(lambda: sr.pad(("b", 3, "h"), ((0, 0), ("k", 0), (1, 1)), "reflect")))
     reached = set().union(*(writers(answer) for answer in answers))
     assert reached >= PIECE_WRITERS, f"the golden calls no longer reach {sorted(PIECE_WRITERS - reached)}"
     written_unreadable(answers)
@@ -2090,8 +2230,9 @@ def test_every_piece_writer_is_known() -> None:
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "partial":
                 first = node.args[0] if node.args else None
                 # `_written` joins the pieces; `_cases_relabelled` renames cases already written
-                # (`_raises.py`), and `tests/test_raises.py` writes them with the library unreadable.
-                if isinstance(first, ast.Name) and first.id not in {"_written", "_cases_relabelled"}:
+                # (`_raises.py`), and `tests/test_raises.py` writes them with the library unreadable;
+                # `_narrowed` calls one of the writers of `layout.py`, and narrows its cases by facts.
+                if isinstance(first, ast.Name) and first.id not in {"_written", "_cases_relabelled", "_narrowed"}:
                     found.add(first.id)
     assert found == PIECE_WRITERS
 
@@ -2172,3 +2313,43 @@ def test_an_engine_import_is_found() -> None:
     assert engine_imports("from shaperules import *\n", package) == ["shaperules.*"]
     assert engine_imports("from ..outcome import Refusal\nfrom .records import Library\n", package) == []
     assert engine_imports("from .. import Refusal\n", package) == []
+
+
+def test_library_returns_one_object_across_threads() -> None:
+    """Issue #368: concurrent first calls for each setting return the exact same `Dialect` instance."""
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        for at, (name, settings) in enumerate(
+            (
+                ("numpy", {}),
+                ("jax", {}),
+                ("jax", {"x64": True}),
+                ("torch", {}),
+                ("mlx", {}),
+                ("array-api-strict", {}),
+            ),
+            1,
+        ):
+            for i in range(50):
+                barrier = threading.Barrier(4)
+                got: list[sr.Dialect] = []
+
+                def ask(
+                    barrier: threading.Barrier = barrier,
+                    got: list[sr.Dialect] = got,
+                    name: str = name,
+                    limit: int = 10_000 * at + i,
+                    settings: dict[str, Any] = settings,
+                ) -> None:
+                    barrier.wait()
+                    got.append(sr.library(name, max_axes=limit, **settings))
+
+                workers = [threading.Thread(target=ask) for _ in range(4)]
+                for worker in workers:
+                    worker.start()
+                for worker in workers:
+                    worker.join()
+                assert all(one is got[0] for one in got), (name, settings, i, got)
+    finally:
+        sys.setswitchinterval(interval)

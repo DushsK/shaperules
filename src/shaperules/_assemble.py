@@ -6,7 +6,7 @@ from dataclasses import replace
 from math import isqrt
 from typing import Any, Literal, cast
 
-from . import forms
+from . import _smt, forms
 from ._cases import split
 from ._context import ACTIVE
 from .cases import Case, Condition, Split, all_of, any_of, compare, negate
@@ -22,8 +22,11 @@ from .dims import (
     can_be,
     equal,
     fmt,
+    fmt_shape,
     normalize,
     prod,
+    run_at,
+    same_run,
     sub,
     substitute,
     unequal,
@@ -780,23 +783,7 @@ def joint_unsat(
         return False
     size_tuple = tuple(s for s in sizes if not isinstance(s, (int, AnyDim)))
     has_complex = facts is not None and bool(facts._complex_names)
-    if len(constraints) < 2 and not has_complex:
-        # Allow a single constraint through when a size with negative terms shares a variable with it
-        # (for example `n - 5 >= 0` constraining `n == 4`).
-        c_vars: set[str] = set()
-        for _, a, b in constraints:
-            for side in (a, b):
-                if isinstance(side, PolyForm):
-                    c_vars.update(forms.names(side))
-        has_neg_size = any(
-            isinstance(s, PolyForm)
-            and any(coeff < 0 for _, coeff in s.terms)
-            and bool(c_vars & set(forms.names(s)))
-            for s in size_tuple
-        )
-        if not has_neg_size:
-            return False
-    elif not has_complex:
+    if not has_complex:
         seen: set[str] = set()
         shared = False
         for _, a, b in constraints:
@@ -809,14 +796,24 @@ def joint_unsat(
                 break
             seen.update(part)
         if not shared:
+            # Sizes with negative terms (e.g. `n - m >= 0`) are constraints too: they can rule out a single
+            # constraint (`n - 5` with `n == 3`) or join otherwise separate constraints (`n - m` with
+            # `n == 3` and `m == 4`).
+            for s in size_tuple:
+                if (
+                    isinstance(s, PolyForm)
+                    and any(coeff < 0 for _, coeff in s.terms)
+                    and (seen & set(forms.names(s)))
+                ):
+                    shared = True
+                    break
+        if not shared:
             return False
     fixed_low: frozenset[str] = (
         frozenset(name for name, high in facts._high.items() if high < 2)
         if (assume_large and facts is not None and facts._high)
         else frozenset()
     )
-    from . import _smt
-
     return _smt.joint_unsat(
         tuple(constraints),
         sizes=size_tuple,
@@ -827,24 +824,133 @@ def joint_unsat(
 
 
 def broadcast_constraints(column: Sequence[Dim], kind: str = "broadcast") -> list[tuple[str, Dim, Dim]]:
-    """Pairwise broadcast constraints for the non-`ANY` distinct sizes of one axis."""
+    """Pairwise broadcast constraints for the non-`ANY` distinct sizes of one axis.
+
+    None where all that differ from one size are 1s: they always broadcast.
+    """
     named = [d for d in dict.fromkeys(column) if not isinstance(d, AnyDim)]
-    if len(named) < 2:
+    if sum(not (isinstance(d, int) and d == 1) for d in named) < 2:
         return []
     return [(kind, named[i], named[j]) for i in range(len(named)) for j in range(i + 1, len(named))]
 
 
-def batch_constraints(a: Sequence[Dim | Run], b: Sequence[Dim | Run]) -> tuple[list[tuple[str, Dim, Dim]], int | None]:
-    """Broadcast constraints over two leading-axis tuples without runs, plus the last constrained axis."""
-    rank = max(len(a), len(b))
-    out: list[tuple[str, Dim, Dim]] = []
-    last_axis: int | None = None
-    for axis in range(rank):
-        back = rank - axis
-        column = [cast(Dim, s[len(s) - back]) for s in (a, b) if len(s) >= back]
-        if len(column) >= 2 and not any(is_one(d) for d in column) and not equal(column[0], column[1]):
+AxisConstraints = tuple[int, Sequence[tuple[str, Dim, Dim]]]
+"""An axis, and the constraints its sizes put on the names.
+
+They are the sizes' as written, whatever the facts of the rule prove of
+them: see `joint_conflict`.
+"""
+
+
+def joint_conflict(
+    axes: Sequence[AxisConstraints],
+    *,
+    sizes: Sequence[Dim] = (),
+    facts: Facts | None = None,
+    assume_large: bool = False,
+) -> tuple[int, ...] | None:
+    """The axes whose constraints no sizes fit at once, or None where some may.
+
+    An axis that fails on its own is given alone, the last such axis first.
+    Otherwise an axis is given only where the others alone are not known
+    to conflict: with `a+b` against 10, `a-b` against 3 and `k` against
+    `m`, the first two axes and not the third.
+
+    `axes` must hold every axis whose sizes differ as written, also one
+    that the facts settle. The question without the facts is then the
+    question with them less `stated`, so a conflict proven without facts
+    is proven with them (#295). With `n+m` against 7, `m` against 3 and a
+    size `n-5`, the fact `m == 3` settles the second axis, and the first
+    alone, without that fact, fits.
+    """
+    held = [(axis, constraints) for axis, constraints in axes if constraints]
+
+    def conflict(some: Sequence[AxisConstraints]) -> bool:
+        return joint_unsat([c for _, cs in some for c in cs], sizes=sizes, facts=facts, assume_large=assume_large)
+
+    if not conflict(held):
+        return None
+    for entry in reversed(held):
+        if conflict([entry]):
+            return (entry[0],)
+    for entry in tuple(held):
+        others = [other for other in held if other is not entry]
+        if others and conflict(others):
+            held = others
+    return tuple(axis for axis, _ in held)
+
+
+def refine_conflict(
+    answer: Outcome[Shape],
+    axes: Sequence[AxisConstraints],
+    *,
+    sizes: Sequence[Dim] = (),
+    facts: Facts | None = None,
+    refusal: Callable[[tuple[int, ...]], Refused],
+) -> Outcome[Shape]:
+    """Refine an `Unknown` shape answer with joint cross-axis conflict detection.
+
+    Returns `refusal(conflict)` when `axes` have no non-negative solution
+    under `facts`. Otherwise, when `answer.likely` is not already a
+    `Refused`, checks again with `assume_large=True` and sharpens `likely`.
+    """
+    if not isinstance(answer, Unknown):
+        return answer
+    conflict = joint_conflict(axes, sizes=sizes, facts=facts)
+    if conflict is not None:
+        return refusal(conflict)
+    if not isinstance(answer.likely, Refused):
+        conflict = joint_conflict(axes, sizes=sizes, facts=facts, assume_large=True)
+        if conflict is not None:
+            return Unknown(answer.reason, refusal(conflict), answer.doubts, answer.partial)
+    return answer
+
+
+def at_once(axes: Sequence[int]) -> str:
+    """`axes -2 and -1`, for the message of a refusal that no one axis is to blame for."""
+    return f"axes {', '.join(str(a) for a in axes[:-1])} and {axes[-1]}"
+
+
+def batch_constraints(a: Shape, b: Shape) -> list[AxisConstraints]:
+    """Broadcast constraints over two leading-axis tuples, with or without runs."""
+    at_a, at_b = run_at(a), run_at(b)
+    if at_a is None and at_b is None:
+        rank = max(len(a), len(b))
+        out: list[AxisConstraints] = []
+        for axis in range(rank):
+            back = rank - axis
+            column = [cast(Dim, s[len(s) - back]) for s in (a, b) if len(s) >= back]
             added = broadcast_constraints(column)
             if added:
-                out.extend(added)
-                last_axis = axis - rank
-    return out, last_axis
+                out.append((axis - rank, added))
+        return out
+    tail_a = a if at_a is None else a[at_a + 1:]
+    tail_b = b if at_b is None else b[at_b + 1:]
+    held = [(s[at], s[at + 1:]) for s, at in ((a, at_a), (b, at_b)) if at is not None]
+    shortest = min(len(tail) for _, tail in held)
+    out = []
+    for p in range(shortest, 0, -1):
+        column = [cast(Dim, tail[-p]) for tail in (tail_a, tail_b) if len(tail) >= p]
+        added = broadcast_constraints(column)
+        if added:
+            out.append((-p, added))
+    one = len(held) == 1 or same_run(cast(Run, held[0][0]), cast(Run, held[1][0]))
+    if one and all(len(tail) == shortest for _, tail in held):
+        heads = [s[:at] for s, at in ((a, at_a), (b, at_b)) if at is not None]
+        width = max(len(head) for head in heads)
+        for q in range(width, 0, -1):
+            column = [cast(Dim, head[-q]) for head in heads if len(head) >= q]
+            added = broadcast_constraints(column)
+            if added:
+                out.append((q - 1, added))
+    return out
+
+
+def batch_refusal(name: str, left: Shape, right: Shape, axes: Sequence[int]) -> Refusal:
+    """The refusal of `matmul` or `vecdot` whose leading axes `axes` do not broadcast."""
+    shapes = f"{name}: the leading axes of {fmt_shape(left)} and {fmt_shape(right)} do not broadcast"
+    if all(a < 0 for a in axes):
+        if len(axes) == 1:
+            return Refusal(f"{name}-batch", shapes, axis=axes[0])
+        return Refusal(f"{name}-batch", f"{shapes}: no sizes fit {at_once(axes)} at once")
+    return Refusal(f"{name}-batch", f"{shapes}: no sizes fit at once")

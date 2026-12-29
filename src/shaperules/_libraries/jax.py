@@ -142,7 +142,7 @@ AXES = Axes(
     squeeze_needs_an_axis=None,
 )
 
-JOINS = Joins(empty_1d_operand=EmptyOperand.JOINED, scalars_first=False, flat_axis=True)
+JOINS = Joins(empty_1d_operand=EmptyOperand.JOINED, scalars_first=False, flat_axis=True, stack_none_is_zero=False)
 
 PRODUCTS = Products(
     contracted_one_broadcasts=False,
@@ -162,12 +162,13 @@ FUNCTIONS = Functions(
     expand_dims_one_axis=False,
     repeat_scalar_axis=ScalarRepeat.IGNORED,
     repeat_one_count=False,
+    repeat_python_count=False,
     repeat_negative_refused=True,
     tile_negative_refused=True,
     diff_needs_an_axis=False,
     diff_axis_first=False,
     searchsorted_batched=False,
-    pad_constant_only=False,
+    pad_last_axes=None,
     pad_modes=None,
     pad_negative=PadNegative.ON_AXES,
     pad_single_widths=False,
@@ -176,6 +177,8 @@ FUNCTIONS = Functions(
     broadcast_needs_shapes=False,
     like_shape=True,
     int_as_shape=frozenset({"tile", "reshape", "broadcast_to", "broadcast"}),
+    reshape_takes_list=True,
+    reshape_negative_unknown=None,
 )
 
 VERSIONS = Versions(oldest=(0, 12), newest=(0, 12))
@@ -200,8 +203,10 @@ ARGUMENTS = Arguments(
     keepdims_after_repeated=frozenset(),
     empty_in_c=frozenset(),
     ravel_axis=frozenset(),
+    ravel_axis_by_dtype=frozenset(),
     numpy_casts=False,
     declared_types=False,
+    int32_arguments=MappingProxyType({}),
 )
 
 

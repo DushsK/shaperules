@@ -7,6 +7,7 @@ repair states, and the call must succeed with its result.
 """
 from __future__ import annotations
 
+import itertools
 import os
 import sys
 from collections.abc import Callable, Iterator
@@ -170,48 +171,54 @@ def rule_answer(rule: str, shapes: list[sr.Shape], axis: int | None) -> sr.Outco
     return sr.stack(shapes, axis)
 
 
+def one_edit(operands: list[sr.Shape], rule: str) -> Iterator[list[sr.Shape]]:
+    """The operands after each edit that is proven, made by the rules."""
+    if rule == "matmul":
+        yield [operands[1], operands[0]]
+    for i, shape in enumerate(operands):
+        axes = range(-len(shape) - 1, len(shape) + 1)
+        answers = [
+            *(edit(shape, axis) for edit in (sr.expand_dims, sr.squeeze) for axis in axes),
+            *(edit(shape, one, two) for edit in (sr.swapaxes, sr.moveaxis) for one in axes for two in axes),
+        ]
+        for answer in answers:
+            if isinstance(answer, Known):
+                yield [*operands[:i], answer.value, *operands[i + 1:]]
+
+
+def proven_edits(rule: str, operands: list[sr.Shape], axis: int | None) -> dict[tuple[sr.Shape, ...], sr.Shape]:
+    """The operands after each edit that makes the call proven, with its result."""
+    return {
+        tuple(edited): answer.value
+        for edited in one_edit(operands, rule)
+        if isinstance(answer := rule_answer(rule, edited, axis), Known)
+    }
+
+
 @st.composite
-def one_edit(draw: st.DrawFn, operands: list[sr.Shape], rule: str) -> list[sr.Shape] | None:
-    """The operands after one edit drawn as NumPy takes it, made by the rules; None where not proven."""
-    kinds = ["add-axis", "swap-axes", "move-axis", "drop-axis"] + (["exchange"] if rule == "matmul" else [])
-    kind = draw(st.sampled_from(kinds))
-    if kind == "exchange":
-        return [operands[1], operands[0]]
-    i = draw(st.integers(0, len(operands) - 1))
-    shape = operands[i]
-    axis = st.integers(-len(shape) - 1, len(shape))
-    answer: sr.Outcome[sr.Shape]
-    if kind == "add-axis":
-        answer = sr.expand_dims(shape, draw(axis))
-    elif kind == "swap-axes":
-        answer = sr.swapaxes(shape, draw(axis), draw(axis))
-    elif kind == "move-axis":
-        answer = sr.moveaxis(shape, draw(axis), draw(axis))
-    else:
-        answer = sr.squeeze(shape, draw(axis))
-    if not isinstance(answer, Known):
-        return None
-    out = list(operands)
-    out[i] = answer.value
-    return out
+def nearly_proven(draw: st.DrawFn, runs: bool) -> tuple[str, list[sr.Shape], int | None, list[sr.Shape], sr.Shape]:
+    """A call one edit away from a proven one: the rule, operands and axis, and the operands and result of that one."""
+    rule, drawn, axis = draw(calls(runs))
+    operands = [seen(s) for s in drawn]
+    proven = proven_edits(rule, operands, axis)
+    if not proven:
+        # Operands of one shape, which fit in all but `matmul`, with one of them edited.
+        operands = draw(st.sampled_from(list(one_edit(operands[:1] * len(operands), rule))))
+        proven = proven_edits(rule, operands, axis)
+    assume(proven)
+    valid = draw(st.sampled_from(list(proven)))
+    return rule, operands, axis, list(valid), proven[valid]
 
 
 @RUNS
-@given(st.data(), st.booleans())
-def test_the_edit_that_was_removed_is_found(data: st.DataObject, runs: bool) -> None:
-    # A call one edit away from a proven one: with the proven result as
-    # `expect`, that edit is among the repairs (or the call is proven as written).
-    rule, drawn, axis = data.draw(calls(runs))
-    operands = [seen(s) for s in drawn]
-    valid = data.draw(one_edit(operands, rule))
-    assume(valid is not None)
-    assert valid is not None
-    answer = rule_answer(rule, valid, axis)
-    assume(isinstance(answer, Known))
-    assert isinstance(answer, Known)
-    found = sr.repairs(rule, operands, expect=answer.value, axis=axis)
+@given(st.booleans().flatmap(nearly_proven))
+def test_the_edit_that_was_removed_is_found(
+    near: tuple[str, list[sr.Shape], int | None, list[sr.Shape], sr.Shape]
+) -> None:
+    # With the proven result as `expect`, that edit is among the repairs (or the call is proven as written).
+    rule, operands, axis, valid, result = near
+    found = sr.repairs(rule, operands, expect=result, axis=axis)
     assert any(r.operands == tuple(valid) for r in found) or (found and found[0].edits == ()), (valid, found)
-
 
 
 FACTS = st.sampled_from(
@@ -384,6 +391,72 @@ def test_facts_reach_the_rule() -> None:
     found = sr.repairs(sr.broadcast, [("n", "u"), ("n",)], expect=("n",), facts=pinned)
     assert str(found[0]) == "operand 0: drop axis -1, of size 1"
     hold("broadcast", [("n", "u"), ("n",)], 0, found, facts=pinned)
+
+
+N_IS_M = sr.Facts().equal("n", "m")
+
+
+@pytest.mark.parametrize(("facts", "rule", "operands", "expects", "found"), [
+    (N_IS_M, "broadcast", [("n",)], [("n",), ("m",)], ["no edit"]),
+    (sr.Facts().equal("n", 4), "broadcast", [("n",)], [("n",), (4,)], ["no edit"]),
+    (N_IS_M, "matmul", [("m", "k"), ("n", "k")], [("m", "n"), ("n", "n"), ("m", "m")], [
+        "operand 1: swap axes -2 and -1",
+    ]),
+    (sr.Facts().equal("n", "2*m"), "matmul", [("n", "k"), ("n", "k")], [("n", "n"), ("2*m", "n")], [
+        "operand 1: swap axes -2 and -1",
+    ]),
+])
+def test_expect_is_compared_under_the_facts(
+    facts: sr.Facts, rule: str, operands: list[Any], expects: list[Any], found: list[str]
+) -> None:
+    for expect in expects:
+        assert [str(repair) for repair in sr.repairs(rule, operands, expect=expect, facts=facts)] == found
+
+
+def test_matches_passes_facts_to_equal() -> None:
+    from shaperules.repairs import _matches
+
+    facts = sr.Facts().equal("n", "2*k").equal("m", "k")
+    assert _matches(sr.shape("n"), sr.shape("2*m"), facts)
+    assert not _matches(sr.shape("n"), sr.shape("2*m"))
+    assert [str(repair) for repair in sr.repairs("broadcast", [("n",)], expect=("2*m",), facts=facts)] == ["no edit"]
+
+
+def test_results_and_operands_are_compared_under_the_facts() -> None:
+    swaps = [r for r in sr.repairs("broadcast", [("n", "m")], facts=N_IS_M) if "swap" in str(r)]
+    assert swaps == []
+    # `b @ a.T` gives the shapes of `a @ b.T`.
+    products = [str(repair) for repair in sr.repairs("matmul", [("m", "k"), ("n", "k")], facts=N_IS_M)]
+    assert "operand 1: swap axes -2 and -1" in products
+    assert "operand 0: swap axes -2 and -1; exchange the two operands" not in products
+
+
+def alike(one: sr.Shape, other: sr.Shape, facts: sr.Facts) -> bool:
+    return len(one) == len(other) and all(
+        a == b or sr.dims.equal(a, b, facts) for a, b in zip(one, other, strict=True)  # type: ignore[arg-type]
+    )
+
+
+@RUNS
+@given(calls(), st.sampled_from([
+    N_IS_M, sr.Facts().equal("n", 2), sr.Facts().equal("n", "m+1"), sr.Facts().equal("m", 1).at_least("n", 1),
+]))
+def test_no_two_repairs_are_one_under_the_facts(
+    drawn: tuple[str, list[tuple[str, ...]], int | None], facts: sr.Facts
+) -> None:
+    rule, operands, axis = drawn
+    shapes = [seen(s) for s in operands]
+    found = sr.repairs(rule, shapes, axis=axis, facts=facts)
+    hold(rule, operands, axis, found, facts=facts)
+    for one, other in itertools.combinations(found, 2):
+        assert not all(alike(a, b, facts) for a, b in zip(one.operands, other.operands, strict=True)), (one, other)
+        assert not (set(one.edits) < set(other.edits) and alike(one.result, other.result, facts)), (one, other)
+    for expect in {repair.result for repair in found if ANY not in repair.result}:
+        # The same shape in other words: each size as the facts simplify it.
+        plain = tuple(facts.simplify(size) for size in expect)  # type: ignore[arg-type]
+        wanted = [repair for repair in found if alike(repair.result, expect, facts)]
+        for spelled in (expect, plain):
+            assert list(sr.repairs(rule, shapes, expect=spelled, axis=axis, facts=facts)) == wanted
 
 
 def test_the_rule_by_function_or_by_name() -> None:

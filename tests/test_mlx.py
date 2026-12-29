@@ -97,14 +97,15 @@ def test_the_types_and_exceptions_are_mlxs_own() -> None:
 
 def test_mlx_differs_from_numpy_where_it_was_measured_to() -> None:
     assert differing(NUMPY.indexing, MLX.indexing) == {
-        "booleans", "int_beside_arrays", "lone_key_taken", "max_index_arrays", "max_key", "negative_doubled",
-        "written_positions", "zero_step_unknown",
+        "booleans", "empty_ellipsis_separates", "int_beside_arrays", "lone_key_taken", "max_index_arrays", "max_key",
+        "negative_doubled", "written_positions", "zero_step_unknown",
     }
     assert MLX.indexing.int_beside_arrays is IntRole.GATHERED
     assert MLX.indexing.booleans is not None and MLX.indexing.booleans.raises == "ValueError"
     assert differing(NUMPY.axes, MLX.axes) == {"moveaxis_one_axis", "squeeze_repeated_axis", "zero_d"}
     assert MLX.axes.zero_d is ZeroDAxis.REFUSE
-    assert differing(NUMPY.joins, MLX.joins) == set()
+    assert differing(NUMPY.joins, MLX.joins) == {"stack_none_is_zero"}
+    assert MLX.joins.stack_none_is_zero is True
     assert differing(NUMPY.products, MLX.products) == {
         "axes_spelling", "negative_count_refused", "repeated_axis_out_of_range",
     }
@@ -113,7 +114,7 @@ def test_mlx_differs_from_numpy_where_it_was_measured_to() -> None:
     assert differing(NUMPY.functions, MLX.functions) == {
         "broadcast_needs_shapes", "clip_needs_a_bound", "diff_axis_first", "diff_needs_an_axis", "int_as_shape",
         "pad_modes", "pad_negative", "pad_single_widths", "repeat_negative_refused", "repeat_one_count",
-        "repeat_scalar_axis", "tile_negative_refused",
+        "repeat_scalar_axis", "reshape_negative_unknown", "tile_negative_refused",
     }
     assert MLX.functions.repeat_scalar_axis is ScalarRepeat.REFUSED
     assert MLX.functions.int_as_shape == frozenset({"tile"})
@@ -201,6 +202,13 @@ MEASURED: list[tuple[str, tuple[Any, ...], dict[str, Any], str]] = [
     ("index", ((4, 2), (-5,)), {}, "ValueError"),
     ("index", ((4, 2), (-6,)), {}, "(2,)"),
     ("index", ((2, 3), (-4, sr.IntArray((2,)))), {}, "(2,)"),
+    # A `...` that stands for no axis is nothing between index arrays, or one and an integer (#352); one for an axis is.
+    ("index", ((5, 3, 4), (slice(None), sr.IntArray((2,)), ..., 0)), {}, "(5, 2)"),
+    ("index", ((5, 3, 4), (slice(None), 0, ..., sr.IntArray((2,)))), {}, "(5, 2)"),
+    ("index", ((5, 3, 4), (slice(None), sr.IntArray((2,)), ..., sr.IntArray((2,)))), {}, "(5, 2)"),
+    ("index", ((5, 3), (None, sr.IntArray((2,)), ..., 0)), {}, "(1, 2)"),
+    ("index", ((5, 3, 4, 6), (slice(None), sr.IntArray((2,)), ..., sr.IntArray((2,)))), {}, "(2, 5, 4)"),
+    ("index", ((5, 3, 4), (slice(None), sr.IntArray((2,)), None, ..., 0)), {}, "(2, 5, 1)"),
     # No boolean index, a mask or a bool, read before the rest of the key.
     ("index", ((2,), sr.Mask((2,))), {}, "ValueError"),
     ("index", ((2,), (True,)), {}, "ValueError"),
@@ -277,6 +285,35 @@ def test_a_take_from_an_empty_axis_that_picks_nothing_is_unknown() -> None:
         answer = mlx.index(shape, key)
         assert isinstance(answer, sr.Unknown) and "index: mlx takes positions" in answer.reason, answer
     assert _kind(mlx.index((0, 3), (sr.IntArray((2,)),))) == "index-out-of-bounds"
+
+
+def test_an_ellipsis_that_may_stand_for_no_axis_is_read_by_the_axes() -> None:
+    """MLX reads by the axes whether index arrays stand together, so a run that may be empty leaves it open (#352)."""
+    mlx, i = _mlx(), sr.IntArray(("k",))
+    named = mlx.index(("b", "t", "h"), (slice(None), i, ..., 0))
+    assert isinstance(named, sr.Unknown) and named.likely == sr.Known((sr.dim("b"), sr.dim("k")))
+    facts = sr.Facts().at_least("b", 1).at_least("n", 1)
+    open_ = mlx.index(("b", "*B", 3), (None, i, ..., 0), facts=facts)
+    assert isinstance(open_, sr.Unknown) and "whether the run of axes is empty" in open_.reason
+    # With no axis kept before the first of them, their axes go first either way, and two sizes that are the same
+    # have no order.
+    assert mlx.index(("b", "*B", 3), (i, ..., 0), facts=facts) == sr.Known((sr.dim("k"), sr.Run("B")))
+    assert mlx.index((2, 4, "*B", 3), (slice(None), sr.IntArray((2,)), ..., 0)) == sr.Known((2, 2, sr.Run("B")))
+    assert mlx.index((3, 4, "*B", 3), (slice(1, None), sr.IntArray((2,)), ..., 0)) == sr.Known((2, 2, sr.Run("B")))
+    assert isinstance(mlx.index((5, 4, "*B", 3), (slice(None), sr.IntArray((2,)), ..., 0)), sr.Unknown)
+    # An axis beside the run is always between them, and so they are apart; NumPy's are apart whatever the run.
+    apart = sr.Known((sr.dim("k"), 1, sr.Run("B"), sr.dim("n")))
+    assert mlx.index(("b", "*B", "n", 3), (None, i, ..., 0), facts=facts) == apart
+    in_front = sr.Known((sr.dim("k"), 1, sr.Run("B")))
+    assert sr.index(("b", "*B", 3), (None, i, ..., 0), facts=facts) == in_front
+    # So does a fact that the run has an axis settle it.
+    assert mlx.index(("b", "*B", 3), (None, i, ..., 0), facts=facts.rank_at_least("B", 1)) == in_front
+    assert isinstance(mlx.index(("b", "*B", 3), (None, i, ..., 0), facts=facts.rank_at_least("C", 1)), sr.Unknown)
+    # A doubt that both orders share keeps its likely reading: the arrays likely do not broadcast.
+    doubted = mlx.index(("b", "*B", 3), (None, i, ..., sr.IntArray(("2*k",))), facts=facts)
+    assert isinstance(doubted, sr.Unknown) and "whether the run of axes is empty" in doubted.reason
+    assert doubted.doubts and isinstance(doubted.likely, sr.Refused)
+    assert doubted.likely.refusal.kind == "index-broadcast"
 
 
 def test_a_step_of_0_is_unknown() -> None:
@@ -357,3 +394,202 @@ def test_mlx_is_public_as_measured() -> None:
     small = sr.library("mlx", max_axes=8)
     assert small is sr.library("mlx", max_axes=8) and small is not mlx
     assert _kind(small.expand_dims((1,) * 8, 0)) == "too-many-axes"
+
+
+def test_mlx_reshape_negative_size_below_minus_one_364() -> None:
+    """Issue #364, case 5: MLX compares only element counts for negative reshape sizes below -1."""
+    mlx = sr.library("mlx")
+    for shape, target in (((0,), (0, -2)), ((0, 3), (-2, 0)), ((6,), (-2, -3))):
+        answer = mlx.reshape(shape, target)
+        assert isinstance(answer, sr.Unknown), (shape, target, answer)
+        assert "mlx" in answer.reason and "negative size" in answer.reason
+    refused = mlx.reshape((6,), (-2, 3))
+    assert isinstance(refused, sr.Refused) and refused.refusal.kind == "reshape-size"
+    signed = mlx.reshape(("n",), ("n-2", 0))
+    assert isinstance(signed, sr.Unknown)
+    assert signed.cases is None
+    assert not isinstance(mlx.reshape((6,), (-2, "n-1")), sr.Refused)
+    assert not isinstance(mlx.reshape((6,), (-2, -1)), sr.Refused)
+
+
+def test_mlx_int32_argument_limits() -> None:
+    """MLX 0.32.5 enforces signed 32-bit int limits on index/slice, pad, tile, repeat, like, reshape, broadcast_to."""
+    mlx = sr.library("mlx")
+    low, high = -(2**31), 2**31 - 1
+    out_of_range = (-(2**63), low - 1, high + 1, 2**63 - 1)
+    assert dict(MLX.arguments.int32_arguments) == {
+        "index": "ValueError",
+        "pad": "TypeError",
+        "tile": "TypeError",
+        "repeat": "TypeError",
+        "like": "OverflowError",
+        "reshape": "OverflowError",
+        "broadcast_to": "OverflowError",
+    }
+
+    # --- index: lone int, tuple int, slice start/stop/step, gathered int ---
+    for v in out_of_range:
+        for key in (
+            v,
+            (v,),
+            (v, sr.IntArray((1,))),
+            (sr.IntArray((1,)), v),
+            slice(v, None),
+            slice(None, v),
+            slice(None, None, v),
+            (slice(v, None),),
+            (slice(None, v),),
+            (slice(None, None, v),),
+            (slice(None), ..., slice(v, None)),
+            (slice(None), ..., slice(None, v)),
+            (slice(None), ..., slice(None, None, v)),
+        ):
+            answer = mlx.index((1, 1), key)
+            assert isinstance(answer, sr.Refused) and answer.refusal.kind == "argument-overflow", (key, answer)
+            assert answer.refusal.raises == "Exception"
+    # Direct profile call preserves MLX's exact exception class before facade relabelling.
+    with _set_mlx():
+        raw = sr.index((1,), (high + 1,))
+        assert isinstance(raw, sr.Refused) and raw.refusal.kind == "argument-overflow"
+        assert raw.refusal.raises == "ValueError"
+    # np.int64 outside int32 is rejected too.
+    assert _kind(mlx.index((1,), (np.int64(high + 1),))) == "argument-overflow"
+    assert _kind(mlx.index((1,), slice(np.int64(low - 1), None))) == "argument-overflow"
+    # Boundaries inside int32 still answer normally.
+    assert mlx.index((1,), high) == sr.Known(())
+    assert mlx.index((1,), low) == sr.Known(())
+    assert mlx.index((1,), slice(high, None)) == sr.Known((0,))
+    assert mlx.index((1,), slice(low, None)) == sr.Known((1,))
+    assert mlx.index((1,), slice(None, high)) == sr.Known((1,))
+    assert mlx.index((1,), slice(None, low)) == sr.Known((0,))
+    assert mlx.index((1,), slice(None, None, high)) == sr.Known((1,))
+    assert mlx.index((1,), slice(None, None, low)) == sr.Known((1,))
+    # Precedence: bool refusal and zero-step Unknown stay ahead of int32 overflow.
+    assert _kind(mlx.index((1,), (high + 1, True))) == "index-boolean"
+    assert isinstance(mlx.index((1,), (slice(None, None, 0), high + 1)), sr.Unknown)
+    assert isinstance(mlx.index((1,), slice(high + 1, 0, 0)), sr.Unknown)
+
+    # --- pad, tile, repeat, like, reshape, broadcast_to ---
+    for v in out_of_range:
+        assert _kind(mlx.pad((1,), v)) == "argument-overflow"
+        assert _kind(mlx.pad((), v)) == "argument-overflow"
+        assert _kind(mlx.pad((1,), (0, v))) == "argument-overflow"
+        assert _kind(mlx.pad((1,), ((0, v),))) == "argument-overflow"
+        assert _kind(mlx.pad((1,), (-1, v))) == "argument-overflow"
+        assert _kind(mlx.pad((0,), v, mode="edge")) == "argument-overflow"
+        assert _kind(mlx.pad((1,), v, mode="reflect")) == "argument-overflow"
+        assert _kind(mlx.tile((1,), v)) == "argument-overflow"
+        assert _kind(mlx.tile((0,), (v,))) == "argument-overflow"
+        assert _kind(mlx.tile((1,), (-1, v))) == "argument-overflow"
+        assert _kind(mlx.repeat((1,), v)) == "argument-overflow"
+        assert _kind(mlx.repeat((0,), v, axis=0)) == "argument-overflow"
+        assert _kind(mlx.repeat((), v, axis=0)) == "argument-overflow"
+        assert _kind(mlx.repeat((1,), v, axis=5)) == "argument-overflow"
+        assert _kind(mlx.like((), (v,))) == "argument-overflow"
+        assert _kind(mlx.like((), (0, v))) == "argument-overflow"
+        assert _kind(mlx.like((), (-1, v))) == "argument-overflow"
+        assert _kind(mlx.reshape((), (v,))) == "argument-overflow"
+        assert _kind(mlx.reshape((0,), (0, v))) == "argument-overflow"
+        assert _kind(mlx.reshape((6,), (-1, -1, v))) == "argument-overflow"
+        assert _kind(mlx.reshape((6,), (-2, v))) == "argument-overflow"
+        assert _kind(mlx.broadcast_to((1,), (v,))) == "argument-overflow"
+        assert _kind(mlx.broadcast_to((0,), (v,))) == "argument-overflow"
+        assert _kind(mlx.broadcast_to((2, 3), (v,))) == "argument-overflow"
+        assert _kind(mlx.broadcast_to((1,), (-1, v))) == "argument-overflow"
+    # Direct profile calls preserve exact MLX classes for each rule.
+    with _set_mlx():
+        for rule, call, expected in (
+            ("pad", lambda: sr.pad((1,), np.int64(high + 1)), "TypeError"),
+            ("tile", lambda: sr.tile((1,), (np.int64(high + 1),)), "TypeError"),
+            ("repeat", lambda: sr.repeat((1,), np.int64(high + 1)), "TypeError"),
+            ("like", lambda: sr.like((), (np.int64(high + 1),)), "OverflowError"),
+            ("reshape", lambda: sr.reshape((), (np.int64(high + 1),)), "OverflowError"),
+            ("broadcast_to", lambda: sr.broadcast_to((1,), (np.int64(high + 1),)), "OverflowError"),
+        ):
+            answer = call()
+            assert isinstance(answer, sr.Refused) and answer.refusal.kind == "argument-overflow", (rule, answer)
+            assert answer.refusal.raises == expected, (rule, answer)
+    # Valid int32 boundaries still pass.
+    assert mlx.pad((), high) == sr.Known(())
+    assert mlx.pad((), low) == sr.Known(())
+    assert mlx.tile((1,), high) == sr.Known((high,))
+    assert mlx.tile((0,), (high,)) == sr.Known((0,))
+    assert _kind(mlx.tile((1,), low)) == "negative-size"
+    assert mlx.repeat((1,), high) == sr.Known((high,))
+    assert mlx.repeat((0,), high, axis=0) == sr.Known((0,))
+    assert _kind(mlx.repeat((1,), low)) == "negative-size"
+    assert mlx.like((), (0, high)) == sr.Known((0, high))
+    assert _kind(mlx.like((), (0, low))) == "negative-size"
+    assert mlx.reshape((0,), (0, high)) == sr.Known((0, high))
+    assert _kind(mlx.reshape((), (high,))) == "reshape-size"
+    assert mlx.broadcast_to((1,), (high,)) == sr.Known((high,))
+    assert _kind(mlx.broadcast_to((0,), (high,))) == "broadcast-to"
+    assert _kind(mlx.broadcast_to((1,), (low,))) == "broadcast-to-negative"
+
+    # String-encoded sizes outside int32 in like, reshape, broadcast_to, plus empty "()" string shapes.
+    assert mlx.like((), "()") == sr.Known(())
+    assert _kind(mlx.broadcast_to((1,), "()")) == "broadcast-to-rank"
+    assert _kind(mlx.like((), f"{low - 1}")) == "argument-overflow"
+    assert _kind(mlx.like((), f"({high + 1})")) == "argument-overflow"
+    assert _kind(mlx.reshape((), (f"{high + 1}",))) == "argument-overflow"
+    assert _kind(mlx.broadcast_to((1,), f"({low - 1})")) == "argument-overflow"
+    assert _kind(mlx.broadcast_to((1,), (f"{low - 1}",))) == "argument-overflow"
+
+    # Facts-pinned symbolic sizes outside int32.
+    over = sr.Facts().at_least("n", high + 1)
+    under = sr.Facts().equal("k", 0)
+    assert _kind(mlx.index((1,), slice(sr.sym("n"), None), facts=over)) == "argument-overflow"
+    assert _kind(mlx.index((1,), slice(sr.dims.sub(sr.sym("k"), 2**31 + 1), None), facts=under)) == "argument-overflow"
+    assert _kind(mlx.pad((1,), "n", facts=over)) == "argument-overflow"
+    assert _kind(mlx.tile((1,), ("n",), facts=over)) == "argument-overflow"
+    assert _kind(mlx.repeat((1,), "n", facts=over)) == "argument-overflow"
+    assert _kind(mlx.like((), ("n",), facts=over)) == "argument-overflow"
+    assert _kind(mlx.reshape((0,), (0, "n"), facts=over)) == "argument-overflow"
+    assert _kind(mlx.broadcast_to((1,), ("n",), facts=over)) == "argument-overflow"
+    # Unbounded symbolic size or bound allowing 2**31 - 1 does not overflow.
+    edge = sr.Facts().at_least("n", high)
+    assert not isinstance(mlx.broadcast_to((1,), ("n",), facts=edge), sr.Refused)
+    assert isinstance(mlx.pad((1,), "n"), sr.Unknown) or isinstance(mlx.pad((1,), "n"), sr.Known)
+
+    # --- broadcast bug guard (mx.broadcast_shapes SIGABRTs on two operands past int32) ---
+    for args in (
+        ((0,), (high + 1,)),
+        ((1,), (high + 1,)),
+        ((high + 1,),),
+        ((0,), (2**63 - 1,)),
+        ((0,), ("n",)),
+    ):
+        facts = over if args == ((0,), ("n",)) else None
+        answer = mlx.broadcast(*args, facts=facts)
+        if args == ((0,), ("n",)) and facts is None:
+            continue
+        assert isinstance(answer, sr.Unknown) and "32-bit" in answer.reason, (args, answer)
+    assert mlx.broadcast((high,),) == sr.Known((high,))
+    assert _kind(mlx.broadcast((0,), (high,))) == "broadcast"
+
+
+def test_mlx_like_numpy_scalar() -> None:
+    """MLX 0.32.5 raises `RuntimeError (std::bad_cast)` when `mx.zeros` receives a bare NumPy integer scalar."""
+    mlx = sr.library("mlx")
+    assert "like" in mlx.bugs
+    for scalar in (np.int64(2), np.int32(2), np.int8(2), np.uint8(2), np.int64(0), np.int64(-1), np.int64(2**31)):
+        answer = mlx.like((), scalar)
+        assert isinstance(answer, sr.Unknown) and "std::bad_cast" in answer.reason, (scalar, answer)
+    assert mlx.like((), 2) == sr.Known((2,))
+    assert mlx.like((), (np.int64(2),)) == sr.Known((2,))
+    assert mlx.like((), (np.int32(2), np.int8(3))) == sr.Known((2, 3))
+
+
+def _set_mlx() -> Any:
+    """Context manager activating `MLX` directly (without facade relabelling)."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def active() -> Any:
+        token = sr._context.LIBRARY.set(MLX)
+        try:
+            yield
+        finally:
+            sr._context.LIBRARY.reset(token)
+
+    return active()

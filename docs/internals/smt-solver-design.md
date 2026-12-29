@@ -50,8 +50,66 @@ Soundness invariant: if Z3 returns `z3.unknown` (for example on a hard nonlinear
 Performance rules:
 
 - **Lazy import:** `_smt.py` imports `z3` inside a cached loader on the first Tier 2 query, so `import shaperules` stays fast (< 20 ms) when only concrete or simple symbolic calls run.
-- **Deterministic resource limit (`rlimit`):** Every Z3 solver sets `s.set("rlimit", RLIMIT)` (default `RLIMIT = 100_000`, about 1–5 ms) instead of a wall-clock timeout. Because `rlimit` counts internal solver steps, property tests stay deterministic across fast local CPUs and busy CI runners.
+- **Resource limit (`rlimit`), never a clock:** Every solver sets `rlimit` (`DEFAULT_RLIMIT = 100_000`). It counts solver steps, so the answer does not depend on the machine's load. It is no bound on time by itself: most queries take 1 to 5 ms, a hard one about 0.1 s, and one with long coefficients about 1 s a pass. Section 2.1 gives what keeps those numbers true.
+- **Sizes tried first:** Most questions have no proof, and one assignment that breaks the claim shows it. Before Z3 is asked, `src/shaperules/_witness.py` tries about ten small assignments, and one more for each name, that keep to every fact as stated. For example, `b*c == b*g` fails at `b = 2`, `c = 3`, `g = 5`, so the answer is "not proven" after about 0.1 ms. The assignments depend on the question alone, and an assignment only ever shows that a proof does not exist, so no answer rests on them that Z3 could contradict. In the searches of [#356](https://github.com/sofeikov/shaperules/issues/356) and [#357](https://github.com/sofeikov/shaperules/issues/357) this settles more than nine questions in ten.
 - **Memoization:** `Facts` and `PolyForm` are immutable and hashable, so `_smt.py` caches small proof queries with `functools.lru_cache` to avoid repeating identical solver calls inside loops and `Cases` expansion.
+
+### 2.1 The same question gets the same answer, in bounded time
+
+The answer to a query depends on the question alone. It does not depend on earlier calls, on the order the facts were stated in, or on the machine's load ([#279](https://github.com/sofeikov/shaperules/issues/279)). Four rules give that:
+
+- **A context for each query.** In a shared `z3.Context`, earlier queries number the terms, and the numbers steer the search. A hard query then ends within `rlimit` after three unrelated calls and not after five. A new context costs under 1 ms.
+- **Sorted facts.** Equal `Facts` can be stated in any order, so `_canonical` sorts them and drops repeats before Z3 or the cache sees them.
+- **The SMT core alone (`z3.SimpleSolver`).** `z3.Solver` first runs a chain of tactics, and some of them stop on a wall-clock timeout. On a busy machine the same query can then answer `unknown`.
+- **No exact real algebra (`smt.arith.nl.nra` and `smt.arith.nl.nra_check_assignment` are off).** That step computes resultants of polynomials, and `rlimit` does not count the work. Some systems of two quadratic equations in two names did not finish in 8 seconds, so no limit on the size of a system makes it safe.
+
+`rlimit` does not bound the time of one query by itself, since it counts the steps of the search and not the work inside a step ([#321](https://github.com/sofeikov/shaperules/issues/321)). Profiles of queries that ran for a minute or did not end showed that work in three forms:
+
+- **Long integers.** An operation on two integers counts once, whatever their length. The integers of the question can be long themselves: two equations, each on a product of two linear forms in five names with 60-digit coefficients, did not end in 50 s. And where a name has no upper bound, Z3 can put a product into the next one, and the integers double in length each time. For `(a+b-1)` to the power 5 they had 10,000 digits after about 1,300 learned clauses, and one step of the simplex then took seconds.
+- **Long products.** Z3 looks at each way to split a product in two. A product of `k` factors has about `2**k` splits, and none of them is counted. `(n-1)` to the power 24 did not end in 12 s for that reason.
+- **Gröbner bases.** The polynomials and their coefficients get longer with each simplification.
+
+Six rules keep all three small. None of them reads a clock:
+
+- **No size over `2**256` (`_LARGEST`).** Z3 gets that bound on each name as an assumption, not as a fact. A solution it finds is a solution of the question. A contradiction counts only where Z3 did not use an assumption for it. For example, `n >= 2**300` contradicts the assumption, and a pass that assumes it answers `unknown`.
+- **Fewer steps for a long question (`_FULL_BITS = 2048`).** Z3 gets at most `rlimit * 2048 / bits` steps in a pass, where `bits` is the length of all integers of the question together: coefficients, constants and the divisors of floor divisions. For example, 30 terms with 200-bit coefficients have 6000 bits, so no pass gets more than a third of `rlimit`. A question of up to about 680 bits, as nearly all questions about shapes are, keeps every limit in full.
+- **No integer over 512 bits (`_MAX_BITS`).** With longer ones even a pass of a few steps could take 10 s, so they never reach Z3. A fact that holds one is left out, and a question that holds one is undecided.
+- **Short products (`_MAX_SPLITS = 2**13`).** The products of one formula may have that many splits in all: a formula of two terms may have 12 factors in each, and one of 64 terms 7. A longer product reaches Z3 in groups, with a new variable for each group. With a limit of 8, `n` to the power 9 is sent as `p*n`, with `p` equal to `n` to the power 8. The question stays the same.
+- **No search for the bounds of products in a long pass (`smt.arith.nl.optimize_bounds` is off).** That step makes most of the long integers.
+- **Short runs of the Gröbner basis (`smt.arith.nl.grobner_max_simplified` is 50).** The long passes of a query with a grouped product build no basis at all, since a basis puts the groups back together.
+
+A query has up to six passes, and the next one runs where the last answers `unknown`. The first three are short: each gets a twentieth of `rlimit` and assumes no bound. In so few steps no integer gets long. The first runs as described, the second without branching, and the third without Gröbner bases. The last three repeat them with the bound on each name: the first of them with the full `rlimit`, and the other two with three times that. The first pass alone decides about 98 of 100 queries of the test suite. Of 16,000 random hard queries, of degree up to 30, the longest took 9.4 s and 99 of 100 took under 1 s. Of 1,600 random queries with integers of up to 2000 bits, the longest took 9.1 s. The slowest queries found have many coefficients of 100 to 350 bits: of 500 such queries, one took 16 s and 19 took over 5 s. In a later set of 939, one system of equations with 8386 bits took 97 s, over its passes with and without the facts. These limits come from measurements on Z3 5.5.0, the oldest release shaperules takes: Z3 gives no promise for the time of one step.
+
+A question that the three short passes leave open is asked again in fewer names (section 2.2), with the short passes and the first long one. Only what is still open then gets the three long passes as it was written. Where pinned names are looked for (`solve_unique`), the long passes come first, since the names found depend on the solutions found. So a question makes at most ten checks, and at most 8.3 times `rlimit` steps in place of 7.15.
+
+Two exact checks in Python settle common cases that the passes leave open: a sum of squares is never negative (`n*n + m*m - 2*n*m >= 0`), and a stated `n != m` proves `n*n != m*m`, since `n*n - m*m == (n - m)*(n + m)`.
+
+Some questions stay undecided. For example, `n*n == m*m` with `n != m` has no solution, and `Facts` does not raise `Contradiction` for it.
+
+### 2.2 The facts are put into the question
+
+Z3 does not see by itself that `b*d == 8*b*(d//8)` where 8 divides `d`, since the names `b` and `d` meet in a product. The exact real algebra that is off (section 2.1) decided some of these, and so did a tactic of `z3.Solver` that puts equalities into the question. `_rewritten` does that step in Python, exactly and with no clock ([#349](https://github.com/sofeikov/shaperules/issues/349)). It takes one name after the other out of the facts:
+
+- **A name that is equal to a formula becomes the formula.** `d == h*k` puts `h*k` for `d`, in the other facts and in the question. Equalities that are left over stay facts: with `d == g*m` too, `h*k == g*m` stays. A formula that may be negative, as `b*c - 1` may, is stated to be at least 0, since the name was a size.
+- **A name that an integer divides becomes that integer times a new name.** With `8 | n` and `12 | n`, `n` becomes `24*k`. The divisions then fold in `forms.floor_div`: `(24*k)//8` is `3*k`. The new name holds a space, which no name of a user does.
+- **A name that a quadratic equation gives one size becomes that size.** `n*n + n == 10302` gives 101, by a square root in integers. The equation may hold one floored division, as `n*(n-1)//2 == 4950` does: `_sizes` tries each remainder. The equations of `match_shapes` count as facts here, so `h*w == 50176` with `h + w == 448` first loses `h`, and then `w` is 224.
+
+Then both sides of a comparison lose the factor that they share. No atom is negative, so `b*x <= b*y` is `b == 0 or x <= y`, and `b*x != b*y` is `b != 0 and x != y`. Both are exact, so a refusal still needs a proof that `b` is not 0.
+
+For example, take `b*h*k == b*g*m` with `d == h*k` and `d == g*m`. The facts become `h*k == g*m`, and the question becomes `b == 0 or h*k == g*m`. Z3 proves it in the first pass.
+
+The new question has a solution where the old one has: each step only leaves out a name whose value the others give, and no fact is dropped. So a proof, a refusal and a solution of the new question all hold for the old one, and `_Question.size` works out the names that were left out. Each step uses up an equality or a divisor, so equalities in a circle end. The facts are sorted first, so the order in which they were stated does not count.
+
+The result stays short: a formula of more than 64 terms, 256 atoms (`_MAX_ATOMS`) or a coefficient over 512 bits stops this step, and the names then stay as they are. The rules of section 2.1 for integers and products count for the new question too. Formulas that are put into each other give higher products and longer integers, and `rlimit` does not count that work. So two rules are stricter for the new question:
+
+- **Not asked over 2048 bits (`_FULL_BITS`).** With seven facts of degree up to 11 and integers of about 330 bits, the first short pass took 15.6 s on the rewritten question and 0.06 s on the one as written.
+- **No Gröbner basis beside a split product, in the short passes too.** On a question of 927 bits with facts of high degree, the first short pass took 7.8 s with one. The whole question now takes 0.15 s.
+
+Some kinds of questions about products stay open:
+
+- **A product of bounds**, as `m*a <= n*h` with `m <= n` and `a <= h`, or `4*(h//2)*(w//2) <= h*w`. This needs a new name for each difference, as `n = m + r`.
+- **A difference of two quadratic formulas under a floor**, as `n*(n+1)//2 != m*(m+1)//2` with `n != m`.
+- **A quadratic equation with two sizes that fit**, or one in two names that no other equation joins. Z3 gets these as they are.
 
 ## 3. Core module: `src/shaperules/_smt.py`
 
@@ -60,7 +118,7 @@ All `import z3` usage is isolated inside `src/shaperules/_smt.py`. Every functio
 ### 3.1 Exact translation from `shaperules` to Z3
 
 - **Variables and domain:** Every named size `name` maps to one `z3.Int(name)` constrained by `x >= 0`. Each `ANY` (`AnyDim`) maps to a fresh `z3.Int(f"__any_{i}")` with `>= 0` so two `ANY` sizes never alias.
-- **`PolyForm` and `Floor`:** A `PolyForm` translates term by term into a sum of products of `z3.Int` atoms. Each `Floor(inner, div)` translates to `to_z3(inner) / div`. In SMT-LIB2 integer theory, division by a positive integer constant `div > 0` is Euclidean division: $x = q \cdot \text{div} + r$ with $0 \le r < \text{div}$. For `div > 0`, that equals floor division $\lfloor x / \text{div} \rfloor$ for all integers $x$ (positive, zero, and negative), matching Python's `//` exactly. For example, `n//2 + (n + 1)//2 == n` translates to `n / 2 + (n + 1) / 2 == n`, whose negation is `unsat`, proving `dims.equal("n//2 + (n + 1)//2", "n") == True`.
+- **`PolyForm` and `Floor`:** A `PolyForm` translates term by term into a sum of products of `z3.Int` atoms, and a long product in groups (section 2.1). Each `Floor(inner, div)` translates to `to_z3(inner) / div`. In SMT-LIB2 integer theory, division by a positive integer constant `div > 0` is Euclidean division: $x = q \cdot \text{div} + r$ with $0 \le r < \text{div}$. For `div > 0`, that equals floor division $\lfloor x / \text{div} \rfloor$ for all integers $x$ (positive, zero, and negative), matching Python's `//` exactly. For example, `n//2 + (n + 1)//2 == n` translates to `n / 2 + (n + 1) / 2 == n`, whose negation is `unsat`, proving `dims.equal("n//2 + (n + 1)//2", "n") == True`.
 - **`Facts`:** `facts_to_z3(facts)` translates `facts._stated` directly (skipping `rank>=` facts on `Run`s):
   - `(who, ">=", b)` $\to$ `x >= b`
   - `(who, "<=", b)` $\to$ `x <= to_z3(b)`
@@ -192,7 +250,17 @@ Concrete examples solved by one `joint_unsat` call:
 - `sr.matmul(("n-5", 2, "n"), (3, 4, 5))` $\to$ `Refused("matmul-core", ...)` (core alone is `unsat` under `n - 5 >= 0`).
 - `sr.tensordot(("a+b", "a-b"), (10, 3), axes=2)` $\to$ `unsat` $\to$ `Refused("tensordot-size", ...)`.
 
-Fast-path gate: call `joint_unsat` only when a rule has at least two undecided axes (or one undecided axis with `facts` that did not already settle it) and no axis is already `Refused`. Concrete shapes (`_fast.py`) and 0- or 1-doubt calls pay zero Z3 cost.
+What a rule asks must not depend on the facts, so that a proof without facts stands with them ([#295](https://github.com/sofeikov/shaperules/issues/295)):
+
+- The constraints are those of every axis whose sizes differ as written, also of an axis that the facts settle. The facts then only add to the question, and where Z3 answers `unknown`, the fallback to `stated=()` is the question asked without facts. For example, with `m == 3`, `sr.tensordot(("n-5", "m", "n+m"), (3, 7), 2)` still asks about the pair `m` and 3. Without that pair, `n+m` against 7 fits at `m = 0`.
+- `matmul` and `vecdot` ask about the sizes summed over by themselves also where the facts refuse the leading axes (`elementwise.fit_at_once`). For example, `sr.vecdot((0, 0, 0), (0, "n-1", "k+n"))` is `Refused("vecdot-core")` with and without `n % 3 == 0`.
+
+Fast-path gate, in two steps:
+
+- A rule calls `joint_unsat` only while its answer is in doubt. An answer that is already `Known` or `Refused` asks nothing. Refused leading axes do not settle `matmul` or `vecdot` while the sizes summed over are in doubt, so the rule still asks about those sizes.
+- `joint_unsat` then skips Z3 unless it finds something that ties the sizes together. It asks when two constraints share a name, when the only constraint shares a name with a size that has a negative term (`n-5`), or when the facts say more than integer bounds and values (a divisor, an excluded value, a relation between names). The constraints of axes that the facts settle count here too.
+
+So this check costs no Z3 call for concrete shapes, for `("n",)` against `("m",)`, or for `("n", "k")` against `("m", "l")`. The predicates of `dims` that decide each axis have their own gate.
 
 ### 6.2 Multi-library exception-class soundness
 
@@ -219,7 +287,7 @@ On `broadcast(("n", "n"), (2, 3))` without facts, `n = 1` succeeds so `joint_uns
 
 Making `z3-solver` a required dependency touches these project files:
 
-- **`pyproject.toml` and `uv.lock`:** Set `dependencies = ["z3-solver>=4.12"]`, update project `description` (remove "no dependencies", state "without installing NumPy, PyTorch, JAX, or MLX"), and add `[[tool.mypy.overrides]]` with `module = ["z3", "z3.*"]` and `ignore_missing_imports = true`.
+- **`pyproject.toml` and `uv.lock`:** Set `dependencies = ["z3-solver>=5.5.0"]` (on 5.1 to 5.4.0 and some 4.x releases a query of high degree does not return, see section 2.1), update project `description` (remove "no dependencies", state "without installing NumPy, PyTorch, JAX, or MLX"), and add `[[tool.mypy.overrides]]` with `module = ["z3", "z3.*"]` and `ignore_missing_imports = true`.
 - **CI workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`):**
   - `src/shaperules/_smt.py` is automatically covered by `src/shaperules` in `profile_reads` and `properties` `reads`. No new CI job or matrix entry is added.
   - The `wheel` job ("no NumPy installed") stays intact and still asserts `'numpy' not in sys.modules`; `uv pip install dist/*.whl` installs `z3-solver` automatically.
@@ -232,7 +300,7 @@ Making `z3-solver` a required dependency touches these project files:
 
 Four decisions are open for review before implementation starts in this pull request:
 
-1. **Deterministic resource limit (`rlimit`):** Use `rlimit = 100_000` (deterministic step budget, ~1–5 ms) instead of wall-clock `timeout` so CI and Hypothesis runs never flake on loaded runners. Confirm this approach.
+1. **Deterministic resource limit (`rlimit`):** Use `rlimit = 100_000` instead of wall-clock `timeout` so CI and Hypothesis runs never flake on loaded runners. `rlimit` alone is not enough for that: see section 2.1.
 2. **Pyodide playground removal timing:** Remove `docs/playground.md` and `docs/javascripts/shaperules-live.js` in this pull request alongside adding `z3-solver`, or keep the docs/playground cleanup in a dedicated commit at the end of this PR?
 3. **Scope boundary for this pull request:** Land `_smt.py`, `pyproject.toml` (`z3-solver`), `Facts`/`dims`/`cases` Z3 fallback, `match_shapes`, and cross-axis `joint_unsat` (covering `#263` plus the `#264` polynomial/quadratic wins that come free from Z3) in this PR. Leave `layout.overlap`/`in_place` (`#266`), `_slices.py` (`#265`), `Facts.not_equal(a, b)` (`#267`), and new public APIs (`witness()`, `Condition.implies()`) for follow-up PRs built on `_smt.py`. Confirm this scope.
 4. **Sharpening `Unknown.likely` on broadcast rules:** Confirm setting `Unknown.likely = Refused(...)` when `joint_unsat(..., assume_large=True)` is `True` on `broadcast`, `broadcast_to`, `matmul`, and `vecdot`.

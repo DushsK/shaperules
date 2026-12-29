@@ -35,7 +35,7 @@ $$\text{offset} + i \cdot \text{strides}_0 + j \cdot \text{strides}_1.$$
 
 A layout claims where each element lies, and nothing else. The stride of an axis of length 1 is never used to find an element, and neither is anything about an array with no elements. NumPy gives those values that depend on how the array was made, and they are not part of an answer.
 
-`Layout(...)` and every public function in `shaperules.layout` validate their arguments through the same exact-type gate as the shape rules ([Supported arguments](../reference/arguments.md)): shapes, strides, offsets, axes and index keys require supported types and integer bounds (`[-2**63, 2**63 - 1]` for sizes, strides, offsets and indices; `[-2**31, 2**31 - 1]` for axes), and unsupported forms such as NumPy arrays, `np.uint64`, `np.bool_` or `__index__` objects raise `sr.UnsupportedArgument` (or `TypeError` in `Layout(...)`).
+Every public function in `shaperules.layout` validates its arguments through the same exact-type gate as the shape rules ([Supported arguments](../reference/arguments.md)): shapes, strides, offsets, axes and index keys require supported types and integer bounds (`[-2**63, 2**63 - 1]` for sizes, strides, offsets and indices; `[-2**31, 2**31 - 1]` for axes), and unsupported forms such as NumPy arrays, `np.uint64`, `np.bool_` or `__index__` objects raise `sr.UnsupportedArgument`. `Layout(...)` validates the same exact types (`UnsupportedArgument` for unsupported forms), but accepts any exact `int` for `strides` and `offset` without bounding them to `[-2**63, 2**63 - 1]`, since rules such as `layout.index` can produce larger strides.
 
 ## Views
 
@@ -121,7 +121,7 @@ False
 
 ```
 
-When `c_contiguous`, `f_contiguous`, `ravel`, `reshape`, `index` or `squeeze` answers `Unknown` because a size may be 0, 1, or past a slice bound, its [`.cases`](answers.md#the-cases) split the sizes into exact branches. Inside `.cases` of `reshape` and `ravel`, a branch that copies is marked `Refused` with kind `reshape-copies` (whereas a proven copy returned directly from the rule is `Known(Reshaped(view=False, ...))`), which lets [`sr.requires(..., no_copy=True)`](requires.md#no-copy) drop copying paths alongside raising ones:
+When `c_contiguous`, `f_contiguous`, `ravel`, `reshape`, `index` or `squeeze` answers `Unknown` because a size may be 0, 1, or past a slice bound, its [`.cases`](answers.md#the-cases) split the sizes into exact branches. Inside `.cases` of `reshape` and `ravel`, a branch that copies is marked `Refused` with kind `reshape-copies` (whereas a proven copy returned directly from the rule is `Known(Reshaped(view=False, ...))`), which lets [`sr.requires(..., no_copy=True)`](requires.md#no-copy) drop copying paths alongside raising ones. `.cases` is `None` where there are too many of them:
 
 ```python
 >>> t_mn = layout.transpose(layout.c_order(("m", "n"))).unwrap()
@@ -166,7 +166,7 @@ Known(value=False)
 
 ```
 
-Two fast proofs give `Known(False)`: apart offset ranges (`u[:3]` and `u[3:]`), or a stride divisor separating the first offsets (`u[::2]` and `u[1::2]`, or columns `a[:, 0]` and `a[:, 1]` with stride `m`). Beyond those, a bounded linear Diophantine solver (extended Euclidean algorithm with parameter interval intersection, contiguous axis coalescing, and modular block decomposition along a shared stride unit) proves disjointness and non-first collisions for 1D and symbolic-stride views such as `Layout((2,), (2,), 0)` against `Layout((2,), (3,), 1)`, `u[1::2]` against `u[::3]`, `a[::2]` against `a[1::2]`, and `a[:, ::2]` against `a[:, 1::2]`. Remaining integer-stride layouts with at most 8 total active axes fall back to a gated Z3 QF_LIA check.
+Two fast proofs give `Known(False)`: apart offset ranges (`u[:3]` and `u[3:]`), or a stride divisor separating the first offsets (`u[::2]` and `u[1::2]`, or columns `a[:, 0]` and `a[:, 1]` with stride `m`). Beyond those, a bounded linear Diophantine solver (extended Euclidean algorithm with parameter interval intersection, contiguous axis coalescing, and modular block decomposition along a shared stride unit) proves disjointness and non-first collisions for 1D and symbolic-stride views such as `Layout((2,), (2,), 0)` against `Layout((2,), (3,), 1)`, `u[1::2]` against `u[::3]`, `a[::2]` against `a[1::2]`, and `a[:, ::2]` against `a[:, 1::2]`. Remaining integer-stride layouts with at most 8 total active axes fall back to a gated Z3 QF_LIA check, and any still-undecided pair falls back to a general bounded Z3 disjointness check (`prove_layouts_disjoint`).
 
 `Known(True)` needs a proven element in both, either from the first element of one layout, from the 1D Diophantine solver, from block decomposition, or from a minimal-index witness verified universally with Z3. Anything else is `Unknown`, and the reason says which element would settle it:
 
@@ -218,9 +218,18 @@ The operand is broadcast to the target's shape as an assignment broadcasts its r
 
 ```
 
+Where the facts leave a size of the operand at 1 or the target's, that axis may be stretched or not, and a `Known` holds for both. Reading `u[:n]` backward into `u[:2]` is safe at `n = 1` and not at `n = 2`:
+
+```python
+>>> short = sr.Facts().at_least("n", 1).at_most("n", 2)
+>>> layout.in_place(layout.Layout((2,), (1,)), layout.Layout(("n",), (-1,), 1), facts=short)
+Unknown(reason='the loop in place is not proven safe; the facts leave open over which axes (n,) is stretched to (2,)', likely=Known(value=False))
+
+```
+
 `Known(True)` has these proofs. The loop has at most one step. The two share no element, as `overlap` proves, and the target holds each element once, or two steps that write one element read one element. Each step reads the element it writes. The target's elements rise in the buffer in C order, and each step reads at or past the element it writes, as for `u[:-1] = u[1:]`; or they fall, and it reads at or before. Or the operand's strides are the target's, and the first axis on which a step and the step that writes what it reads differ says the reader comes first; that covers views whose axes run in opposite directions, such as rows reversed and columns not.
 
-`Known(False)` needs a step named that reads what an earlier step wrote, or two steps named that write one element from two, for every assignment. When the fast checks leave `in_place` undecided, it reuses the same Diophantine solver (with `i < j`), exact 2D GCD target injectivity/self-collision, block decomposition (solving cases like `a[::-1] = a[0]`), and a gated Z3 QF_LIA check for integer-stride layouts of active rank at most 4. Anything else is `Unknown`, and the reason names the pair of steps that would settle it:
+`Known(False)` needs a step named that reads what an earlier step wrote, or two steps named that write one element from two, for every assignment. When the fast checks leave `in_place` undecided, it reuses the same Diophantine solver (with `i < j`), exact 2D GCD target injectivity/self-collision, block decomposition (solving cases like `a[::-1] = a[0]`), a gated Z3 QF_LIA check for integer-stride layouts of active rank at most 4, and a general bounded Z3 safety check (`prove_in_place_safe`). Anything else is `Unknown`, and the reason names the pair of steps that would settle it:
 
 ```python
 >>> two = sr.Facts().at_least("n", 2)

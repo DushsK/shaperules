@@ -33,14 +33,17 @@ from ._gate import gated
 from ._libraries.records import PadNegative, ScalarRepeat
 from ._read import (
     INTP,
+    _AxisInt,
     as_integer,
     casts,
     checks_intp,
+    default_int_bound,
     element_kind,
     is_bool,
     is_numpy_scalar,
     is_one,
     one_axis,
+    past_int32,
     past_intp_in,
     ravelled,
     shape_argument,
@@ -60,11 +63,13 @@ from .dims import (
     as_shape,
     at_least,
     at_most,
+    bounds,
     can_be,
     dim,
     equal,
     fmt,
     fmt_shape,
+    listed,
     mul,
     never_negative,
     normalize,
@@ -87,7 +92,7 @@ Count = DimLike
 PadWidth = Count | Sequence[Count] | Sequence[Sequence[Count]]
 """The `pad_width` argument of `pad`: one width, one pair, or one pair per axis."""
 
-Kth = int | Sequence[int]
+Kth = _AxisInt | Sequence[_AxisInt]
 """The `kth` argument of `partition`: one index, or several."""
 
 PAD_MODES = (
@@ -128,6 +133,11 @@ def like(
     too_large = past_intp_in("like", wanted)
     if too_large is not None:
         return too_large
+    if "like" in library.arguments.int32_arguments:
+        like_items = listed(wanted) if isinstance(wanted, str) else cast("Iterable[object]", wanted)
+        wide_int32 = past_int32("like", like_items, "size")
+        if wide_int32 is not None:
+            return wide_int32
     if not isinstance(wanted, str) and any(isinstance(d, int) and d < 0 for d in wanted):  # type: ignore[attr-defined]
         return refused("negative-size", f"the shape {tuple(wanted)} has a negative size")  # type: ignore[arg-type]
     out = ranked(wanted)  # type: ignore[arg-type]
@@ -136,7 +146,13 @@ def like(
     doubtful = [size for size in out if not isinstance(size, AnyDim) and not never_negative(size)]
     if doubtful:
         # A size such as `n - 1`: refused where it is negative, which a size is not likely to be.
-        return Unknown(f"like: the size {fmt(doubtful[0])} in {fmt_shape(out)} may be negative", Known(out))
+        # A size such as `1 - n` is negative wherever no name is 0 or 1: likely refused.
+        likely: Known[Shape] | Refused = (
+            refused("negative-size", f"the shape {fmt_shape(out)} has a negative size")
+            if any(below_when_large(size, 0) for size in doubtful)
+            else Known(out)
+        )
+        return Unknown(f"like: the size {fmt(doubtful[0])} in {fmt_shape(out)} may be negative", likely)
     return Known(out)
 
 
@@ -158,7 +174,9 @@ def pad(
     Args:
         shape: The shape of the array.
         pad_width: The widths: integers, or sizes such as `"k"`. A size
-            that may be negative, such as `k - 1`, answers `Unknown`.
+            that may be negative, such as `k - 1`, answers `Unknown`, but
+            where a negative width crops, as in torch's constant mode, and
+            the axis is always long enough.
         mode: The `mode=` argument.
         facts: Facts about the names, which the proofs use. None states none.
 
@@ -166,8 +184,9 @@ def pad(
         The padded shape. NumPy raises `ValueError` where this answers
         `Refused`: a negative width, widths that do not fit the number of
         axes, or an empty axis padded in a mode that reads the array. The
-        library's `Functions` record says which modes pad every axis, what
-        a negative width does and whether one-element sequences are taken.
+        library's `Functions` record says which modes pad only the last
+        axes of a batch, as torch's `reflect` does, what a negative width
+        does and whether one-element sequences are taken.
 
     Example:
         >>> from shaperules import fmt_shape, pad
@@ -182,16 +201,23 @@ def pad(
             return typed
     elif mode not in PAD_MODES:
         return Unknown(f"pad: mode {mode!r} is not covered")
+    if "pad" in library.arguments.int32_arguments:
+        wide_int32 = past_int32("pad", _leaves(pad_width)[0], "width")
+        if wide_int32 is not None:
+            return wide_int32
     functions = library.functions
     if functions.pad_modes is not None and mode in PAD_MODES and mode not in functions.pad_modes:
         return Unknown(f"pad: {library.name}'s pad has no mode {mode!r}")
-    if mode in PAD_MODES and mode != "constant" and functions.pad_constant_only:
-        return refused("pad-mode", f"pad: mode {mode!r} does not pad every axis; only 'constant' does")
+    last_axes = functions.pad_last_axes is not None and mode in PAD_MODES and mode != "constant"
+    if last_axes and mode not in cast("frozenset[str]", functions.pad_last_axes):
+        return refused("pad-mode", f"pad: {library.name}'s pad has no mode {mode!r}")
     refuse_negative = functions.pad_negative is PadNegative.REFUSED
     read = _pad_pairs(pad_width, len(operand), refuse_negative, functions.pad_single_widths)
     if isinstance(read, Refused):
         return read
     pairs, widths = read
+    if last_axes:
+        return _pad_last_axes(operand, pairs, mode)
     # NumPy refuses a negative width before it looks up the mode or reads the array: one that may be negative
     # leaves the refusal that follows in doubt.
     maybe_negative: str | None = None
@@ -211,28 +237,33 @@ def pad(
     empty_refusals: list[Refused | None] = []
     doubt: str | None = None
     likely_refused: Refused | None = None
-    has_crop = False
-    crop_unsure = False
+    crops = functions.pad_negative is PadNegative.CROPS and mode == "constant"
     if maybe_negative is not None and not operand:
         # Refused wherever it is written, so on an array with no axes too.
         doubt = f"pad: a width in {_written(pad_width)} may be negative, which is refused"
+        if any(below_when_large(width, 0) for width in widths):
+            likely_refused = negative_refusal
     for axis, (size, (before, after)) in enumerate(zip(operand, pairs, strict=True)):
-        if at_most(before, -1) or at_most(after, -1):
-            if functions.pad_negative is not PadNegative.CROPS or mode != "constant":
-                return negative_refusal
-            cropped, crop_piece, unsure = _cropped(size, before, after, axis)
+        signed = not all(isinstance(width, AnyDim) or never_negative(width) for width in (before, after))
+        if signed and crops:
+            cropped, crop_piece = _cropped(size, before, after, axis)
             parts.append(cropped)
             crop_pieces.append(crop_piece)
             empty_refusals.append(None)
-            has_crop = True
-            crop_unsure = crop_unsure or unsure
             continue
+        if signed and (at_most(before, -1) or at_most(after, -1)):
+            return negative_refusal
         out_axis = add(add(size, before), after)
         parts.append(out_axis)
         crop_pieces.append(out_axis)
-        if not all(isinstance(width, AnyDim) or never_negative(width) for width in (before, after)):
+        if signed:
+            if at_most(out_axis, -1):
+                # A width is negative whatever the names are, though neither is on its own, as in `(k - 9, -k)`.
+                return negative_refusal
             doubt = doubt or f"pad: the widths {_written((before, after))} of axis {axis} may be negative"
-            crop_unsure = True
+            if likely_refused is None and (below_when_large(before, 0) or below_when_large(after, 0)):
+                # A width such as `1 - k` is negative wherever no name is 0 or 1.
+                likely_refused = negative_refusal
         if mode in ("constant", "empty") or (before == 0 and after == 0) or not can_be(size, 0):
             empty_refusals.append(None)
             continue
@@ -241,14 +272,13 @@ def pad(
             f"pad: axis {axis} of {fmt_shape(operand)} holds no element, and mode {mode!r} reads the array",
             axis=axis,
         )
+        if likely_refused is None and below_when_large(size, 1) and _extends_when_large(before, after):
+            # Empty and extended wherever no name is 0 or 1, as an axis of `2 - m` padded by 1 is, or one of 0
+            # padded by `k`: the likely reading is the refusal.
+            likely_refused = refusal
         if not at_most(size, 0):
             doubt = doubt or f"pad: mode {mode!r} refuses to extend axis {axis}, of size {fmt(size)}, when it is 0"
             empty_refusals.append(refusal)
-            if likely_refused is None and below_when_large(size, 1) and not (
-                below_when_large(before, 1) and below_when_large(after, 1)
-            ):
-                # Empty wherever no name is 0 or 1, as an axis of `2 - m` is: the likely reading is the refusal.
-                likely_refused = refusal
         elif can_be(before, 0) and can_be(after, 0):
             # Widths that are sizes, as `k`: refused unless both are 0.
             doubt = doubt or f"pad: mode {mode!r} refuses to extend axis {axis}, which holds no element, by " + (
@@ -264,14 +294,10 @@ def pad(
                 [partial(_pad_split, operand, pairs, widths, negative_refusal, (), None, refusal)],
             )
     answer = assemble(parts)
-    if has_crop:
-        if isinstance(answer, Unknown) and not crop_unsure:
-            return with_cases(answer, crop_pieces)
-        return answer
+    if isinstance(answer, Unknown):
+        return with_cases(answer, crop_pieces)
     if doubt is not None and isinstance(answer, Known):
         unknown = Unknown(doubt, answer if likely_refused is None else likely_refused)
-        if functions.pad_negative is PadNegative.CROPS:
-            return unknown
         checked_widths = widths if refuse_negative else [w for pair in pairs for w in pair]
         return with_cases(
             unknown,
@@ -383,8 +409,8 @@ def _written(value: object) -> str:
 @uses_facts
 def diff(
     shape: ShapeLike | str,
-    n: int = 1,
-    axis: int = -1,
+    n: _AxisInt = 1,
+    axis: _AxisInt = -1,
     prepend: ShapeLike | str | None = None,
     append: ShapeLike | str | None = None,
     *, facts: Facts | None = None,
@@ -423,10 +449,11 @@ def diff(
         early = _numpy_diff_order(operand, n, axis)
         if early is not None:
             return early
-    wide = one_axis("diff", axis) or wide_axes("diff", axis)
+    wide = one_axis("diff", axis, allow_none=False) or wide_axes("diff", axis)
     if wide is not None:
         return wide
-    n = as_integer(n)  # type: ignore[assignment]
+    axis = _index(axis)
+    n = _index(n)
     if not operand and functions.diff_needs_an_axis:
         # Such a library checks the array before the order, so a negative `n` is refused for it too.
         return refused("diff-scalar", "diff: the array has no axes")
@@ -521,7 +548,7 @@ def _numpy_diff_order(operand: Sizes, n: object, axis: object) -> Outcome[Shape]
         return refused("diff-order", f"diff: the order must be non-negative, not {n!r}")
     if not operand:
         return refused("diff-scalar", "diff: the array has no axes")
-    wide = one_axis("diff", axis) or wide_axes("diff", axis)
+    wide = one_axis("diff", axis, allow_none=False) or wide_axes("diff", axis)
     if wide is not None:
         return wide
     fixed = _normalize_axis(axis, len(operand))  # type: ignore[arg-type]
@@ -557,6 +584,10 @@ def tile(shape: ShapeLike | str, reps: Count | Sequence[Count], *, facts: Facts 
     if _one_count(reps) and "tile" not in LIBRARY.get().functions.int_as_shape:
         message = f"tile: the repetitions {reps!r} are one count, not a sequence"
         return refused("shape-not-a-tuple", message, "TypeError")
+    if "tile" in LIBRARY.get().arguments.int32_arguments:
+        wide_int32 = past_int32("tile", _leaves(reps)[0], "repetition")
+        if wide_int32 is not None:
+            return wide_int32
     if not casts():
         return _tiled(operand, reps)
     read = _numpy_reps(reps)
@@ -598,8 +629,18 @@ def _tiled(operand: Sizes, reps: object) -> Outcome[Shape]:
         if unread:
             return Known(emptied)
         # A size such as `n - 1`: refused where it is negative, which a size is not likely to be.
+        # A count such as `1 - n` is negative wherever no name is 0 or 1, beside a size that is not
+        # empty when large (or under a library that refuses it on an empty array too): likely refused.
+        likely_bad = any(
+            below_when_large(count, 0) and (refuses or not below_when_large(size, 1))
+            for size, count in zip(operand, counts, strict=True)
+            if not isinstance(count, AnyDim) and not never_negative(count)
+        )
         return with_cases(
-            Unknown(f"tile: a repetition in {_written(tuple(counts))} may be negative", Known(out)),
+            Unknown(
+                f"tile: a repetition in {_written(tuple(counts))} may be negative",
+                negative if likely_bad else Known(out),
+            ),
             [partial(_tile_split, operand, counts, refuses, negative)],
         )
     if refuses:
@@ -720,7 +761,7 @@ def _numpy_tile(operand: Sizes, reps: _Reps, written: str, answer: Outcome[Shape
         return _kept(full, answer)
     if at_most(total, 0):
         return _kept(empty, answer)
-    if full == empty:
+    if full == empty or (full is None and _alike(answer, empty)):
         return _kept(full, answer)
     # The array is likely empty where a size is below 1 wherever no name is 0 or 1, as `2 - m` is.
     reading: Outcome[Shape] | None = empty if any(below_when_large(size, 1) for size in sizes) else full
@@ -786,10 +827,57 @@ def _numpy_count(value: object, listed: bool = False) -> object:
     return value
 
 
+def _numpy_repeat_overflow(size: Dim, count: Dim) -> Unknown[Shape] | None:
+    """Whether `size * count` underflows signed 64-bit `intp` and may wrap to a non-negative size.
+
+    In NumPy and `array-api-strict`, both scalar and single-element
+    sequence counts multiply `size * count` in signed 64-bit `intp`:
+    when the product is below `-INTP` and wraps modulo `2**64` to a
+    non-negative value, the call does not raise `ValueError` for a
+    negative dimension (returning `(0,)` when it wraps to `0`, or failing
+    allocation when positive).
+    """
+    reason = "repeat: size * count overflows signed 64-bit intp, wrapping negative counts to a non-negative size"
+    size_bounds = None if isinstance(size, AnyDim) else bounds(size)
+    count_bounds = None if isinstance(count, AnyDim) else bounds(count)
+    size_int = (
+        size
+        if isinstance(size, int)
+        else size_bounds[0]
+        if size_bounds is not None and size_bounds[0] is not None and size_bounds[0] == size_bounds[1]
+        else None
+    )
+    count_int = (
+        count
+        if isinstance(count, int)
+        else count_bounds[0]
+        if count_bounds is not None and count_bounds[0] is not None and count_bounds[0] == count_bounds[1]
+        else None
+    )
+    if size_int is not None and count_int is not None:
+        product = size_int * count_int
+        if size_int >= 1 and count_int < 0 and product < -INTP:
+            wrapped = ((product + INTP) % (2 * INTP)) - INTP
+            if wrapped >= 0:
+                return Unknown(reason)
+        return None
+    if count_int is not None:
+        if count_int <= -(INTP // 2) and not at_most(size, 2 if count_int == -(INTP // 2) else 1):
+            return Unknown(reason)
+        return None
+    if not isinstance(size, AnyDim) and not isinstance(count, AnyDim) and at_most(mul(size, count), -INTP - 1):
+        return Unknown(reason)
+    return None
+
+
 @gated
 @uses_facts
 def repeat(
-    shape: ShapeLike | str, repeats: Count | Sequence[Count], axis: int | None = None, *, facts: Facts | None = None
+    shape: ShapeLike | str,
+    repeats: Count | Sequence[Count],
+    axis: _AxisInt | None = None,
+    *,
+    facts: Facts | None = None,
 ) -> Outcome[Shape]:
     """The shape of `numpy.repeat`.
 
@@ -820,13 +908,38 @@ def repeat(
         '(n, 6)'
     """
     operand = ranked(shape)
-    if LIBRARY.get().functions.repeat_one_count and not _one_count(repeats):
+    functions = LIBRARY.get().functions
+    if functions.repeat_one_count and not _one_count(repeats):
         return refused("repeat-one-count", f"repeat: the counts {_written(repeats)} are not one count", "TypeError")
+    if functions.repeat_python_count and is_numpy_scalar(repeats):
+        return refused("repeat-count-type", f"repeat: the count {repeats!r} is not a Python int", "TypeError")
+    if "repeat" in LIBRARY.get().arguments.int32_arguments:
+        wide_int32 = past_int32("repeat", _leaves(repeats)[0], "count")
+        if wide_int32 is not None:
+            return wide_int32
+    if LIBRARY.get().indexing.default_int_key and not _one_count(repeats):
+        # JAX converts a sequence of counts with `jnp.asarray(repeats, dtype=int)` before calling `jnp.repeat`.
+        bound = default_int_bound()
+        for raw in _leaves(repeats)[0]:
+            if is_bool(raw):
+                continue
+            count = _count(raw)
+            if isinstance(count, AnyDim):
+                continue
+            if (
+                (type(count) is int and not -bound <= count < bound)
+                or (isinstance(count, PolyForm) and (at_least(count, bound) or at_most(count, -bound - 1)))
+            ):
+                bits = bound.bit_length()
+                message = f"repeat: the count {fmt(count)} does not fit the default integer, of {bits} bits"
+                return refused("argument-overflow", message, "OverflowError")
     if ravelled("repeat", axis):
         axis = None
     wide = one_axis("repeat", axis) or wide_axes("repeat", axis)
     if wide is not None:
         return wide
+    if axis is not None:
+        axis = _index(axis)
     if casts():
         read = _numpy_repeats(repeats)
         if isinstance(read, Refused):
@@ -837,7 +950,6 @@ def repeat(
         large = next((count for count in written if type(count) is int and not -INTP <= count < INTP), None)
         if large is not None:
             return refused("argument-overflow", f"repeat: the count {large} does not fit intp", "OverflowError")
-    functions = LIBRARY.get().functions
     if axis is None:
         operand, fixed = (prod(operand),), 0
     elif not operand and functions.repeat_scalar_axis is ScalarRepeat.IGNORED:
@@ -881,10 +993,17 @@ def repeat(
             return Known(before + (0,) + after)
         if not at_most(count, -1):
             # A size such as `n - 1`: refused where it is negative, which a size is not likely to be.
+            # A count such as `1 - n` is negative wherever no name is 0 or 1: likely refused,
+            # unless the library accepts it on an empty axis and the axis is empty when large.
+            likely_bad = below_when_large(count, 0) and (always_refused or not below_when_large(size, 1))
             return with_cases(
-                Unknown(f"repeat: the count {fmt(count)} may be negative", answer),
+                Unknown(f"repeat: the count {fmt(count)} may be negative", negative if likely_bad else answer),
                 [partial(_repeat_one_split, before, size, after, count, always_refused, negative)],
             )
+        if casts():
+            overflowed = _numpy_repeat_overflow(size, count)
+            if overflowed is not None:
+                return overflowed
         if at_least(size, 1):
             return negative
         return with_cases(
@@ -919,6 +1038,8 @@ def repeat(
         likely = mismatch
     doubtful = [count for count in counts if not isinstance(count, AnyDim) and not never_negative(count)]
     if doubtful:
+        if not isinstance(likely, Refused) and any(below_when_large(count, 0) for count in doubtful):
+            likely = negative
         message = f"repeat: the count {fmt(doubtful[0])} may be negative" + (
             "" if equal(size, len(counts)) else f"; {message}"
         )
@@ -954,7 +1075,20 @@ def searchsorted(a: ShapeLike | str, v: ShapeLike | str, *, facts: Facts | None 
     """
     sorted_ = ranked(a)
     if len(sorted_) == 1:
-        return Known(ranked(v))
+        values = ranked(v)
+        library = LIBRARY.get()
+        if library.indexing.default_int_key:
+            bound = default_int_bound()
+            if at_least(sorted_[0], bound):
+                return refused(
+                    "argument-overflow",
+                    f"searchsorted: axis 0 of size {fmt(sorted_[0])} does not fit the default integer, "
+                    f"of {bound.bit_length()} bits",
+                    "OverflowError",
+                    axis=0,
+                    sizes=(sorted_[0],),
+                )
+        return Known(values)
     if not sorted_ or not LIBRARY.get().functions.searchsorted_batched:
         return refused("searchsorted-rank", f"searchsorted: the sorted array {fmt_shape(sorted_)} must have one axis")
     values = ranked(v)
@@ -976,7 +1110,7 @@ def searchsorted(a: ShapeLike | str, v: ShapeLike | str, *, facts: Facts | None 
 @gated
 @uses_facts
 def partition(
-    shape: ShapeLike | str, kth: Kth, axis: int | None = -1, *, facts: Facts | None = None
+    shape: ShapeLike | str, kth: Kth, axis: _AxisInt | None = -1, *, facts: Facts | None = None
 ) -> Outcome[Shape]:
     """The shape of `numpy.partition`: that of the array.
 
@@ -1015,12 +1149,13 @@ def partition(
 @gated
 @uses_facts
 def argpartition(
-    shape: ShapeLike | str, kth: Kth, axis: int | None = -1, *, facts: Facts | None = None
+    shape: ShapeLike | str, kth: Kth, axis: _AxisInt | None = -1, *, facts: Facts | None = None
 ) -> Outcome[Shape]:
     """The shape of `numpy.argpartition`: that of the array.
 
     As `partition`, except for an array with no axes, which NumPy reads as
-    one of one element whatever the axis: the result is `(1,)`.
+    one of one element: an axis of 0, -1 or `None` gives `(1,)`, and any
+    other axis is an `AxisError`.
 
     Args:
         shape: The shape of the array.
@@ -1037,7 +1172,7 @@ def argpartition(
     return _partition("argpartition", ranked(shape) or (1,), kth, axis)
 
 
-def _partition(name: str, operand: Sizes, kth: Kth, axis: int | None) -> Outcome[Shape]:
+def _partition(name: str, operand: Sizes, kth: Kth, axis: _AxisInt | None) -> Outcome[Shape]:
     wide = one_axis(name, axis)
     if wide is not None:
         return wide
@@ -1078,18 +1213,20 @@ def _in_bounds(name: str, operand: Sizes, fixed: int, written: int | None, indic
         if fits == TRUE:
             # As for `(5*n,)` and kth 2: either n is 0 or 5*n is at least 5.
             return out
+    empty_when_large = any(below_when_large(d, 1) for d in operand)
     late = next(((k, need) for k, need in needs if at_most(size, need - 1)), None)
     if late is not None:
         refusal = _out_of_bounds(name, late[0], size, fixed, written)
         if at_least(total, 1):
             return refusal
-        answer: Unknown[Shape] = Unknown(f"{refusal.refusal.message}: refused unless the array is empty", refusal)
+        likely: Known[Shape] | Refused = out if empty_when_large else refusal
+        answer: Unknown[Shape] = Unknown(f"{refusal.refusal.message}: refused unless the array is empty", likely)
     else:
         k, need = next((k, need) for k, need in needs if not at_least(size, need))
         unless = "" if at_least(total, 1) else ", or the array to be empty"
         reason = f"{name}: kth {k} needs {fmt(size)} to be at least {need}{unless}"
         past = next((k for k, need in needs if need >= INTP), None)
-        if past is not None:
+        if past is not None and not empty_when_large:
             # No axis is as long as intp has values, as `2**63` read into intp asks: likely refused.
             answer = Unknown(reason, _out_of_bounds(name, past, size, fixed, written))
         else:
@@ -1209,6 +1346,11 @@ def _repeat_many_split(
     ])
 
 
+def _extends_when_large(before: Dim, after: Dim) -> bool:
+    """Whether two widths pad an axis wherever no name is 0 or 1, as `(k, 0)` does; `ANY` does not say."""
+    return any(not isinstance(width, AnyDim) and not below_when_large(width, 1) for width in (before, after))
+
+
 def _pad_split(
     operand: Sizes,
     pairs: Sequence[tuple[Dim, Dim]],
@@ -1239,6 +1381,125 @@ def _pad_split(
         prefix = all_of(prefix, ok)
     cases.insert(0, Case(prefix, Known(out)))
     return split(cases)
+
+
+class _PadNeed(NamedTuple):
+    """One thing a mode that pads the last axes of a batch needs of the sizes and widths."""
+
+    holds: bool | None
+    """Whether it holds at every size, True, at none, False, or is in doubt."""
+    likely: bool
+    """Whether it can hold where no name is 0 or 1."""
+    when: Callable[[], Condition] | None
+    """Where it holds; None where that is not modelled."""
+    doubt: str
+    refusal: Refused
+
+
+def _pad_last_axes(operand: Sizes, pairs: Sequence[tuple[Dim, Dim]], mode: str) -> Outcome[Shape]:
+    """`pad` in a mode of `Functions.pad_last_axes`, as torch's `F.pad` answers it.
+
+    `F.pad` takes widths for the last axes only: one axis or two of an array
+    of three, two or three of one of four, one of two and three of five. A
+    call that leaves the axes before them as they are is that call without
+    their widths of 0, the shortest that holds every other width. The first
+    of three axes or more is then the batch, which may be empty where axis 1
+    is not padded; no other axis may be, except in mode `"wrap"`.
+    """
+    rank = len(operand)
+    shown = fmt_shape(operand)
+    no_form = refused(
+        "pad-mode",
+        f"pad: mode {mode!r} pads the last three axes at most of an array of 2 to 5 axes, and never the first: "
+        f"not {_written(pairs)} of {shown}",
+    )
+    if not 2 <= rank <= 5:
+        return no_form
+    needs: list[_PadNeed] = []
+
+    def at_least_0(rest: Dim, doubt: str, refusal: Refused) -> None:
+        holds = True if never_negative(rest) else False if at_most(rest, -1) else None
+        likely = not below_when_large(rest, 0)
+        needs.append(_PadNeed(holds, likely, lambda: compare(rest, ">=", 0), doubt, refusal))
+
+    def no_widths(pair: tuple[Dim, Dim], doubt: str) -> None:
+        needs.append(_PadNeed(_unpadded(pair), not _extends_when_large(*pair), lambda: _both_0(pair), doubt, no_form))
+
+    first = max(1, rank - 3)
+    for axis in range(first):
+        no_widths(pairs[axis], f"pad: mode {mode!r} refuses {_written(pairs[axis])} for axis {axis}, unless both are 0")
+    for axis, size in enumerate(operand if mode != "wrap" else ()):
+        if mode == "reflect" and any(at_least(width, 1) for width in pairs[axis]) and not at_most(size, 0):
+            # Longer than the width, asked below, is longer than 0.
+            continue
+        doubt = f"pad: mode {mode!r} refuses axis {axis}, of size {fmt(size)}, when it is 0"
+        message = f"pad: mode {mode!r} refuses {shown}: axis {axis} holds no element"
+        empty = refused("pad-empty-axis", message, axis=axis)
+        batch = _unpadded(pairs[1]) if axis == 0 and rank > 2 else False
+        if batch is False:
+            at_least_0(sub(size, 1), doubt, empty)
+        elif batch is None and not at_least(size, 1):
+            # The batch, unless axis 1 is padded too.
+            likely = not below_when_large(size, 1) or not _extends_when_large(*pairs[1])
+            needs.append(_PadNeed(
+                None, likely, lambda: any_of(compare(operand[0], ">=", 1), _both_0(pairs[1])), doubt, empty
+            ))
+    for axis in range(first, rank):
+        size, (before, after) = operand[axis], pairs[axis]
+        widths = f"the widths {_written((before, after))} of axis {axis}, of size {fmt(size)}"
+        for width in dict.fromkeys((before, after)):
+            if mode != "edge" and width != 0:
+                needed = add(width, 1) if mode == "reflect" else width
+                doubt = f"pad: mode {mode!r} refuses {widths}, unless the axis is at least {fmt(needed)} long"
+                message = f"pad: mode {mode!r} reads {fmt(needed)} elements for {widths}"
+                at_least_0(sub(size, needed), doubt, refused("pad-width", message, axis=axis))
+        if all(isinstance(width, AnyDim) or never_negative(width) for width in (before, after)):
+            continue
+        least = 0 if mode == "wrap" else 1
+        cut = refused("pad-width", f"pad: {widths} cut it below {least}", axis=axis)
+        at_least_0(sub(add(add(size, before), after), least), f"pad: {widths} may cut it below {least}", cut)
+        if mode == "wrap" and not (at_most(before, 0) and at_most(after, 0)):
+            # torch copies what wraps around after the crop. Where the rest is shorter than the width, what it
+            # reads and what it writes overlap, and it refuses some of these calls by their place in memory.
+            rests = (sub(add(size, before), after), sub(add(size, after), before))
+            if not all(never_negative(rest) for rest in rests):
+                needs.append(_PadNeed(None, True, None, f"pad: mode 'wrap' may crop and pad at once by {widths}", cut))
+    refusal = next((need.refusal for need in needs if need.holds is False), None)
+    if refusal is not None:
+        return refusal
+    out = tuple(add(add(size, before), after) for size, (before, after) in zip(operand, pairs, strict=True))
+    open_needs = [need for need in needs if need.holds is None]
+    if not open_needs:
+        return Known(out)
+    unlikely = next((need.refusal for need in open_needs if not need.likely), None)
+    unknown = Unknown(open_needs[0].doubt, Known(out) if unlikely is None else unlikely)
+    sizes = (*operand, *(width for pair in pairs for width in pair))
+    if any(need.when is None for need in open_needs) or any(isinstance(size, AnyDim) for size in sizes):
+        return unknown
+    return with_cases(unknown, [partial(_pad_needs_split, open_needs, out)])
+
+
+def _unpadded(pair: tuple[Dim, Dim]) -> bool | None:
+    """Whether two widths are both 0, or None in doubt."""
+    if not all(can_be(width, 0) for width in pair):
+        return False
+    return True if all(never_negative(width) and at_most(width, 0) for width in pair) else None
+
+
+def _both_0(pair: tuple[Dim, Dim]) -> Condition:
+    return all_of(*(compare(width, "==", 0) for width in pair))
+
+
+def _pad_needs_split(needs: Sequence[_PadNeed], out: Sizes) -> Split | Known[Sizes] | Refused:
+    """The cases of `_pad_last_axes`: each need in turn, refused where those before it hold and it does not."""
+    cases: list[Case[Sizes]] = []
+    held: Condition = TRUE
+    for need in needs:
+        assert need.when is not None
+        when = need.when()
+        cases.append(Case(all_of(held, negate(when)), need.refusal))
+        held = all_of(held, when)
+    return split([Case(held, Known(out)), *cases])
 
 
 def _pad_pairs(
@@ -1289,49 +1550,34 @@ def _pad_pairs(
     return out, flat
 
 
-def _cropped(size: Dim, before: Dim, after: Dim, axis: int) -> tuple[Dim | Outcome[Dim], Later, bool]:
-    """An axis padded in constant mode by widths of which one is negative, as torch's `F.pad` crops it.
+def _cropped(size: Dim, before: Dim, after: Dim, axis: int) -> tuple[Dim | Outcome[Dim], Later]:
+    """An axis padded in constant mode by widths of which one is or may be negative, as torch's `F.pad` crops it.
 
     The negative widths cut the axis first, and must leave it at least 0
-    long; the others then pad it. A width that may be negative, and is
-    not known to be, is taken as a pad, with a doubt.
+    long; the others then pad it. That holds where the axis with either
+    width alone, and with both, is at least 0 long.
     """
-    cut: Dim = 0
-    for width in (before, after):
-        if at_most(width, -1):
-            cut = sub(cut, width)
     out = add(add(size, before), after)
+    signed = [width for width in (before, after) if not isinstance(width, AnyDim) and not never_negative(width)]
+    rests = dict.fromkeys(add(size, width) for width in signed)
+    if not isinstance(before, AnyDim) and not isinstance(after, AnyDim):
+        rests[out] = None
     widths = _written((before, after))
     refusal = refused("pad-width", f"pad: the widths {widths} cut axis {axis}, of size {fmt(size)}, below 0", axis=axis)
-    if isinstance(cut, int):
-        if at_least(size, cut):
-            fits: bool | None = True
-        else:
-            fits = False if at_most(size, cut - 1) else None
-    else:
-        rest = sub(size, cut)
-        fits = True if never_negative(rest) else False if at_most(rest, -1) else None
-    if fits is False:
-        return refusal, refusal, False
-    unsure = [
-        width
-        for width in (before, after)
-        if not at_most(width, -1) and not isinstance(width, AnyDim) and not never_negative(width)
-    ]
-    if fits is None:
-        unknown = Unknown(
-            f"pad: the widths {widths} cut axis {axis}, of size {fmt(size)}, below 0 unless it is at least {fmt(cut)}",
-            Known(out),
-        )
-        piece: Later = (
-            None
-            if unsure or isinstance(size, AnyDim) or isinstance(cut, AnyDim)
-            else partial(either, compare(size, ">=", cut), Known((out,)), refusal)
-        )
-        return unknown, piece, bool(unsure)
-    if unsure:
-        return Unknown(f"pad: the widths {widths} of axis {axis} may be negative", Known(out)), None, True
-    return out, out, False
+    if any(at_most(rest, -1) for rest in rests):
+        return refusal, refusal
+    open_rests = [rest for rest in rests if not never_negative(rest)]
+    if not open_rests:
+        return out, out
+    doubt = f"pad: the widths {widths} of axis {axis} may be negative"
+    if all(at_most(width, -1) for width in signed):
+        least = fmt(sub(size, open_rests[0] if len(signed) == 1 else out))
+        doubt = f"pad: the widths {widths} cut axis {axis}, of size {fmt(size)}, below 0 unless it is at least {least}"
+    likely = refusal if any(below_when_large(rest, 0) for rest in open_rests) else Known(out)
+    if isinstance(size, AnyDim):
+        return Unknown(doubt, likely), None
+    long = all_of(*(compare(rest, ">=", 0) for rest in open_rests))
+    return Unknown(doubt, likely), partial(either, long, Known((out,)), refusal)
 
 
 # Rules found by asking the function.
@@ -1547,6 +1793,18 @@ def _function_name(name: object) -> str:
     return name
 
 
+def _value_key(value: object) -> tuple[Any, ...]:
+    """A hashable, type-aware key for a setting value, distinguishing equal values of different types."""
+    if isinstance(value, tuple):
+        return (type(value), tuple(_value_key(item) for item in value))
+    return (type(value), value)
+
+
+def _rule_key(rule: FoundRule) -> tuple[tuple[int | None, ...], tuple[tuple[str, tuple[Any, ...]], ...]]:
+    """The registry key for a found rule: its ranks and type-aware settings."""
+    return (rule.ranks, tuple((keyword, _value_key(value)) for keyword, value in rule.settings))
+
+
 def register(name: str, rule: FoundRule, replace: bool = False) -> None:
     """Make `function_shape` answer for a function, from a found rule.
 
@@ -1582,7 +1840,7 @@ def register(name: str, rule: FoundRule, replace: bool = False) -> None:
         raise ValueError(f"a registered function has a dotted name, such as 'scipy.signal.fftconvolve': {name!r}")
     rule.check()
     held = _REGISTERED.setdefault(name, {})
-    key = (rule.ranks, rule.settings)
+    key = _rule_key(rule)
     if key in held and not replace:
         raise ValueError(f"a rule for {name!r} at these ranks and settings is registered already; pass replace=True")
     held[key] = rule
@@ -1618,7 +1876,7 @@ def found_rules(name: str) -> tuple[FoundRule, ...]:
         TypeError: When the name is not text.
     """
     _function_name(name)
-    rules = {(r.ranks, r.settings): r for r in _shipped().get(name, ())}
+    rules = {_rule_key(r): r for r in _shipped().get(name, ())}
     rules.update(_REGISTERED.get(name, {}))
     return tuple(rules.values())
 
@@ -1722,8 +1980,8 @@ def _same_value(found: object, given: object) -> bool:
         )
     if is_bool(found) or is_bool(given):
         return is_bool(found) and is_bool(given) and bool(found) == bool(given)
-    if isinstance(found, int):
-        return is_one(given) and as_integer(given) == found
+    if is_one(found) or is_one(given):
+        return is_one(found) and is_one(given) and as_integer(found) == as_integer(given)
     if isinstance(found, str):
         # NumPy reads text settings, `kind=` and `order=`, as text only: not a NumPy array of text.
         return isinstance(given, str) and found == given
@@ -1747,10 +2005,12 @@ def _read_operands(ranks: tuple[int | None, ...], operands: Sequence[object]) ->
     sizes: list[Dim] = []
     for rank, operand in zip(ranks, operands, strict=True):
         if rank is None:
-            if isinstance(operand, (tuple, list)):
+            if isinstance(operand, (tuple, list)) and not isinstance(operand, PolyForm):
                 return None
             sizes.append(dim(cast(DimLike, operand)))
             continue
+        if isinstance(operand, PolyForm) or not isinstance(operand, (tuple, list, str)):
+            return None
         shape = ranked(cast(ShapeLike, operand))
         if len(shape) != rank:
             return None
@@ -1804,8 +2064,12 @@ def _answer(name: str, rule: FoundRule, sizes: list[Dim]) -> Outcome[Any]:
             if isinstance(form, AnyDim) or any(n not in values for n in dim_names(form)):
                 out.append(ANY)
                 continue
-            size = normalize(forms.substitute(form, cast(Mapping[str, int | PolyForm], values)))
-            if isinstance(size, int) and size < 0:
+            raw = forms.substitute_bounded(form, cast(Mapping[str, int | PolyForm], values))
+            if raw is None:
+                out.append(ANY)
+                continue
+            size = normalize(raw)
+            if not isinstance(size, AnyDim) and (at_most(size, -1) or below_when_large(size, 0)):
                 return Unknown(f"{reason}; its formula {formula} is negative here")
             out.append(size)
         shapes.append(tuple(out))
@@ -1864,4 +2128,4 @@ def _shipped() -> dict[str, tuple[FoundRule, ...]]:
     return _found.RULES
 
 
-_REGISTERED: dict[str, dict[tuple[tuple[int | None, ...], tuple[tuple[str, Any], ...]], FoundRule]] = {}
+_REGISTERED: dict[str, dict[tuple[tuple[int | None, ...], tuple[tuple[str, tuple[Any, ...]], ...]], FoundRule]] = {}

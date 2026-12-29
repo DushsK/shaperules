@@ -294,6 +294,30 @@ def test_an_integer_operand() -> None:
     assert sr.function_shape("test.triu_indices", (4,)).likely is None
 
 
+def test_function_shape_size_operands_and_registration_order() -> None:
+    """Issue #360: size operands do not raise TypeError, and PolyForm sizes match integer rules in any order."""
+    for operands in (((3, 3), 5), (5, (3, 3)), ((3, 3), sr.dim("n")), ((3, 3), ())):
+        answer = sr.function_shape("numpy.kron", *operands)
+        assert isinstance(answer, Unknown) and answer.likely is None, operands
+        assert answer.reason == "numpy.kron has no rule found for 2 operands of these ranks", operands
+
+    name = "numpy.random.permutation"
+    of_array = find_rule(np.random.permutation, (1,))
+    of_int = find_rule(np.random.permutation, (None,), dtypes=())
+    orders = ((of_int,), (of_int, of_array), (of_array, of_int))
+    try:
+        for rules in orders:
+            for rule in rules:
+                functions.register(name, rule)
+            assert sr.function_shape(name, 5).likely == Known((5,)), rules
+            assert sr.function_shape(name, "n").likely == Known((sr.dim("n"),)), rules
+            assert sr.function_shape(name, sr.dim("n")).likely == Known((sr.dim("n"),)), rules
+            functions.unregister(name)
+    finally:
+        if name in functions.function_names():
+            functions.unregister(name)
+
+
 def test_without_numpy() -> None:
     script = """
 import sys
@@ -457,3 +481,73 @@ def test_a_floor_with_a_coefficient_is_written_as_one_term(function: Any, found:
     assert rule.results == ((found,),)
     for n in range(30):
         assert rule._at((n,)) == (None, (function(np.zeros(n)).shape,))
+
+
+def test_found_rule_with_facts_pinned_negative_and_negative_when_large_formula() -> None:
+    """`FoundRule` omits `likely` when a result formula is negative under facts or negative when large."""
+    r_sub = FoundRule(ranks=(1,), results=(("a0-3",),), raises=(("0", "ValueError"),))
+    r_rev = FoundRule(ranks=(1,), results=(("3-a0",),))
+    r_one = FoundRule(ranks=(1,), results=(("1-a0",),))
+    functions.register("test.neg_sub", r_sub, replace=True)
+    functions.register("test.neg_rev", r_rev, replace=True)
+    functions.register("test.neg_one", r_one, replace=True)
+    try:
+        res_pinned = sr.function_shape("test.neg_sub", ("n",), facts=sr.Facts().equal("n", 1))
+        assert isinstance(res_pinned, Unknown) and res_pinned.likely is None
+        res_bounded = sr.function_shape("test.neg_sub", ("n",), facts=sr.Facts().at_most("n", 2))
+        assert isinstance(res_bounded, Unknown) and res_bounded.likely is None
+        res_ok = sr.function_shape("test.neg_sub", ("n",), facts=sr.Facts().at_least("n", 3))
+        assert isinstance(res_ok, Unknown) and res_ok.likely == Known((sr.dim("n-3"),))
+        res_rev_neg = sr.function_shape("test.neg_rev", ("n",), facts=sr.Facts().at_least("n", 4))
+        assert isinstance(res_rev_neg, Unknown) and res_rev_neg.likely is None
+        res_one = sr.function_shape("test.neg_one", ("n",))
+        assert isinstance(res_one, Unknown) and res_one.likely is None
+        # `3 - n` is 1 at `n = 2`, so without facts `below_when_large("3 - n", 0)` is False (matching `2 - k`).
+        res_rev_open = sr.function_shape("test.neg_rev", ("n",))
+        assert isinstance(res_rev_open, Unknown) and res_rev_open.likely == Known((sr.dim("3-n"),))
+    finally:
+        for name in ("test.neg_sub", "test.neg_rev", "test.neg_one"):
+            functions.unregister(name)
+
+
+def test_register_distinguishes_int_bool_and_float_settings() -> None:
+    """Settings `1`, `True`, and `1.0` (and nested tuples of them) coexist and replace independently."""
+    for order in (
+        (("int", 1, "a0"), ("bool", True, "2*a0"), ("float", 1.0, "3*a0")),
+        (("float", 1.0, "3*a0"), ("bool", True, "2*a0"), ("int", 1, "a0")),
+    ):
+        name = "test.typed_settings"
+        try:
+            for _, value, formula in order:
+                functions.register(name, FoundRule(ranks=(1,), results=((formula,),), settings=(("x", value),)))
+            assert len(functions.found_rules(name)) == 3
+            with pytest.raises(ValueError, match="already"):
+                functions.register(name, FoundRule(ranks=(1,), results=(("4*a0",),), settings=(("x", True),)))
+            assert sr.function_shape(name, ("n",), settings={"x": 1}).likely == Known((sr.dim("n"),))
+            assert sr.function_shape(name, ("n",), settings={"x": True}).likely == Known((sr.dim("2*n"),))
+            assert sr.function_shape(name, ("n",), settings={"x": 1.0}).likely == Known((sr.dim("3*n"),))
+            assert sr.function_shape(name, ("n",), settings={"x": np.int64(1)}).likely == Known((sr.dim("n"),))
+            # Replacing only `True` leaves `1` and `1.0` untouched.
+            functions.register(
+                name, FoundRule(ranks=(1,), results=(("5*a0",),), settings=(("x", True),)), replace=True
+            )
+            assert len(functions.found_rules(name)) == 3
+            assert sr.function_shape(name, ("n",), settings={"x": 1}).likely == Known((sr.dim("n"),))
+            assert sr.function_shape(name, ("n",), settings={"x": True}).likely == Known((sr.dim("5*n"),))
+            assert sr.function_shape(name, ("n",), settings={"x": 1.0}).likely == Known((sr.dim("3*n"),))
+        finally:
+            functions.unregister(name)
+        assert functions.found_rules(name) == ()
+
+    # Nested tuples containing `1`, `True`, and `1.0` also stay distinct.
+    nested = "test.typed_nested"
+    try:
+        functions.register(nested, FoundRule(ranks=(1,), results=(("a0",),), settings=(("x", ((1,),)),)))
+        functions.register(nested, FoundRule(ranks=(1,), results=(("2*a0",),), settings=(("x", ((True,),)),)))
+        functions.register(nested, FoundRule(ranks=(1,), results=(("3*a0",),), settings=(("x", ((1.0,),)),)))
+        assert len(functions.found_rules(nested)) == 3
+        assert sr.function_shape(nested, ("n",), settings={"x": ((1,),)}).likely == Known((sr.dim("n"),))
+        assert sr.function_shape(nested, ("n",), settings={"x": ((True,),)}).likely == Known((sr.dim("2*n"),))
+        assert sr.function_shape(nested, ("n",), settings={"x": ((1.0,),)}).likely == Known((sr.dim("3*n"),))
+    finally:
+        functions.unregister(nested)

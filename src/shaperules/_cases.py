@@ -23,7 +23,12 @@ def split(cases: Iterable[Case[Sizes]]) -> Split | Known[Sizes] | Refused:
     Returns:
         The place.
     """
+    cases = tuple(cases)
     left = _tidy(cases)
+    if not left:
+        if cases:
+            return cases[0].then
+        raise ValueError("a split needs at least one case")
     if len(left) == 1:
         return left[0].then
     return Split(tuple(left))
@@ -130,7 +135,7 @@ def later(answer: Outcome[T], pieces: Sequence[Later]) -> Outcome[T]:
     return holding(answer, partial(_written, tuple(pieces)))
 
 
-def holding(answer: Unknown[T], cases: Cases | Callable[[], Cases | None]) -> Unknown[T]:
+def holding(answer: Unknown[T], cases: Cases | str | Callable[[], Cases | str | None]) -> Unknown[T]:
     """The answer with these cases, or with the function that writes them when they are first read."""
     # Not `dataclasses.replace`, which costs more than many a rule.
     out: Unknown[T] = Unknown(answer.reason, answer.likely, answer.doubts, answer.partial)
@@ -138,12 +143,18 @@ def holding(answer: Unknown[T], cases: Cases | Callable[[], Cases | None]) -> Un
     return out
 
 
-def _written(pieces: Sequence[Later]) -> Cases | None:
+class RanOut(Exception):
+    """Raised by what writes a piece when its cases are too many: the message is the reason."""
+
+
+def _written(pieces: Sequence[Later]) -> Cases | str | None:
     # Read later, perhaps inside another rule: the cases are written as
     # the rule would have written them, with no facts set.
     token = ACTIVE.set(None)
     try:
         cases = join(pieces)
+    except RanOut as why:
+        return str(why)
     finally:
         ACTIVE.reset(token)
     return cases if cases is None or isinstance(cases, Cases) else always(cases)

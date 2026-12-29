@@ -123,12 +123,13 @@ def test_torch_differs_from_numpy_where_it_was_measured_to() -> None:
     assert TORCH.products.repeated_axis_out_of_range is RepeatedAxisOrder.RANGE_FIRST
     assert differing(NUMPY.functions, TORCH.functions) == {
         "clip_needs_a_bound", "expand_dims_one_axis", "repeat_scalar_axis", "repeat_negative_refused",
-        "diff_needs_an_axis", "searchsorted_batched", "pad_constant_only", "pad_negative", "diff_ends_strict",
+        "diff_needs_an_axis", "searchsorted_batched", "pad_last_axes", "pad_negative", "diff_ends_strict",
         "broadcast_to_keeps_size",
         "int_as_shape",
     }
     assert TORCH.functions.repeat_scalar_axis is ScalarRepeat.REFUSED
     assert TORCH.functions.pad_negative is PadNegative.CROPS
+    assert TORCH.functions.pad_last_axes == {"edge", "reflect", "wrap"}
 
 
 NO_COUNTERPART = {"average", "nanargmax", "nanargmin", "nanmax", "nanmin", "nanprod", "nanstd", "nanvar", "ptp"}
@@ -377,6 +378,16 @@ def test_an_empty_ellipsis_over_a_run_is_unknown() -> None:
     # Whether `...` stands for an axis depends on the run's length.
     answer = _torch().index((2, 3, "*B", 4), (slice(None), sr.IntArray((5,)), Ellipsis, sr.IntArray((5,))))
     assert isinstance(answer, sr.Unknown)
+    # Not where no axis is kept before the arrays: their result is in front either way.
+    front = _torch().index((3, "*B", 4), (sr.IntArray((5,)), Ellipsis, sr.IntArray((5,))))
+    assert front == sr.Known((5, sr.Run("B")))
+    # Nor where a fact states that the run has an axis.
+    some = sr.Facts().rank_at_least("B", 1)
+    apart = _torch().index((2, 3, "*B", 4), (slice(None), sr.IntArray((5,)), Ellipsis, sr.IntArray((5,))), facts=some)
+    assert apart == sr.Known((5, 2, sr.Run("B")))
+    # A mask that does not fit its axis is refused in either order.
+    misfit = _torch().index((2, 3, "*B", 4), (slice(None), sr.Mask((5,), 2), Ellipsis, 0))
+    assert isinstance(misfit, sr.Refused) and misfit.refusal.kind == "index-mask-shape"
 
 
 def test_a_python_bool_in_a_product_is_refused_as_a_python_int_is() -> None:
@@ -742,3 +753,367 @@ def test_a_cell_torch_answers_at_some_sizes_says_so() -> None:
     answer = torch.ufunc_dtype("multiply", "float8_e4m3fn", "float8_e4m3fn")
     assert isinstance(answer, sr.Unknown) and "some shapes or axes" in answer.reason
     assert sr.ufunc_dtype("multiply", "float32", "float32") == sr.Known("float32")
+
+
+def _last(count: int, rank: int, pair: tuple[Any, Any] = (1, 1)) -> tuple[tuple[Any, Any], ...]:
+    """The widths of a call that pads the last `count` axes of `rank` alone."""
+    return ((0, 0),) * (rank - count) + (pair,) * count
+
+
+def test_pad_of_the_last_axes_under_torch() -> None:
+    """Issue #354: `reflect`, `edge` and `wrap` of a batch of signals, images and volumes were refused."""
+    torch = _torch()
+    # Every form of `F.pad` in these modes, by the number of axes: 2 pad the last, 3 the last one or two, and so on.
+    taken = {(2, 1), (3, 1), (3, 2), (4, 1), (4, 2), (4, 3), (5, 1), (5, 2), (5, 3)}
+    for mode in ("reflect", "edge", "wrap"):
+        for rank in range(7):
+            for count in range(rank + 1):
+                answer = torch.pad((8,) * rank, _last(count, rank) if rank else 1, mode)
+                if (rank, count) in taken or (count == 0 and 2 <= rank <= 5):
+                    assert answer == sr.Known((8,) * (rank - count) + (10,) * count), (mode, rank, count)
+                else:
+                    assert _kind(answer) == "pad-mode", (mode, rank, count)
+                    assert answer.refusal.raises == "NotImplementedError"  # type: ignore[union-attr]
+    # torch has no other mode, however few axes are padded.
+    for mode in ("symmetric", "maximum", "mean", "empty"):
+        assert _kind(torch.pad((2, 3, 8), _last(1, 3), mode)) == "pad-mode", mode
+
+
+def test_the_widths_torch_takes_by_mode() -> None:
+    torch = _torch()
+
+    def pad(size: Any, pair: tuple[Any, Any], mode: str) -> sr.Outcome[Any]:
+        return torch.pad((2, 3, size), _last(1, 3, pair), mode)
+
+    # `reflect` needs more elements than each width, `wrap` as many, and `edge` one.
+    for mode, longest in (("reflect", 3), ("wrap", 4), ("edge", 50)):
+        assert pad(4, (longest, longest), mode) == sr.Known((2, 3, 4 + 2 * longest)), mode
+    for mode, too_long in (("reflect", 4), ("wrap", 5)):
+        for pair in ((too_long, 0), (0, too_long)):
+            answer = pad(4, pair, mode)
+            assert _kind(answer) == "pad-width" and answer.refusal.raises == "RuntimeError", (mode, pair)  # type: ignore[union-attr]
+    # A negative width crops: to one element at least, and to none in `wrap`.
+    for mode in ("reflect", "edge"):
+        assert pad(4, (-4, 1), mode) == sr.Known((2, 3, 1)) and _kind(pad(4, (-2, -2), mode)) == "pad-width", mode
+    assert pad(4, (-2, -2), "wrap") == sr.Known((2, 3, 0)) and _kind(pad(4, (-3, -2), "wrap")) == "pad-width"
+    # `wrap` that crops one side and pads the other: taken where the rest is as long as the width, else by where the
+    # copies overlap in memory, so open. torch takes `(-2, 3)` for (2, 3, 4) and refuses it for (1, 1, 4).
+    for pair in ((-2, 2), (2, -2), (-1, 3), (1, -3)):
+        assert pad(4, pair, "wrap") == sr.Known((2, 3, 4 + sum(pair))), pair
+    for pair in ((-2, 3), (3, -2)):
+        assert isinstance(pad(4, pair, "wrap"), sr.Unknown), pair
+    assert isinstance(pad("n", (3, -1), "wrap"), sr.Unknown)
+    assert torch.pad((2, 3, "n"), _last(1, 3, (3, -1)), "wrap", facts=sr.Facts().at_least("n", 4)) == sr.Known(
+        sr.shape(2, 3, "n+2")
+    )
+
+
+def test_an_empty_axis_in_the_modes_that_pad_the_last_axes_under_torch() -> None:
+    torch = _torch()
+    for mode in ("reflect", "edge"):
+        # The batch may be empty, where there is one: not where axis 1 is padded, nor in an array of two axes.
+        assert torch.pad((0, 3, 4), _last(1, 3), mode) == sr.Known((0, 3, 6)), mode
+        assert torch.pad((0, 3, 4), _last(0, 3), mode) == sr.Known((0, 3, 4)), mode
+        for shape, count in (((0, 3, 4), 2), ((0, 4), 1), ((0, 4), 0), ((2, 0, 4), 1), ((2, 3, 0), 1), ((2, 3, 0), 0)):
+            answer = torch.pad(shape, _last(count, len(shape)), mode)
+            assert _kind(answer) == "pad-empty-axis" and answer.refusal.raises == "RuntimeError", (mode, shape)  # type: ignore[union-attr]
+            assert answer.refusal.axis == shape.index(0)  # type: ignore[union-attr]
+    # `wrap` needs elements only to copy.
+    assert torch.pad((2, 0, 0, 4), _last(1, 4), "wrap") == sr.Known((2, 0, 0, 6))
+    assert _kind(torch.pad((2, 3, 0), _last(1, 3), "wrap")) == "pad-width"
+
+
+def test_named_sizes_padded_at_the_last_axes_under_torch() -> None:
+    torch = _torch()
+    image = ("b", 3, "h", "w")
+    answer = torch.pad(image, _last(2, 4), "reflect")
+    assert isinstance(answer, sr.Unknown) and "at least 2 long" in answer.reason
+    padded = sr.Known(sr.shape("b", 3, "h+2", "w+2"))
+    assert answer.likely == padded and answer.cases is not None and str(answer.cases.valid) == "h >= 2 and w >= 2"
+    long = sr.Facts().at_least("h", 2).at_least("w", 2)
+    assert torch.pad(image, _last(2, 4), "reflect", facts=long) == padded
+    assert _kind(torch.pad(image, _last(2, 4), "reflect", facts=sr.Facts().at_most("h", 1))) == "pad-width"
+    assert torch.pad(("b", 3, 8), _last(1, 3, ("k", 0)), "edge") == sr.Known(sr.shape("b", 3, "k+8"))
+    # A width of the first axis that is a size fits only at 0: likely refused.
+    first = torch.pad((2, 3, 8), (("k", 0), (0, 0), (1, 1)), "edge")
+    assert isinstance(first, sr.Unknown) and _kind(first.likely) == "pad-mode"  # type: ignore[arg-type]
+    assert first.cases is not None and str(first.cases.valid) == "k == 0"
+    # The batch may be empty only where axis 1 is not padded.
+    second = torch.pad(("b", 3, 8), ((0, 0), ("k", 0), (1, 1)), "edge")
+    assert isinstance(second, sr.Unknown) and second.cases is not None
+    assert second.cases.at({"b": 0, "k": 0}) == sr.Known((0, 3, 10))
+    assert isinstance(second.cases.at({"b": 0, "k": 1}), sr.Refused)
+    assert second.cases.at({"b": 1, "k": 1}) == sr.Known((1, 4, 10))
+    # `ANY` proves nothing, and leaves no cases.
+    unsized = torch.pad((2, 3, sr.ANY), _last(1, 3), "reflect")
+    assert isinstance(unsized, sr.Unknown) and unsized.cases is None
+
+
+def test_power_of_bfloat16_and_zero_complex_is_unknown_under_torch() -> None:
+    """Issue #365: torch answers `bfloat16 ** 0j` on one element only and raises for 0 or 3 elements."""
+    torch = sr.library("torch")
+    for op in ("power", "pow"):
+        for operator in (False, True):
+            for base in ("bfloat16", sr.dtypes.ZeroD("bfloat16")):
+                one = torch.ufunc_dtype(op, base, 0j, operator=operator)
+                many = torch.ufunc_dtypes(op, base, 0j, operator=operator)
+                assert isinstance(one, sr.Unknown) and "bfloat16" in one.reason, (op, operator, base, one)
+                assert isinstance(many, sr.Unknown) and "bfloat16" in many.reason, (op, operator, base, many)
+                reversed_one = torch.ufunc_dtype(op, 0j, base, operator=operator)
+                assert isinstance(reversed_one, sr.Refused) and reversed_one.refusal.kind == "no-loop"
+    assert torch.ufunc_dtype("power", "bfloat16", 1j).refusal.kind == "no-loop"  # type: ignore[union-attr]
+    assert set(torch.bugs) == {"index", "repeat", "tile", "ufunc_dtype", "ufunc_dtypes"}
+
+
+def test_vecdot_partial_drops_the_summed_axis_with_a_run() -> None:
+    """Issue #311: `partial` drops the summed axis even when the broadcast has no likely shape or is likely refused."""
+    torch = _torch()
+    cases = [
+        # (a, b, axis, expected_len, last_is_doubt, expected_concrete_rank)
+        (("*B", "n", "k"), ("m", "k"), -1, 2, True, 2),
+        (("*B", "n", "k"), ("n-1", "k"), -1, 2, True, 2),
+        (("*B", "n", "k"), (3, "k"), -1, 2, True, 2),
+        (("n", "k"), ("m", "k"), -1, 1, True, 1),
+        (("k", "*B", "n"), ("k", "*B", "m"), 0, 2, True, 2),
+        (("*B", "n", "k"), ("m", "k"), -2, 2, False, 2),
+    ]
+    for a, b, axis, expected_len, last_is_doubt, expected_rank in cases:
+        answer = torch.vecdot(a, b, axis)
+        assert isinstance(answer, sr.Unknown) and answer.partial is not None, (a, b, axis, answer)
+        assert len(answer.partial) == expected_len, (a, b, axis, answer.partial)
+        last = answer.partial[-1]
+        assert isinstance(last, sr.Doubt) is last_is_doubt, (a, b, axis, last)
+        concrete_a = tuple(5 if d == "*B" else 3 for d in a)
+        concrete_b = tuple(5 if d == "*B" else 3 for d in b)
+        concrete = torch.vecdot(concrete_a, concrete_b, axis)
+        assert isinstance(concrete, sr.Known) and len(concrete.value) == expected_rank
+        assert len(answer.partial) == len(concrete.value)
+    # When the summed axis falls in the run or is out of range, `partial` is cleared rather than keeping a wrong rank.
+    in_run = torch.vecdot(("*B", "n", "k"), ("m", "k"), 0)
+    assert isinstance(in_run, sr.Unknown) and in_run.partial is None
+    out_of_range = torch.vecdot(("*B", "n", "k"), ("n-1", "k"), 5)
+    assert isinstance(out_of_range, sr.Unknown) and out_of_range.partial is None
+
+
+def test_torch_broadcast_to_symbolic_minus_one_and_partial_364() -> None:
+    """Issue #364, cases 1 and 2: symbolic -1 beside literal -1 is Unknown, and partial drops unverified target size."""
+    from shaperules.chains import Chain, Ref, Step
+
+    torch = _torch()
+    assert isinstance(torch.broadcast_to((4, 3), ("2*n-1", -1)), sr.Unknown)
+    assert isinstance(torch.broadcast_to((4, 3), ("2*n-1", 3)), sr.Unknown)
+    steps = [Step("index", Ref("x"), slice(1, None)), Step("broadcast_to", Ref(0), ("n-1", -1))]
+    proof = torch.requires(Chain(inputs={"x": ("n", 3)}, steps=steps))
+    assert not (proof.complete and proof.necessary != sr.cases.TRUE)
+    answer = torch.broadcast_to((1, "m"), ("k-1", "n"))
+    assert isinstance(answer, sr.Unknown)
+    assert answer.partial is None
+
+
+def test_torch_vecdot_caps_operands_at_64_axes() -> None:
+    """torch 2.15.0 `linalg.vecdot` accepts 64-axis operands and raises `RuntimeError` past 64 axes."""
+    assert dict(TORCH.operand_axes) == {"vecdot": 64}
+    w64, w65 = (1,) * 64, (1,) * 65
+    lib = sr.library("torch", max_axes=64)
+    plain = sr.library("torch")
+
+    assert lib.vecdot(w64, w64) == sr.Known((1,) * 63)
+    assert lib.vecdot(w64, w64, axis=0) == sr.Known((1,) * 63)
+    for answer in (
+        lib.vecdot(w65, w65),
+        lib.vecdot(w65, w64),
+        lib.vecdot(w64, w65),
+        lib.vecdot(w65, (1,)),
+        lib.vecdot(w65, w65, axis=0),
+        lib.vecdot((2,) + w64, (2,) + w64, axis=0),
+        lib.vecdot(a=w65, b=w65, axis=-1),
+    ):
+        assert isinstance(answer, sr.Refused), answer
+        assert (answer.refusal.kind, answer.refusal.raises) == ("too-many-axes", "RuntimeError"), answer
+
+    # torch checks axis bounds and broadcasts before hitting the 64-axis limit.
+    oor = lib.vecdot(w65, w65, axis=65)
+    assert isinstance(oor, sr.Refused) and oor.refusal.kind == "axis-out-of-range"
+    mismatch = lib.vecdot((2,) + w64, (3,) + w64)
+    assert isinstance(mismatch, sr.Refused)
+    assert (mismatch.refusal.kind, mismatch.refusal.raises) == ("vecdot-batch", "RuntimeError")
+    core = lib.vecdot(w64 + (2,), w64 + (3,))
+    assert isinstance(core, sr.Refused)
+    assert (core.refusal.kind, core.refusal.raises) == ("vecdot-batch", "RuntimeError")
+    assert isinstance(lib.vecdot(("n",) + w64, ("m",) + w64), sr.Unknown)
+    assert plain.vecdot(w65, w65) == sr.Known(w64)
+
+
+def test_torch_broadcast_to_facts_negative_and_when_large() -> None:
+    """`broadcast_to` resolves `Facts`-pinned negative and `-1` targets and avoids negative `likely` shapes."""
+    t = _torch()
+    f = sr.Facts().equal("n", 2)
+
+    # Pinned -1 keeps the source axis size or refuses when leading / too high rank.
+    assert t.broadcast_to((2,), ("n-3",), facts=f) == sr.Known((2,))
+    assert t.broadcast_to((2, 3), ("n-3", "n-3"), facts=f) == sr.Known((2, 3))
+    assert _kind(t.broadcast_to((3,), ("n-3", 3), facts=f)) == "broadcast-to-negative"
+    assert _kind(t.broadcast_to((2, 3), ("n-3",), facts=f)) == "broadcast-to-rank"
+    assert _kind(t.broadcast_to((), ("n-3",), facts=f)) == "broadcast-to-negative"
+    assert isinstance(t.broadcast_to((), (0, "n-3"), facts=f), sr.Unknown)
+    assert _kind(t.broadcast_to((), (2, "n-3"), facts=f)) == "broadcast-to-negative"
+
+    # Pinned <= -2 routes through `_sizes_kept`: Unknown beside 0, Refused beside proven non-zero axes.
+    neg_zero = t.broadcast_to((0,), ("n-4", 0), facts=f)
+    assert isinstance(neg_zero, sr.Unknown) and neg_zero.likely is None
+    assert _kind(t.broadcast_to((2,), ("n-4", 2), facts=f)) == "broadcast-to-negative"
+    assert _kind(t.broadcast_to((0,), ("n-3", "n-4"), facts=f)) == "broadcast-to"
+    neg_kept_zero = t.broadcast_to((0,), ("n-4", "n-3"), facts=f)
+    assert isinstance(neg_kept_zero, sr.Unknown) and neg_kept_zero.likely is None
+    assert _kind(t.broadcast_to((2,), ("n-4", "n-3"), facts=f)) == "broadcast-to-negative"
+    neg_lit_kept_zero = t.broadcast_to((0,), ("n-4", -1), facts=f)
+    assert isinstance(neg_lit_kept_zero, sr.Unknown) and neg_lit_kept_zero.likely is None
+    assert _kind(t.broadcast_to((2,), ("n-4", -1), facts=f)) == "broadcast-to-negative"
+    assert _kind(t.broadcast_to((1,), (-1, "n-4"), facts=f)) == "broadcast-to-negative"
+    assert _kind(t.broadcast_to((0,), (-1, "n-4"), facts=f)) == "broadcast-to"
+
+    # Bounded ranges proven <= -2.
+    bounded = sr.Facts().at_most("n", 1)
+    bounded_zero = t.broadcast_to((0,), ("n-4", 0), facts=bounded)
+    assert isinstance(bounded_zero, sr.Unknown) and bounded_zero.likely is None
+    assert _kind(t.broadcast_to((2,), ("n-4", 2), facts=bounded)) == "broadcast-to-negative"
+    bounded_two = sr.Facts().at_most("n", 2)
+    bounded_two_zero = t.broadcast_to((0,), ("n-4", 0), facts=bounded_two)
+    assert isinstance(bounded_two_zero, sr.Unknown) and bounded_two_zero.likely is None
+    assert _kind(t.broadcast_to((2,), ("n-4", 2), facts=bounded_two)) == "broadcast-to-negative"
+
+    # Ambiguous always-negative range under facts (spans -1 and <= -2): never falsely refused as broadcast-to.
+    ambig_facts = sr.Facts().at_most("n", 3)
+    ambig_bounded = t.broadcast_to((2,), ("n-4",), facts=ambig_facts)
+    assert isinstance(ambig_bounded, sr.Unknown) and ambig_bounded.likely is None
+    ambig_zero = t.broadcast_to((0,), ("n-4", 0), facts=ambig_facts)
+    assert isinstance(ambig_zero, sr.Unknown) and ambig_zero.likely is None
+    ambig_pos = t.broadcast_to((2,), ("n-4", 2), facts=ambig_facts)
+    assert isinstance(ambig_pos, sr.Unknown) and ambig_pos.likely is None
+
+    # Truly doubtful sizes that are negative when large never leak a negative Known in likely.
+    one_minus_n = t.broadcast_to((2,), ("1-n",))
+    assert isinstance(one_minus_n, sr.Unknown) and _kind(one_minus_n.likely) == "broadcast-to"  # type: ignore[arg-type]
+    one_minus_n_from_one = t.broadcast_to((1,), ("1-n",))
+    assert isinstance(one_minus_n_from_one, sr.Unknown) and one_minus_n_from_one.likely is None
+    one_minus_n_zero = t.broadcast_to((0,), ("1-n", 0))
+    assert isinstance(one_minus_n_zero, sr.Unknown) and one_minus_n_zero.likely is None
+    one_minus_n_sym = t.broadcast_to((1, "k"), ("1-n", "k"))
+    assert isinstance(one_minus_n_sym, sr.Unknown) and one_minus_n_sym.likely is None
+    neg_n_zero = t.broadcast_to((0,), ("-n", 0))
+    assert isinstance(neg_n_zero, sr.Unknown) and neg_n_zero.likely is None
+    neg_n_pos = t.broadcast_to((2,), ("-n", 2))
+    assert isinstance(neg_n_pos, sr.Unknown) and _kind(neg_n_pos.likely) == "broadcast-to-negative"  # type: ignore[arg-type]
+    neg_n_pos_sym = t.broadcast_to((1, "k"), ("-n", "k"), facts=sr.Facts().at_least("k", 1))
+    assert isinstance(neg_n_pos_sym, sr.Unknown) and _kind(neg_n_pos_sym.likely) == "broadcast-to-negative"  # type: ignore[arg-type]
+    neg_n_maybe_zero = t.broadcast_to((1, "k"), ("-n", "k"))
+    assert isinstance(neg_n_maybe_zero, sr.Unknown) and neg_n_maybe_zero.likely is None
+
+
+def test_torch_slice_step_overflow() -> None:
+    """Signed int64 slice-step overflow is Unknown under torch; negative step stays Refused."""
+    intp = 2**63
+    torch = _torch()
+    for shape, key in (
+        ((5,), slice(None, None, intp - 1)),
+        ((2,), slice(None, None, intp - 1)),
+        ((5,), slice(3, 5, intp - 1)),
+        ((5,), slice(2, 5, intp - 2)),
+        ((5,), slice(1, 5, intp - 3)),
+        ((5,), (None, slice(None, None, intp - 1))),
+        ((2, 3, 5), (sr.Mask((2, 3)), slice(None, None, intp - 1))),
+        ((5, "*B", 3), (slice(None, None, intp - 1), ..., slice(None))),
+        (("*B", 5), (slice(None, None, intp - 1),)),
+        (("n",), slice(None, None, intp - 1)),
+        (("n",), slice(None, None, intp - 2)),
+        (("n",), slice(None, None, intp - 3)),
+    ):
+        assert isinstance(torch.index(shape, key), sr.Unknown), (shape, key)
+    # Facts-pinned step and size.
+    assert isinstance(
+        torch.index((5,), slice(None, None, sr.sym("s")), facts=sr.Facts().equal("s", intp - 1)), sr.Unknown
+    )
+    assert isinstance(torch.index(("n",), slice(None, None, intp - 1), facts=sr.Facts().equal("n", 2)), sr.Unknown)
+    # Safe boundaries and normal symbolic steps stay Known.
+    assert torch.index((0,), slice(None, None, intp - 1)) == sr.Known((0,))
+    assert torch.index((1,), slice(None, None, intp - 1)) == sr.Known((1,))
+    assert torch.index((5,), slice(4, 5, intp - 1)) == sr.Known((1,))
+    assert torch.index((5,), slice(3, 5, intp - 2)) == sr.Known((1,))
+    assert torch.index((5,), slice(2, 5, intp - 3)) == sr.Known((1,))
+    assert torch.index((1, "*B"), (slice(None, None, intp - 1),)) == sr.Known((1, sr.Run("B")))
+    assert torch.index(("n",), slice(None, None, 2)) == sr.Known((sr.dim("(n + 1)//2"),))
+    for fact_n, step, should_guard in ((1, intp - 1, False), (2, intp - 2, False), (3, intp - 2, True)):
+        ans = torch.index(("n",), slice(None, None, step), facts=sr.Facts().at_most("n", fact_n))
+        if should_guard:
+            assert isinstance(ans, sr.Unknown) and "overflow" in ans.reason, (fact_n, step, ans)
+        else:
+            assert isinstance(ans, sr.Known), (fact_n, step, ans)
+    # Negative step -2**63 is refused as index-negative-step by torch.
+    neg = torch.index((5,), slice(None, None, -intp))
+    assert isinstance(neg, sr.Refused) and neg.refusal.kind == "index-negative-step"
+
+
+def test_torch_repeat_stride_overflow() -> None:
+    """Large repeat counts on empty tensors overflow torch's internal stride/numel calculation."""
+    torch = _torch()
+    intp = 2**63
+    for shape, count, axis in (
+        ((0, 2), intp // 2, 0),
+        ((0, 2), intp // 2, 1),
+        ((0, 2, 3), intp // 6 + 1, 0),
+        ((2, 0, 3), intp // 2, 1),
+        ((2, 3, 0), intp // 2 - 1, 2),
+        ((2, 0), intp // 2, 0),
+        ((0, 2), [intp // 2], 1),
+        (("n", 2), intp // 2, 0),
+        ((0, "m"), intp // 2, 0),
+    ):
+        answer = torch.repeat(shape, count, axis=axis)
+        assert isinstance(answer, sr.Unknown) and "stride" in answer.reason, (shape, count, axis, answer)
+    # Run of axes is already Unknown.
+    assert isinstance(torch.repeat(("*B", 0, 2), intp // 2, axis=-2), sr.Unknown)
+    # Safe boundaries stay Known.
+    assert torch.repeat((0, 2), intp // 2 - 1, axis=0) == sr.Known((0, 2))
+    assert torch.repeat((0, 1), intp - 1, axis=0) == sr.Known((0, 1))
+    assert torch.repeat((0, 2, 3), intp // 6, axis=0) == sr.Known((0, 2, 3))
+    assert torch.repeat((0, 2), intp // 2, axis=None) == sr.Known((0,))
+    assert torch.repeat((0, "m"), 2, axis=0) == sr.Known((0, sr.dim("m")))
+    assert torch.repeat(("n", "m"), 2, axis=0) == sr.Known((sr.dim("2*n"), sr.dim("m")))
+    # Facts-pinned and bounded cases.
+    assert isinstance(torch.repeat((0, "m"), intp // 2, axis=0, facts=sr.Facts().equal("m", 2)), sr.Unknown)
+    assert torch.repeat((0, "m"), intp // 2, axis=0, facts=sr.Facts().at_most("m", 1)) == sr.Known((0, sr.dim("m")))
+    assert isinstance(torch.repeat((0, 2), "k", axis=0, facts=sr.Facts().equal("k", intp // 2)), sr.Unknown)
+    assert isinstance(torch.repeat((0, 2), "k", axis=0, facts=sr.Facts().at_least("k", intp // 2)), sr.Unknown)
+    assert torch.repeat((0, 2), "k", axis=0, facts=sr.Facts().at_most("k", intp // 2 - 1)) == sr.Known((0, 2))
+    assert torch.repeat(("n", 2), intp // 2, axis=0, facts=sr.Facts().at_least("n", 1)) == sr.Known(
+        (sr.dim(f"{intp // 2}*n"), 2)
+    )
+
+
+def test_torch_tile_symint_overflow() -> None:
+    """Negative tile repetitions below `-2**62` fail torch's `SymIntArrayRef` even on empty tensors."""
+    torch = _torch()
+    symint_min = -(2**62)
+    for shape, reps in (
+        ((0,), (symint_min - 1,)),
+        ((0,), (-(2**63),)),
+        ((0, 2), (symint_min - 1, 1)),
+        ((0, 0), (1, symint_min - 1)),
+        ((0,), (np.int64(symint_min - 1),)),
+        ((0,), ("k - 4611686018427387905",)),
+    ):
+        answer = torch.tile(shape, reps)
+        assert isinstance(answer, sr.Unknown) and "SymIntArrayRef" in answer.reason, (shape, reps, answer)
+    # Exact boundary `-2**62` and safe formulas stay Known.
+    assert torch.tile((0,), (symint_min,)) == sr.Known((0,))
+    assert torch.tile((0, 2), (symint_min, 1)) == sr.Known((0, 2))
+    assert torch.tile((0,), ("k - 4611686018427387904",)) == sr.Known((0,))
+    assert torch.tile((0,), ("k - 1",)) == sr.Known((0,))
+    # Facts-pinned and bounded formulas.
+    assert isinstance(torch.tile((0,), (f"k - {2**62 + 1}",), facts=sr.Facts().equal("k", 0)), sr.Unknown)
+    assert isinstance(torch.tile((0,), ("1 - n",), facts=sr.Facts().at_least("n", 2**62 + 2)), sr.Unknown)
+    assert torch.tile((0,), (f"k - {2**62}",), facts=sr.Facts().equal("k", 0)) == sr.Known((0,))
+    assert torch.tile((0,), ("1 - n",), facts=sr.Facts().at_most("n", 2**62 + 1)) == sr.Known((0,))
+    # Non-empty repeated axis stays Refused('negative-size', raises='RuntimeError').
+    assert _kind(torch.tile((0, 2), (1, symint_min - 1))) == "negative-size"
+    assert _kind(torch.tile((2,), (symint_min - 1,))) == "negative-size"

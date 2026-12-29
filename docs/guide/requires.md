@@ -92,7 +92,25 @@ n == 0 or m == 0 or n == 1 or (n >= 2 and m == 1)
 
 ```
 
-Every other step makes a new array. Most of NumPy's functions lay it out like their operands (`order="K"`): in C order where every operand is C-contiguous, but `matmul` of a transposed array need not be. `requires` follows such a result in C order only where it knows the operands are C-contiguous, or where the function always gives C order (`dot`, `outer`, `tensordot`, `repeat`, `searchsorted`, `arg_reduce`, `argpartition`, `flatnonzero`). Otherwise, and for `broadcast_to`, `broadcast_arrays`, `argwhere`, `nonzero` and an advanced index after a slice, a later `reshape` or `ravel` of it is left open.
+Every other step makes a new array. Most of NumPy's functions lay it out like their operands (`order="K"`): in C order where every operand is C-contiguous, but `matmul` of a transposed array need not be. `requires` follows such a result in C order only where it knows that the strides of the operands are those of C order, or where the function always gives C order (`dot`, `outer`, `tensordot`, `repeat`, `searchsorted`, `arg_reduce`, `argpartition`, `flatnonzero`). Otherwise, and for `broadcast_to`, `broadcast_arrays`, `argwhere`, `nonzero` and an advanced index after a slice, a later `reshape` or `ravel` of it is left open, unless it is a `reshape` proven to join no two axes, such as `(b, t, k)` to `(b, t, 1, k)`. A new array with at most one axis longer than 1 has no order to give, so `sum(-1)` of a 2-d `matmul` result is in C order whatever its operands are. The strides count also where an operand has no elements: with `y = swapaxes(x, 0, 1)` of 3-d `x`, the sum of `y[..., 0:0]` over its last axis has elements, and NumPy lays them out like `y`, not in C order. So an input with no layout given is taken as a new array, such as `numpy.zeros` makes: for an empty cut of a larger array, give the layout of the cut with `layouts=`.
+
+An advanced index is in C order where the axes it leaves hold a number of elements other than 1. Where they hold one, or there are none, NumPy lays the result out like the index arrays, and `sr.IntArray` does not say how the array of ids is laid out: it may be `ids.T`. So `weights[ids].reshape(-1)` of 1-d `weights` and 2-d `ids` may copy, and so may `table[ids]` where `d` is 1. `requires` gives the sizes at which the order of `ids` does not matter, and leaves the others open:
+
+```python
+>>> lookup = Chain(
+...     inputs={"table": ("n", "d")},
+...     steps=[Step("index", Ref("table"), sr.IntArray(("b", "t"))), Step("reshape", Ref(0), (-1, "d"))],
+... )
+>>> facts = sr.Facts().at_least("n", 1).at_least("d", 1).at_least("b", 1).at_least("t", 1)
+>>> pre = sr.requires(lookup, facts=facts, no_copy=True)
+>>> print(pre.guard)
+d != 1 or t == 1 or b == 1
+>>> pre.complete
+False
+
+```
+
+State that `d` is at least 2, and the guard is `True` and complete. An index array with one axis longer than 1 at most, a mask and a list never change the order.
 
 `Step("ravel", Ref(...))` follows NumPy's `np.ravel` in C order, which keeps the buffer only when the array is C-contiguous, whereas `reshape(..., (-1,))` also views a strided 1-d slice:
 
@@ -132,17 +150,24 @@ m == 0 or n == 0 or m == 1 or n == 1
 
 ```
 
-NumPy gives a scalar, not an array with no axes, for some results with no axes: `x @ x` of a 1-d `x`, the products, the reductions, `clip` and `searchsorted` there, and `x[0]` of a 1-d `x`, an index that takes every axis with an integer and has no `...` (`x[0, ...]` is a view). A scalar has no buffer to keep, so `requires` drops every path where `reshape` or `ravel` takes one; `transpose`, `squeeze`, `moveaxis` and `swapaxes` of a scalar give the scalar back, and `expand_dims` a new array.
+NumPy gives a scalar, not an array with no axes, for some results with no axes. A scalar has no buffer to keep, so `requires` drops every path where `reshape` or `ravel` takes one. What NumPy gives where a result has no axes:
+
+- A scalar: `matmul`, `dot`, `inner` and `vecdot`, as in `x @ x` of a 1-d `x`; the reductions, but for those below; `clip` and `searchsorted`; and an index that takes every axis with an integer and has no `...`, as in `x[0]` of a 1-d `x`.
+- What the operand is, a scalar or an array: `transpose`, `squeeze`, `moveaxis`, `swapaxes`, and `diff` with `n=0`.
+- A scalar or an array, so that a later `reshape` or `ravel` is left open: `broadcast`, which stands for `x + y`, a scalar, and for the shape alone; `function_shape`; and `median`, `nanmedian`, `quantile`, `percentile`, `nanquantile` and `nanpercentile` with `keepdims=True`, which give an array in NumPy 2.5. `reduce` with `keepdims=True` may stand for `median`, so it is left open too, unless `needs_elements=True`.
+- An array: every other rule, such as `where`, `tensordot`, and an index with `...`, as in `x[0, ...]`. `expand_dims` of a scalar is a new array.
 
 Layouts model NumPy's memory views alone; calling `sr.library("jax").requires(..., no_copy=True)` or `sr.library("torch").requires(..., no_copy=True)` raises `ValueError`.
 
 ## Open paths and the path cap
 
-A path stops and enters `open` in three situations:
+A path stops and enters `open` in five situations:
 
 - A step answers `Unknown` without `cases` (for example, `reshape` with a symbolic divisor such as `("m", -1)`, an operand holding `ANY`, or a run of axes `*B`).
-- A step's condition depends on a fresh size minted by an unnamed `Mask(shape)`; naming the length (`Mask(shape, length="k")`) makes `k` an input name so the path stays closed.
+- A condition of a step, or of `expect`, depends on the length of an unnamed `Mask(shape)` in the chain, which nobody knows before the chain runs. Naming the length (`Mask(shape, length="k")`) makes `k` an input name so the path stays closed, and so does a fact that fixes the length to an integer, to another name or to a formula. A size of your own from `sr.fresh`, such as the target of a `reshape`, is a name like any other: the guard holds it.
 - A step produces more than `max_paths` live paths (256 by default): the pass stops and opens the paths entering that step with the reason `"too many cases"`.
+- The conditions of the live paths together hold more than 65,536 comparisons (256 for each of `max_paths`, so a `max_paths` above 256 raises it): the pass stops in the same way, with the reason `"too many comparisons"`. A stack of layers `x @ w + b` stays far below this, since a long condition that several paths share is written once: 16 layers hold about 200. A stack of `x + (x @ w + b)` grows with the square of the layers, and 12 layers hold about 3,000. A stack of `(x @ w + b) + x` in which every size has a name of its own reaches it at 8 layers.
+- With `no_copy=True`, a `reshape` or another view has too many cases: the reason is `"too many layout cases"`. Whether NumPy keeps the buffer depends on which axes are 0 or 1 and on which products of sizes are equal. The search for these cases stops after 256 steps. `max_paths` does not change it. Fewer names in the shapes help. Facts narrow the cases only once they are all written.
 
 ```python
 >>> open_chain = Chain(
@@ -166,7 +191,7 @@ Even when `complete` is False, `necessary` still tells the caller that `n >= 1` 
 
 ## Under another library
 
-`requires` is on every [`Dialect`](torch.md), so `sr.library("jax").requires` and `sr.library("torch").requires` ask each step through that library's rules, bug guards and limits. A rule the library does not hold answers `Unknown` without cases and opens the path at that step.
+`requires` is on every [`Dialect`](torch.md), so `sr.library("jax").requires` and `sr.library("torch").requires` ask each step through that library's rules, bug guards and [limits](clients.md#library-limits). The limits hold each case of an `Unknown` too, and each view under `no_copy=True`: with `sr.library("numpy", max_axes=64)`, a `broadcast_to` that can only give 65 axes has the guard `False`. A size that is a formula is held to `max_size` by its least value, so a complete guard may hold where a formula passes `max_size`. A rule the library does not hold answers `Unknown` without cases and opens the path at that step.
 
 ```python
 >>> idx = Chain(inputs={"x": ("n", 4)}, steps=[Step("index", Ref("x"), 5)])

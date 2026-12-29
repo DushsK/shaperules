@@ -15,7 +15,8 @@ from ._cases import Later, either, split, with_cases
 from ._context import LIBRARY
 from ._gate import gated
 from ._libraries.records import Decision, Indexing, IntRole, MaskAxis
-from ._read import INTP, casts, checks_intp, element_kind, is_bool, is_integral
+from ._read import INTP, casts, checks_intp, default_int_bound, element_kind, is_bool, is_integral, past_int32
+from ._runs import min_rank
 from ._slices import length_split
 from .cases import FALSE, TRUE, Case, Condition, Split, any_of, compare
 from .dims import (
@@ -38,6 +39,7 @@ from .dims import (
     fresh,
     never_negative,
     prod,
+    rank_low,
     ranked,
     run_at,
     sub,
@@ -55,6 +57,8 @@ class IntArray:
     Its values are positions along one axis. They are not known, so a rule
     proves a result only where no position is needed: an empty array, or
     an axis that holds an element. Out-of-bounds values are not modelled.
+    Its memory order is not known either: `requires(..., no_copy=True)`
+    proves a view only where that holds for every order, such as `ids.T`.
     A shape with a run of axes is not taken yet: it raises
     `dims.RunNotModelled`, a `ValueError`.
 
@@ -174,6 +178,8 @@ def index(
     """
     fast = _fast.index(shape, key)
     if fast is not None:
+        if facts is not None and not isinstance(facts, Facts):
+            raise TypeError(f"facts must be a Facts object, not {facts!r}")
         return fast
     return _given(facts, general_index, shape, key)
 
@@ -213,6 +219,16 @@ def general_index(shape: ShapeLike | str, key: IndexItem | Sequence[IndexItem]) 
     if ix.zero_step_unknown is not None and any(_step_zero(item) or _step_doubt(item) is not None for item in items):
         # MLX's answer to a step of 0 depends on the CPU, and on x86-64 is no answer at all.
         return Unknown(ix.zero_step_unknown)
+    if "index" in LIBRARY.get().arguments.int32_arguments:
+        checked_values: list[object] = []
+        for item in items:
+            if type(item) is int:
+                checked_values.append(item)
+            elif isinstance(item, slice):
+                checked_values.extend((_slices.part(item.start), _slices.part(item.stop), _slices.part(item.step)))
+        wide_int32 = past_int32("index", checked_values, "index")
+        if wide_int32 is not None:
+            return wide_int32
     if ix.negative_doubled and isinstance(key, tuple):
         doubled = _doubled(entries, items)
         if isinstance(doubled, Unknown):
@@ -301,15 +317,16 @@ def _standard(
     single = [item for item in items if item is not None and item is not Ellipsis]
     masks = any(isinstance(item, Mask) for item in items)
     at = run_at(entries)
-    least = len(entries) - (at is not None)
+    least = min_rank(entries)
     doubt: Unknown[Shape] | None = None
-    if ix.every_axis is not None and not ellipses and not masks and len(single) < len(entries):
+    if ix.every_axis is not None and not ellipses and not masks:
         if len(single) < least:
             return Refused(ix.every_axis)
-        doubt = Unknown(
-            f"index: {name} asks for '...' where a key names fewer axes than the array has, and a run of "
-            f"{fmt_shape(entries)} leaves how many open"
-        )
+        if len(single) < len(entries):
+            doubt = Unknown(
+                f"index: {name} asks for '...' where a key names fewer axes than the array has, and a run of "
+                f"{fmt_shape(entries)} leaves how many open"
+            )
     if (
         ix.arrays_beside_integers is not None
         and any(isinstance(item, IntArray) for item in items)
@@ -324,6 +341,11 @@ def _standard(
     if at is not None:
         sides = _standard_sides(entries, items, single, at)
         if sides is None:
+            if ix.mask_alone is not None and len(given) != 1 and any(
+                isinstance(item, Mask) and (least >= len(single) if ellipses else place < least)
+                for place, item in enumerate(single)
+            ):
+                return Refused(ix.mask_alone)
             return doubt or Unknown(
                 f"index: {name} checks each slice and mask of the key against its axis, and a run of "
                 f"{fmt_shape(entries)} leaves which axis open"
@@ -959,6 +981,12 @@ def _listed(items: list[Any] | tuple[Any, ...] | range) -> IntArray | Mask:
     return _Written(tuple(shape), tuple(values), kind)
 
 
+def _axis_overflow(size: Dim, axis: int, bound: int) -> Refused:
+    """The refusal of an axis whose size does not fit the library's default signed integer."""
+    message = f"index: axis {axis} of size {fmt(size)} does not fit the default integer, of {bound.bit_length()} bits"
+    return refused("argument-overflow", message, "OverflowError", axis=axis, sizes=(size,))
+
+
 def _past_the_default(given: Sequence[object]) -> Refused | None:
     """The refusal of a Python int of the key outside the library's default integer, alone or in a list, or None.
 
@@ -966,8 +994,7 @@ def _past_the_default(given: Sequence[object]) -> Refused | None:
     its 64-bit mode, before it reads it (`Indexing.default_int_key`). A
     slice's bounds are not made arrays.
     """
-    dtypes = LIBRARY.get().dtypes
-    bound = 1 << (8 * dtypes.DTYPE_INFO[dtypes.WEAK_DEFAULT[int]][1] - 1)
+    bound = default_int_bound()
 
     def past(value: object) -> int | None:
         if isinstance(value, int) and not isinstance(value, bool):
@@ -1043,7 +1070,7 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
     step: Refused | None = None
     # The same with the steps that may be 0, and the first step refused, for `_with_steps`.
     met: list[_Met] = []
-    # Where a `...` that stands only for the run of axes is, which may be no axis at all.
+    # Where a `...` that stands only for the run of axes is, where the facts let the run hold no axis at all.
     run_ellipsis: int | None = None
     # Where each item stands in the key, counting no integer applied first.
     position = -1
@@ -1076,7 +1103,7 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
                 if skipped == 0:
                     # It stands for no axis, and so stands for nothing between the advanced indices.
                     position -= 1
-                elif all(isinstance(entry, Run) for entry in operand[axis:axis + skipped]):
+                elif all(isinstance(entry, Run) and rank_low(entry) == 0 for entry in operand[axis:axis + skipped]):
                     run_ellipsis = position
             kept.extend(operand[axis:axis + skipped])
             if run is None:
@@ -1167,8 +1194,12 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
         # The masks first, then the integers in the order written, as NumPy and JAX check them.
         checks = [entry for entry in checks if entry[2]] + [entry for entry in checks if not entry[2]]
 
-    def placed_arrays() -> Outcome[Shape]:
-        """The arrays broadcast and put in place, with the checks of their positions."""
+    def placed_arrays(together: bool) -> Outcome[Shape]:
+        """The arrays broadcast and put in place, with the checks of their positions.
+
+        `together` is whether the advanced indices stand together, so that their result goes where the first of
+        them stands, and in front where they do not.
+        """
         apart = _apart(shapes)
         joined = _as_equal(_scalar_masks_read(shapes, scalar_masks), apart)
         if isinstance(joined, Refused):
@@ -1178,17 +1209,6 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
         # When they broadcast, the advanced indices pick no element exactly when
         # one of their sizes is 0: the product of all of them is 0 just then.
         picked = prod(d for shape in shapes for d in shape)
-        # Whether the advanced indices stand together, so that their result goes
-        # where the first of them stands. A library that leaves the boolean
-        # scalars out of that question still puts the result at the first
-        # advanced index, a boolean scalar included.
-        counted = positions if ix.scalar_bool_adjacency else [p for p in positions if p not in booleans]
-        together = _together(counted)
-        if run_ellipsis is not None and together != _together([p - (p > run_ellipsis) for p in counted]):
-            return Unknown(
-                "whether the advanced indices stand together depends on whether the run of axes is empty: "
-                f"{fmt_shape(operand)} with a '...' that stands for its run alone"
-            )
         parts: list[Dim | Run | Outcome[Dim] | Outcome[Shape]] = [plain for plain, _, _, _ in checks]
         if not together:
             parts.append(joined)
@@ -1263,6 +1283,10 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
             else:
                 arr = IntArray(()) if isinstance(item, int) else item
                 pos_check = _positions(size, arr, axis, picked, held, empty, scalars)
+                if ix.default_int_key and isinstance(item, IntArray):
+                    bound = default_int_bound()
+                    if at_least(size, bound):
+                        pos_check = _axis_overflow(size, axis, bound)
                 positioned.append(pos_check)
                 if can_case:
                     pos_piece = _positions_piece(
@@ -1314,7 +1338,34 @@ def _advanced(operand: Shape, items: list[Any], ix: Indexing, run: int | None = 
         pieces.extend(positioned_pieces)
         return with_cases(whole, pieces)
 
-    return _with_steps(placed_arrays(), met, cased=False)
+    # A library that leaves the boolean scalars out of the question whether the advanced indices stand together
+    # still puts the result at the first advanced index, a boolean scalar included.
+    counted = positions if ix.scalar_bool_adjacency else [p for p in positions if p not in booleans]
+    together = _together(counted)
+    answer = placed_arrays(together)
+    if run_ellipsis is not None and together != _together([p - (p > run_ellipsis) for p in counted]):
+        # `together` is read for a run of some axes, and the other place for a run of none.
+        answer = _either_place(answer, placed_arrays(not together), operand)
+    return _with_steps(answer, met, cased=False)
+
+
+def _either_place(some: Outcome[Shape], none: Outcome[Shape], operand: Shape) -> Outcome[Shape]:
+    """The answer where the place of the gathered axes depends on whether the run of axes is empty.
+
+    `some` is the answer for a run of some axes, and `none` for a run of none. Where they are one answer, that is
+    the answer: the axes kept before the advanced indices and their result are the same in both orders, or no axis
+    is kept there. Otherwise it is `Unknown`, with the likely reading the two share, such as index arrays that
+    likely do not broadcast.
+    """
+    if some == none:
+        return some
+    reason = (
+        "whether the advanced indices stand together depends on whether the run of axes is empty: "
+        f"{fmt_shape(operand)} with a '...' that stands for its run alone"
+    )
+    if not (isinstance(some, Unknown) and isinstance(none, Unknown)):
+        return Unknown(reason)
+    return Unknown(f"{reason}; {some.reason}", some.likely if some.likely == none.likely else None, some.doubts)
 
 
 def _written(
@@ -1532,7 +1583,7 @@ def _positions(
     """
     array = bool(item.shape) or scalars
     count = picked if array else 1
-    if (isinstance(count, int) and count == 0) or at_least(size, 1):
+    if at_most(count, 0) or at_least(size, 1):
         return Known(())
     refusal = refused(
         "index-out-of-bounds",

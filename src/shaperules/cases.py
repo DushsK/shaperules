@@ -40,13 +40,14 @@ from __future__ import annotations
 
 import functools
 import itertools
-from collections.abc import Callable, Iterable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import gcd
 from typing import Any, Generic, TypeVar, cast
 
-from . import forms
-from ._read import integer
+from . import _points, _smt, _witness, forms
+from ._read import _AxisInt, integer
 from .dims import (
     AnyDim,
     Dim,
@@ -63,7 +64,7 @@ from .dims import (
     substitute,
     unequal,
 )
-from .facts import Contradiction, Facts, _solve_unit
+from .facts import Contradiction, Facts, _solve_unit, _stated
 from .forms import PolyForm
 from .outcome import Known, Refused
 
@@ -208,7 +209,7 @@ class Condition:
             return self
         return self._substitute(values)
 
-    def _substitute(self, sizes: Mapping[str, int]) -> Condition:
+    def _substitute(self, sizes: Mapping[str, int | PolyForm]) -> Condition:
         raise NotImplementedError
 
     def names(self) -> tuple[str, ...]:
@@ -269,14 +270,7 @@ class Compare(Condition):
     right: Dim | int
 
     def _holds(self, sizes: Mapping[str, int]) -> bool:
-        a, b = _value(self.left, sizes), _value(self.right, sizes)
-        if self.op == "==":
-            return a == b
-        if self.op == "!=":
-            return a != b
-        if self.op == "<=":
-            return a <= b
-        return a >= b
+        return _witness.compared(_value(self.left, sizes), self.op, _value(self.right, sizes))
 
     def under(self, facts: Facts | None = None) -> bool | None:
         known = _given(facts)
@@ -303,12 +297,10 @@ class Compare(Condition):
             return True
         if high is not None and high < 0:
             return False
-        if _needs_smt(diff, known):
-            from . import _smt
-
-            if _smt.prove_poly(known._stated, diff, ">=", 0) is True:
+        if _smt.needs_smt(diff, known):
+            if _points.prove_poly(known, diff, ">=", 0) is True:
                 return True
-            if _smt.prove_poly(known._stated, diff, "<", 0) is True:
+            if _points.prove_poly(known, diff, "<", 0) is True:
                 return False
         return None
 
@@ -376,7 +368,7 @@ class Compare(Condition):
         if bound is not None and bound[1] == "==":
             out[bound[0]] = bound[2]
 
-    def _substitute(self, sizes: Mapping[str, int]) -> Condition:
+    def _substitute(self, sizes: Mapping[str, int | PolyForm]) -> Condition:
         left, right = _sub_dim(self.left, sizes), _sub_dim(self.right, sizes)
         if left is self.left and right is self.right:
             return self
@@ -426,7 +418,7 @@ class Divides(Condition):
             return out.multiple_of(forms.atom(who), need) if need > 1 else out
         return None
 
-    def _substitute(self, sizes: Mapping[str, int]) -> Condition:
+    def _substitute(self, sizes: Mapping[str, int | PolyForm]) -> Condition:
         size = _sub_dim(self.size, sizes)
         if size is self.size:
             return self
@@ -469,55 +461,25 @@ class AllOf(Condition):
         return (AllOf, (self.parts,))
 
     def _holds(self, sizes: Mapping[str, int]) -> bool:
-        return all(part._holds(sizes) for part in self.parts)
+        return _holds_iter(self, sizes)
 
     def under(self, facts: Facts | None = None) -> bool | None:
-        known = _given(facts)
-        verdicts = [part.under(facts) for part in self.parts]
-        if False in verdicts:
-            return False
-        if all(verdicts):
-            return True
-        if known._high and len(self.parts) > 1 and _range_empty(self.parts, known):
-            return False
-        if len(self.parts) > 1 and _cond_needs_smt(self, known):
-            from . import _smt
-
-            return _smt.prove_condition(known._stated, self)
-        return None
+        return _settled(self, _given(facts))
 
     def as_facts(self, facts: Facts | None = None) -> Facts | None:
-        out: Facts | None = _given(facts)
-        for part in self.parts:
-            out = part.as_facts(out)
-            if out is None:
-                return None
-        return out
+        return _as_facts_iter(self, facts)
 
     def _facts_part(self, facts: Facts) -> Facts:
-        for part in self.parts:
-            facts = part._facts_part(facts)
-        return facts
+        return _facts_part_iter(self, facts)
 
     def _pins(self, out: dict[str, int]) -> None:
-        for part in self.parts:
-            part._pins(out)
+        _pins_iter(self, out)
 
-    def _substitute(self, sizes: Mapping[str, int]) -> Condition:
-        parts: list[Condition] = []
-        changed = False
-        for part in self.parts:
-            new = part._substitute(sizes)
-            if new == FALSE:
-                return FALSE
-            if new is not part:
-                changed = True
-            parts.append(new)
-        return all_of(*parts) if changed else self
+    def _substitute(self, sizes: Mapping[str, int | PolyForm]) -> Condition:
+        return _substitute_iter(self, sizes)
 
     def _collect(self, found: set[str]) -> None:
-        for part in self.parts:
-            part._collect(found)
+        _collect_iter(self, found)
 
     def text(self, display: Callable[[str], str] | None = None) -> str:
         return _text(self, display or _python_name)
@@ -547,52 +509,163 @@ class AnyOf(Condition):
         return (AnyOf, (self.parts,))
 
     def _holds(self, sizes: Mapping[str, int]) -> bool:
-        return any(part._holds(sizes) for part in self.parts)
+        return _holds_iter(self, sizes)
 
     def under(self, facts: Facts | None = None) -> bool | None:
-        known = _given(facts)
-        verdicts = [part.under(facts) for part in self.parts]
-        if True in verdicts:
-            return True
-        if all(verdict is False for verdict in verdicts):
-            return False
-        if known._high and len(self.parts) > 1 and _range_empty(tuple(negate(p) for p in self.parts), known):
-            return True
-        if len(self.parts) > 1 and _cond_needs_smt(self, known):
-            from . import _smt
-
-            return _smt.prove_condition(known._stated, self)
-        return None
+        return _settled(self, _given(facts))
 
     def as_facts(self, facts: Facts | None = None) -> Facts | None:
-        _given(facts)
-        return self.parts[0].as_facts(facts) if len(self.parts) == 1 else None
+        return _as_facts_iter(self, facts)
 
     def _facts_part(self, facts: Facts) -> Facts:
-        return self.parts[0]._facts_part(facts) if len(self.parts) == 1 else facts
+        return _facts_part_iter(self, facts)
 
     def _pins(self, out: dict[str, int]) -> None:
-        if len(self.parts) == 1:
-            self.parts[0]._pins(out)
+        _pins_iter(self, out)
 
-    def _substitute(self, sizes: Mapping[str, int]) -> Condition:
-        parts: list[Condition] = []
-        changed = False
-        for part in self.parts:
-            new = part._substitute(sizes)
-            if new == TRUE:
-                return TRUE
-            if new is not part:
-                changed = True
-            parts.append(new)
-        return any_of(*parts) if changed else self
+    def _substitute(self, sizes: Mapping[str, int | PolyForm]) -> Condition:
+        return _substitute_iter(self, sizes)
 
     def _collect(self, found: set[str]) -> None:
-        for part in self.parts:
-            part._collect(found)
+        _collect_iter(self, found)
 
     def text(self, display: Callable[[str], str] | None = None) -> str:
         return _text(self, display or _python_name)
+
+
+@functools.lru_cache(maxsize=1 << 12)
+def _stated_with(part: Condition, facts: Facts) -> tuple[tuple[str, str, Dim], ...]:
+    """The facts, and those of one part of a condition. Kept: a longer condition is most often a kept one and a part."""
+    return part._facts_part(facts)._stated
+
+
+def _conjuncts(condition: AllOf | AnyOf) -> Iterator[Condition]:
+    """Yield non-`AllOf`, non-singleton-`AnyOf` parts in left-to-right order, without recursion."""
+    stack: list[Condition] = [condition]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, AllOf):
+            stack.extend(reversed(item.parts))
+        elif isinstance(item, AnyOf) and len(item.parts) == 1:
+            stack.append(item.parts[0])
+        else:
+            yield item
+
+
+def _as_facts_iter(condition: AllOf | AnyOf, facts: Facts | None) -> Facts | None:
+    """Convert a condition joined by "and" (or singleton "or" wrappers) into facts, without recursion."""
+    out: Facts | None = _given(facts)
+    for part in _conjuncts(condition):
+        if isinstance(part, AnyOf):
+            return None
+        out = part.as_facts(out)
+        if out is None:
+            return None
+    return out
+
+
+def _facts_part_iter(condition: AllOf | AnyOf, facts: Facts) -> Facts:
+    """Add every fact-convertible leaf part of a conjunction without recursing into `_stated_with`."""
+    # Each leaf is read by itself, and what the facts imply together is then worked out once, not once a part.
+    given = set(facts._stated)
+    found: list[tuple[str, str, Dim]] = []
+    for part in _conjuncts(condition):
+        if not isinstance(part, AnyOf):
+            found.extend(_stated_with(part, facts))
+    new = dict.fromkeys(fact for fact in found if fact not in given)
+    return _stated((*facts._stated, *new), _points.narrowed(facts._seen, new)) if new else facts
+
+
+def _pins_iter(condition: AllOf | AnyOf, out: dict[str, int]) -> None:
+    """Collect pinned integer values from a conjunction in left-to-right order, without recursion."""
+    for part in _conjuncts(condition):
+        if not isinstance(part, AnyOf):
+            part._pins(out)
+
+
+def _holds_iter(condition: AllOf | AnyOf, sizes: Mapping[str, int]) -> bool:
+    """Whether a condition joined by "and" or "or" holds, with short-circuiting and without recursion."""
+    stack: list[tuple[AllOf | AnyOf, int]] = [(condition, 0)]
+    returning = False
+    has_result = False
+    while stack:
+        node, idx = stack[-1]
+        short = isinstance(node, AnyOf)
+        if has_result:
+            has_result = False
+            if returning is short:
+                stack.pop()
+                has_result = True
+                continue
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, idx)
+                stack.append((part, 0))
+                break
+            if part._holds(sizes) is short:
+                returning = short
+                has_result = True
+                stack.pop()
+                break
+        else:
+            returning = not short
+            has_result = True
+            stack.pop()
+    return returning
+
+
+def _collect_iter(condition: AllOf | AnyOf, found: set[str]) -> None:
+    """Collect the names a condition joined by "and" or "or" mentions, without recursion."""
+    stack: list[Condition] = [condition]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (AllOf, AnyOf)):
+            stack.extend(item.parts)
+        else:
+            item._collect(found)
+
+
+def _substitute_iter(condition: AllOf | AnyOf, sizes: Mapping[str, int | PolyForm]) -> Condition:
+    """Substitute sizes into a condition joined by "and" or "or", without recursion."""
+    stack: list[tuple[AllOf | AnyOf, int, list[Condition], bool]] = [(condition, 0, [], False)]
+    result: Condition | None = None
+    while stack:
+        node, idx, built, changed = stack[-1]
+        absorbing = TRUE if isinstance(node, AnyOf) else FALSE
+        if result is not None:
+            new = result
+            result = None
+            if new == absorbing:
+                stack.pop()
+                result = absorbing
+                continue
+            if new is not node.parts[idx - 1]:
+                changed = True
+            built.append(new)
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, idx, built, changed)
+                stack.append((part, 0, [], False))
+                break
+            new = part._substitute(sizes)
+            if new == absorbing:
+                stack.pop()
+                result = absorbing
+                break
+            if new is not part:
+                changed = True
+            built.append(new)
+        else:
+            stack.pop()
+            result = (any_of(*built) if isinstance(node, AnyOf) else all_of(*built)) if changed else node
+    assert result is not None
+    return result
 
 
 def _same(a: AllOf | AnyOf, b: object) -> bool:
@@ -749,13 +822,8 @@ class Cases:
         if _is_value_cases(self.parts):
             split = self.parts[0]
             assert isinstance(split, Split)
-            left = [Case(when, case.then) for case in split.cases if (when := _reduce(case.when, facts)) != FALSE]
-            if not left:
-                left = list(split.cases)
-            tidied = _tidy_values(left)
-            if len(tidied) == 1:
-                return tidied[0].then
-            return Cases((Split(tuple(tidied)),))
+            values = _values_under(split, facts)
+            return values[0].then if len(values) == 1 else Cases((Split(values),))
         parts: list[Dim | Split] = []
         for part in self.parts:
             if not isinstance(part, Split):
@@ -765,6 +833,9 @@ class Cases:
             if not left:
                 # The facts allow no assignment here; nothing is decided.
                 left = list(part.cases)
+            if not left:
+                parts.append(part)
+                continue
             common = _common(left, facts) if len(left) > 1 else left[0].then
             if common is None:
                 parts.append(Split(tuple(left)))
@@ -824,6 +895,67 @@ class Cases:
                     out.append(Case(all_of(*before, case.when), case.then))
         return tuple(_tidy(out))
 
+    def _expanded_bounded(self, limit: int) -> tuple[Case[Any], ...] | None:
+        """`expanded`, multiplying out one `Split` at a time and returning None once more than `limit` cases remain."""
+        if _is_value_cases(self.parts):
+            split = self.parts[0]
+            assert isinstance(split, Split)
+            known = [case for case in split.cases if isinstance(case.then, Known)]
+            refused = [case for case in split.cases if isinstance(case.then, Refused)]
+            tidied = _tidy_values([*known, *refused])
+            return None if len(tidied) > limit else tuple(tidied)
+        partial: list[tuple[Condition, Sizes]] = [(TRUE, ())]
+        for part in self.parts:
+            if not partial:
+                break
+            if not isinstance(part, Split):
+                partial = [(when, (*shape, part)) for when, shape in partial]
+                continue
+            known_cases = [case for case in part.cases if isinstance(case.then, Known)]
+            if not known_cases:
+                partial = []
+                break
+            next_whens: dict[Sizes, list[Condition]] = {}
+            for cur_when, cur_shape in partial:
+                for case in known_cases:
+                    when = all_of(cur_when, case.when)
+                    if when == FALSE:
+                        continue
+                    then = case.then
+                    assert isinstance(then, Known)
+                    shape = (*cur_shape, *then.value)
+                    fixed = when.pins()
+                    if fixed:
+                        try:
+                            shape = tuple(substitute(d, fixed) for d in shape)
+                        except ValueError:
+                            continue
+                    if shape not in next_whens and len(next_whens) >= limit:
+                        return None
+                    next_whens.setdefault(shape, []).append(when)
+            partial = [
+                (conds[0] if len(conds) == 1 else any_of(*conds), shape)
+                for shape, conds in next_whens.items()
+            ]
+        splits = self.splits
+        refused_whens: dict[Refused, list[Condition]] = {}
+        for i, split in enumerate(splits):
+            before = [earlier.valid for earlier in splits[:i]]
+            for case in split.cases:
+                if isinstance(case.then, Refused):
+                    when = all_of(*before, case.when)
+                    if when == FALSE:
+                        continue
+                    if case.then not in refused_whens and len(partial) + len(refused_whens) >= limit:
+                        return None
+                    refused_whens.setdefault(case.then, []).append(when)
+        out: list[Case[Any]] = [Case(when, Known(shape)) for when, shape in partial]
+        out.extend(
+            Case(conds[0] if len(conds) == 1 else any_of(*conds), ref)
+            for ref, conds in refused_whens.items()
+        )
+        return tuple(out)
+
 
 def _given(facts: Facts | None) -> Facts:
     """The facts a condition is read under: those given, or none."""
@@ -877,14 +1009,12 @@ def _text(condition: AllOf | AnyOf, display: Callable[[str], str]) -> str:
 
 
 def _value(value: Dim | int, sizes: Mapping[str, int]) -> int:
-    if isinstance(value, int):
-        return value
     if isinstance(value, AnyDim):
         raise ValueError("ANY has no value")
-    return forms.evaluate(value, sizes)
+    return _witness.value(value, sizes)
 
 
-def _sub_dim(value: Dim | int, sizes: Mapping[str, int]) -> Dim | int:
+def _sub_dim(value: Dim | int, sizes: Mapping[str, int | PolyForm]) -> Dim | int:
     """Replace names by integers in one side of a condition, a negative result allowed."""
     if isinstance(value, (int, AnyDim)):
         return value
@@ -918,36 +1048,105 @@ def _against(bounds: tuple[int | None, int | None], op: str, c: int) -> bool | N
 
 def _divides(size: Dim | int, divisor: int, facts: Facts) -> bool | None:
     """Whether `divisor` divides `size` at every assignment (True), at none (False), or neither."""
-    if facts._fixed and isinstance(size, PolyForm):
-        size = facts.simplify(size)
-    if isinstance(size, int):
-        return size % divisor == 0
-    if isinstance(size, AnyDim):
-        return None
-    step = facts._step(size) if facts._divisors else _plain_step(size)
-    const = forms.constant(size)
-    if step % divisor == 0:
-        return const % divisor == 0
-    shared = gcd(step, divisor)
-    if shared > 1 and const % shared != 0:
-        return False
+    ways = [way for (way,) in facts._ways(size)]
+    for way in ways:
+        if isinstance(way, int):
+            return way % divisor == 0
+        if isinstance(way, AnyDim):
+            continue
+        step = facts._step(way) if facts._divisors else _plain_step(way)
+        const = forms.constant(way)
+        if step % divisor == 0:
+            return const % divisor == 0
+        shared = gcd(step, divisor)
+        if shared > 1 and const % shared != 0:
+            return False
+    size = ways[0]
     low, high = facts.bounds(size)
     if low is not None and low == high:
         return low % divisor == 0
-    if _needs_smt(size, facts):
-        from . import _smt
-
-        return _smt.prove_divides(facts._stated, size, divisor)
+    if _smt.needs_smt(size, facts):
+        return _points.prove_divides(facts, size, divisor)
     return None
 
 
-def _needs_smt(expr: Dim | int, facts: Facts) -> bool:
-    if not isinstance(expr, PolyForm):
-        return False
-    for mono, _ in expr.terms:
-        if len(mono) > 1 or any(isinstance(a, forms.Floor) for a in mono):
-            return True
-    return bool(facts._complex_names) and any(n in facts._complex_names for n in forms.names(expr))
+_SMALL = 32
+"""A part of a condition is put to Z3 by itself up to this many comparisons; the whole condition always is."""
+
+
+_LAYOUT_RLIMIT = 2_000
+"""Z3's resource limit for the whole condition of a case of a layout, a long "and" of products.
+
+What rules one out is nearly always found within it, and 50 times as much work is spent in vain on the others.
+"""
+
+
+def _is_small(condition: Condition, most: int = _SMALL) -> bool:
+    """Whether `condition` joins at most `most` comparisons, counted no further than that."""
+    stack, found = [condition], 0
+    while stack:
+        item = stack.pop()
+        if isinstance(item, (AllOf, AnyOf)):
+            stack.extend(item.parts)
+        else:
+            found += 1
+        if found + len(stack) > most:
+            return False
+    return True
+
+
+def _settled(condition: Condition, facts: Facts, inner: bool = False) -> bool | None:
+    """`Condition.under`, for one joined by "and" or "or": from its parts, then for the whole of it."""
+    if not isinstance(condition, (AllOf, AnyOf)):
+        return condition.under(facts)
+    # One verdict of a part settles the whole: False for "and", True for "or".
+    stack: list[tuple[AllOf | AnyOf, bool, int, bool]] = [(condition, inner, 0, False)]
+    has_result = False
+    result: bool | None = None
+    while stack:
+        node, node_inner, idx, saw_none = stack[-1]
+        settles = isinstance(node, AnyOf)
+        if has_result:
+            has_result = False
+            if result is settles:
+                stack.pop()
+                has_result = True
+                continue
+            if result is None:
+                saw_none = True
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, node_inner, idx, saw_none)
+                stack.append((part, True, 0, False))
+                break
+            verdict = part.under(facts)
+            if verdict is settles:
+                result = settles
+                has_result = True
+                stack.pop()
+                break
+            if verdict is None:
+                saw_none = True
+        else:
+            stack.pop()
+            if not saw_none:
+                result = not settles
+            elif len(parts) < 2:
+                result = None
+            elif facts._high and _range_empty(
+                tuple(negate(part) for part in parts) if settles else parts, facts
+            ):
+                result = settles
+            # Asked at every level of a deep condition, the whole subtree each time, the work would be quadratic.
+            elif (not node_inner or _is_small(node)) and _cond_needs_smt(node, facts):
+                result = _points.prove_condition(facts, node)
+            else:
+                result = None
+            has_result = True
+    return result
 
 
 def _cond_needs_smt(condition: Condition, facts: Facts) -> bool:
@@ -959,7 +1158,7 @@ def _cond_needs_smt(condition: Condition, facts: Facts) -> bool:
         if isinstance(item, (AllOf, AnyOf)):
             stack.extend(item.parts)
         elif isinstance(item, Divides):
-            if _needs_smt(item.size, facts):
+            if _smt.needs_smt(item.size, facts):
                 return True
             if isinstance(item.size, PolyForm):
                 for n in forms.names(item.size):
@@ -967,7 +1166,7 @@ def _cond_needs_smt(condition: Condition, facts: Facts) -> bool:
                         shared = True
                     seen_vars.add(n)
         elif isinstance(item, Compare):
-            if _needs_smt(item.left, facts) or _needs_smt(item.right, facts):
+            if _smt.needs_smt(item.left, facts) or _smt.needs_smt(item.right, facts):
                 return True
             part_vars: set[str] = set()
             for side in (item.left, item.right):
@@ -1044,11 +1243,15 @@ def _compare(left: Dim | int, op: str, right: Dim | int) -> Condition:
         if low == 0:
             op = "=="
     out = Compare(left, op, right)
-    verdict = out.under(_NO_FACTS)
+    # Only a claim that would go to Z3 is worth the points.
+    known = (
+        _points.seeing(_NO_FACTS, out.names()) if _smt.needs_smt(difference, None, check_frobenius=True) else _NO_FACTS
+    )
+    verdict = out.under(known)
     return out if verdict is None else TRUE if verdict else FALSE
 
 
-def divides(size: DimLike | int, divisor: int) -> Condition:
+def divides(size: DimLike | int, divisor: _AxisInt) -> Condition:
     """The condition that `divisor` divides `size`, simplified.
 
     Args:
@@ -1090,10 +1293,19 @@ def negate(condition: Condition) -> Condition:
     return _negated(condition)
 
 
-@functools.lru_cache(maxsize=1 << 14)
-def _negated(condition: Condition) -> Condition:
-    # Kept: `any_of` turns every part it is given, and the parts of the
-    # cases of one call recur across their conditions.
+_NEGATED_CACHE_SIZE = 1 << 14
+_negated_cache: dict[Condition, Condition] = {}
+_negated_lock = threading.Lock()
+
+
+def _store_negated(condition: Condition, opposite: Condition) -> None:
+    with _negated_lock:
+        if len(_negated_cache) >= _NEGATED_CACHE_SIZE and condition not in _negated_cache:
+            _negated_cache.pop(next(iter(_negated_cache)), None)
+        _negated_cache[condition] = opposite
+
+
+def _negated_leaf(condition: Compare | Divides) -> Condition:
     if isinstance(condition, Compare):
         left, right = condition.left, condition.right
         if condition.op == "==":
@@ -1103,16 +1315,57 @@ def _negated(condition: Condition) -> Condition:
         if condition.op == "<=":
             return _compare(left, ">=", _plus(right, 1))
         return _compare(left, "<=", _plus(right, -1))
-    if isinstance(condition, Divides):
-        return replace(condition, negated=not condition.negated)
-    if isinstance(condition, AllOf):
-        # Each part is the opposite of its negation: `any_of` is told, so that it does not negate the negation again,
-        # which for parts joined by "and" and "or" in turn goes as deep as they nest.
-        opposites = {negate(part): part for part in condition.parts}
-        return _any_of(tuple(opposites), opposites)
-    if isinstance(condition, AnyOf):
-        return all_of(*(negate(part) for part in condition.parts))
-    raise TypeError(f"not a condition: {condition!r}")
+    return replace(condition, negated=not condition.negated)
+
+
+def _negated(condition: Condition) -> Condition:
+    # Kept: `any_of` turns every part it is given, and the parts of the
+    # cases of one call recur across their conditions.
+    if not isinstance(condition, (Compare, Divides, AllOf, AnyOf)):
+        raise TypeError(f"not a condition: {condition!r}")
+    cached = _negated_cache.get(condition)
+    if cached is not None:
+        return cached
+    if not isinstance(condition, (AllOf, AnyOf)):
+        out = _negated_leaf(condition)
+        _store_negated(condition, out)
+        return out
+    stack: list[tuple[AllOf | AnyOf, int, list[Condition]]] = [(condition, 0, [])]
+    result: Condition | None = None
+    while stack:
+        node, idx, built = stack[-1]
+        if result is not None:
+            built.append(result)
+            result = None
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if not isinstance(part, (Compare, Divides, AllOf, AnyOf)):
+                raise TypeError(f"not a condition: {part!r}")
+            known = _negated_cache.get(part)
+            if known is not None:
+                built.append(known)
+                continue
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, idx, built)
+                stack.append((part, 0, []))
+                break
+            neg_leaf = _negated_leaf(part)
+            _store_negated(part, neg_leaf)
+            built.append(neg_leaf)
+        else:
+            stack.pop()
+            if isinstance(node, AllOf):
+                # Each part is the opposite of its negation: `any_of` is told, so that it does not negate the negation
+                # again, which for parts joined by "and" and "or" in turn goes as deep as they nest.
+                opposites = dict(zip(built, node.parts, strict=True))
+                result = _any_of(tuple(opposites), opposites)
+            else:
+                result = all_of(*built)
+            _store_negated(node, result)
+    assert result is not None
+    return result
 
 
 def all_of(*conditions: Condition) -> Condition:
@@ -1296,35 +1549,73 @@ def _common(cases: Sequence[Case[Sizes]], facts: Facts) -> Known[Sizes] | None:
     return None
 
 
-def _reduce(condition: Condition, facts: Facts) -> Condition:
-    """The condition with what the facts settle taken out."""
+def _reduce(condition: Condition, facts: Facts, inner: bool = False, rlimit: int | None = None) -> Condition:
+    """The condition with what the facts settle taken out, asking Z3 about joined parts within `rlimit`, if given."""
     # From the parts up, so that each comparison is asked once: "and" is
     # decided where its parts are, as `AllOf.under` decides it, and "or" too.
     # A condition the facts leave as it was is kept, not built again.
-    if isinstance(condition, (AllOf, AnyOf)):
-        parts = [_reduce(part, facts) for part in condition.parts]
-        same = all(new is old for new, old in zip(parts, condition.parts, strict=True))
-        reduced = condition if same else (all_of(*parts) if isinstance(condition, AllOf) else any_of(*parts))
-        if facts._high:
-            if isinstance(reduced, AllOf) and len(reduced.parts) > 1 and _range_empty(reduced.parts, facts):
-                return FALSE
+    if not isinstance(condition, (AllOf, AnyOf)):
+        verdict = condition.under(facts)
+        return (TRUE if verdict else FALSE) if verdict is not None else condition
+    stack: list[tuple[AllOf | AnyOf, bool, int, list[Condition], bool]] = [(condition, inner, 0, [], True)]
+    result: Condition | None = None
+    while stack:
+        node, node_inner, idx, built, same = stack[-1]
+        absorbing = TRUE if isinstance(node, AnyOf) else FALSE
+        if result is not None:
+            new = result
+            result = None
+            if new == absorbing:
+                stack.pop()
+                result = absorbing
+                continue
+            if new is not node.parts[idx - 1]:
+                same = False
+            built.append(new)
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, node_inner, idx, built, same)
+                stack.append((part, True, 0, [], True))
+                break
+            verdict = part.under(facts)
+            new = (TRUE if verdict else FALSE) if verdict is not None else part
+            if new == absorbing:
+                stack.pop()
+                result = absorbing
+                break
+            if new is not part:
+                same = False
+            built.append(new)
+        else:
+            stack.pop()
+            reduced: Condition = node if same else (all_of(*built) if isinstance(node, AllOf) else any_of(*built))
+            if facts._high:
+                if isinstance(reduced, AllOf) and len(reduced.parts) > 1 and _range_empty(reduced.parts, facts):
+                    result = FALSE
+                    continue
+                if (
+                    isinstance(reduced, AnyOf)
+                    and len(reduced.parts) > 1
+                    and _range_empty(tuple(negate(p) for p in reduced.parts), facts)
+                ):
+                    result = TRUE
+                    continue
             if (
-                isinstance(reduced, AnyOf)
+                isinstance(reduced, (AllOf, AnyOf))
                 and len(reduced.parts) > 1
-                and _range_empty(tuple(negate(p) for p in reduced.parts), facts)
+                and (not node_inner or _is_small(reduced))
+                and _cond_needs_smt(reduced, facts)
             ):
-                return TRUE
-        if isinstance(reduced, (AllOf, AnyOf)) and len(reduced.parts) > 1 and _cond_needs_smt(reduced, facts):
-            from . import _smt
-
-            verdict = _smt.prove_condition(facts._stated, reduced)
-            if verdict is not None:
-                return TRUE if verdict else FALSE
-        return reduced
-    verdict = condition.under(facts)
-    if verdict is not None:
-        return TRUE if verdict else FALSE
-    return condition
+                verdict = _points.prove_condition(facts, reduced, rlimit or _smt.DEFAULT_RLIMIT)
+                if verdict is not None:
+                    result = TRUE if verdict else FALSE
+                    continue
+            result = reduced
+    assert result is not None
+    return result
 
 
 def _range_empty(parts: Sequence[Condition], facts: Facts) -> bool:
@@ -1362,6 +1653,16 @@ def _is_value_cases(parts: tuple[Dim | Split, ...]) -> bool:
         and isinstance(parts[0], Split)
         and any(isinstance(c.then, Known) and not isinstance(c.then.value, tuple) for c in parts[0].cases)
     )
+
+
+def _values_under(split: Split, facts: Facts) -> tuple[Case[Any], ...]:
+    """The cases of non-shape answers left once the facts are known: `Cases.under` of such a place."""
+    left = [
+        Case(when, case.then)
+        for case in split.cases
+        if (when := _reduce(case.when, facts, rlimit=_LAYOUT_RLIMIT)) != FALSE
+    ]
+    return tuple(_tidy_values(left or split.cases))
 
 
 def _substitute_value(value: Any, sizes: Mapping[str, int]) -> Any:

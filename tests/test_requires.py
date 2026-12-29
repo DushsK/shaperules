@@ -1,12 +1,16 @@
 """Preconditions of a chain of calls (`sr.requires`), held against NumPy (#182)."""
 from __future__ import annotations
 
+import copy
 import itertools
+import math
 import os
 import pickle
+import string
 import warnings
 from collections.abc import Callable
-from typing import Any
+from dataclasses import replace
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -14,10 +18,10 @@ from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import shaperules as sr
-from shaperules import _dialect
+from shaperules import _dialect, chains
 from shaperules._libraries import NUMPY
 from shaperules.cases import FALSE, TRUE, all_of, any_of, compare, divides
-from shaperules.chains import Chain, GuardParts, Path, Precondition, Ref, Step, _tidy_guard
+from shaperules.chains import Chain, GuardParts, Path, Precondition, Ref, Step, _resolve, _step_lookup, _tidy_guard
 
 from .test_cases import conditions
 
@@ -586,6 +590,128 @@ def test_max_paths_cap() -> None:
     assert full.complete is True
 
 
+def _transposed_pairs(names: str) -> Chain:
+    return Chain({"x": tuple(names)}, [Step("transpose", Ref("x")), Step("reshape", Ref(0), (-1, 2))])
+
+
+def test_a_transpose_and_a_reshape_of_five_names_is_complete() -> None:
+    """Issue #323: this chain ran out of its budget after 10 s."""
+    pre = sr.requires(_transposed_pairs("abcde"), no_copy=True)
+    assert pre.complete and not pre.open
+    for sizes in itertools.product(range(4), repeat=5):
+        x = np.zeros(sizes).T
+        view = x.size % 2 == 0 and (x.size == 0 or np.shares_memory(x, x.reshape(-1, 2)))
+        assert pre.guard.holds(dict(zip("abcde", sizes, strict=True))) == view, sizes
+
+
+@pytest.mark.parametrize(
+    "shape, target, least", [("cba", ("x", "y", "z", "t", "u"), 1), ("cbac", ("y", "a+b", "2*a", "x"), 0)]
+)
+def test_comparisons_that_z3_gives_up_on_leave_a_reshape_complete(
+    shape: str, target: tuple[str, ...], least: int
+) -> None:
+    """Issue #323: these fill nearly all of the budget, and Z3 gives up on some of their comparisons."""
+    chain = Chain({"x": tuple(shape)}, [Step("transpose", Ref("x")), Step("reshape", Ref(0), target)])
+    pre = sr.requires(chain, no_copy=True)
+    assert pre.complete and not pre.open
+    names = sorted({*shape, *"".join(target)} & set(string.ascii_lowercase))
+    for sizes in itertools.product(range(least, 3), repeat=len(names)):
+        at = dict(zip(names, sizes, strict=True))
+        x = np.zeros([at[name] for name in shape]).T
+        to = cast(tuple[int, ...], sr.substitute_shape(target, at))
+        view = x.size == math.prod(to) and (x.size == 0 or np.shares_memory(x, x.reshape(to)))
+        assert pre.guard.holds(at) == view, at
+
+
+def test_an_open_path_says_that_the_layout_cases_ran_out() -> None:
+    """Issue #323: it gave the reason of the shape rule, that the elements must divide by 2."""
+    pre = sr.requires(_transposed_pairs("abcdef"), no_copy=True)
+    assert not pre.complete and [(o.step, o.reason) for o in pre.open] == [(1, "too many layout cases")]
+    # More paths do not help: the budget is that of one layout.
+    assert sr.requires(_transposed_pairs("abcdef"), no_copy=True, max_paths=4096).open == pre.open
+    # Where a size is unknown, the reason of the shape rule is the right one.
+    unknown = Chain({"x": ("a", "b")}, [Step("transpose", Ref("x")), Step("reshape", Ref(0), ("m", -1))])
+    assert [o.reason for o in sr.requires(unknown, no_copy=True).open] == ["reshape: a*b elements must divide by m"]
+
+
+def _layers(count: int, residual: bool = False) -> Chain:
+    """`x = x @ w + b`, or `x = x + (x @ w + b)`, again and again. Every size has a name of its own."""
+    inputs: dict[str, tuple[str, ...]] = {"x": ("n", "d")}
+    steps: list[Step] = []
+    last = Ref("x")
+    for i in range(count):
+        inputs[f"w{i}"], inputs[f"b{i}"] = (f"p{i}", f"q{i}"), (f"g{i}",)
+        start = last
+        for rule, other in (("matmul", f"w{i}"), ("broadcast", f"b{i}")):
+            steps.append(Step(rule, last, Ref(other)))
+            last = Ref(len(steps) - 1)
+        if residual:
+            steps.append(Step("broadcast", start, last))
+            last = Ref(len(steps) - 1)
+    return Chain(inputs, steps)
+
+
+@pytest.mark.parametrize("no_copy", [False, True])
+def test_the_guard_of_a_stack_of_layers_grows_with_the_layers(no_copy: bool) -> None:
+    # Two paths meet at each product. Written once for each of them, the condition of the layers before would double:
+    # the guard of 16 layers had 6 million characters.
+    guards = {}
+    for count in (8, 16, 24):
+        pre = sr.requires(_layers(count), no_copy=no_copy)
+        assert pre.complete and len(pre.paths) == 2 and pre.necessary == pre.guard
+        guards[count] = str(pre.guard)
+        # Checked at each count, since a guard that doubles would fill the memory at the last one.
+        assert len(guards[count]) < 190 * count
+    assert len(guards[24]) - len(guards[16]) < 1.1 * (len(guards[16]) - len(guards[8]))
+
+
+@pytest.mark.parametrize("residual", [False, True])
+def test_the_guard_of_two_layers_is_exact(residual: bool) -> None:
+    chain = _layers(2, residual)
+    pre = sr.requires(chain)
+    assert pre.complete
+    guard = _eval_compiled(str(pre.guard))
+    runners: list[StepRunner] = []
+    for step in chain.steps:
+        one, two = (arg.to for arg in step.args)
+        run = np.matmul if step.rule == "matmul" else np.add
+        runners.append(lambda env, run=run, one=one, two=two: run(env[one], env[two]))
+    names = pre.guard.names()
+    assert len(names) == 7
+    for values in itertools.product(range(3), repeat=len(names)):
+        sizes = {"n": 2, **dict(zip(names, values, strict=True))}
+        inputs = {name: sr.substitute_shape(given, sizes) for name, given in chain.inputs.items()}
+        ran, shape = _run_numpy(inputs, runners, sizes)
+        assert eval(guard, {}, sizes) == pre.guard.holds(sizes) == ran, sizes
+        assert [sr.substitute_shape(path.shape, sizes) for path in pre.paths if path.when.holds(sizes)] == [shape] * ran
+
+
+def test_too_many_comparisons_leave_the_paths_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(chains, "_PATH_LENGTH", 1)
+    chain = _layers(4, residual=True)
+    short = sr.requires(chain)
+    assert not short.complete and short.guard == FALSE and short.paths == ()
+    assert {(one.step, one.reason) for one in short.open} == {(10, "too many comparisons")}
+    full = sr.requires(chain, max_paths=1024)
+    assert full.complete
+    names = full.guard.names()
+    for name, other in itertools.product(names, names):
+        for size in (0, 1, 3):
+            sizes = {**dict.fromkeys(names, 1), name: size, other: size}
+            assert short.necessary.holds(sizes) or not full.guard.holds(sizes)
+    assert short.necessary.holds(dict.fromkeys(names, 3))
+
+
+def test_a_small_max_paths_does_not_lower_the_limit_on_comparisons(monkeypatch: pytest.MonkeyPatch) -> None:
+    chain = _layers(4, residual=True)
+    whole = sr.requires(chain)
+    # The paths of this chain hold 342 comparisons at most: over 2 for each of 16 paths, below 2 for each of 256.
+    monkeypatch.setattr(chains, "_PATH_LENGTH", 2)
+    assert whole.complete and sr.requires(chain, max_paths=16) == whole
+    monkeypatch.setattr(chains, "_PATH_LENGTH", 1)
+    assert not sr.requires(chain, max_paths=16).complete
+
+
 def test_always_refuses_and_always_runs() -> None:
     bad = Chain(inputs={"x": (2, 3), "w": (4, 5)}, steps=[Step("matmul", Ref("x"), Ref("w"))])
     pre_bad = sr.requires(bad)
@@ -1096,6 +1222,9 @@ def test_requires_no_copy_matches_numpy(
         # `transpose` of a scalar is the scalar.
         ({"x": ("a",)}, [Step("dot", Ref("x"), Ref("x")), Step("transpose", Ref(0)), Step("ravel", Ref(1))],
          lambda x: (np.transpose(np.dot(x, x)), np.ravel), True),
+        # So it is where the operand is given by its name.
+        ({"x": ("a",)}, [Step("dot", Ref("x"), Ref("x")), Step("transpose", shape=Ref(0)), Step("ravel", Ref(1))],
+         lambda x: (np.transpose(np.dot(x, x)), np.ravel), True),
         ({"x": ("a", "b")}, [Step("reduce", Ref("x")), Step("reshape", Ref(0), (1,))],
          lambda x: (np.sum(x), lambda r: np.reshape(r, (1,))), True),
         # An index that takes every axis with an integer gives a scalar; with `...` it gives a view.
@@ -1124,6 +1253,375 @@ def test_requires_no_copy_numpy_scalars(
         kept = np.shares_memory(last(before), before)
         assert kept is not copies
         assert pre.guard.holds(sizes) is not copies, (steps, sizes, pre.guard)
+
+
+@pytest.mark.parametrize(("shape", "steps"), [
+    # `y` with `y` is `y + y`, in the order of `y`, and a view of it given by its name keeps that.
+    (("a", "a"), [
+        Step("transpose", Ref("x")), Step("broadcast", Ref(0), Ref(0)), Step("expand_dims", shape=Ref(1), axis=0),
+    ]),
+    # `x + x` of arrays with no axes is a NumPy scalar.
+    ((), [Step("broadcast", Ref("x"), Ref("x"))]),
+])
+def test_requires_no_copy_leaves_open_what_may_copy(shape: tuple[str, ...], steps: list[Step]) -> None:
+    pre = sr.requires(Chain({"x": shape}, [*steps, Step("reshape", Ref(len(steps) - 1), (-1,))]), no_copy=True)
+    assert not pre.complete and pre.necessary == TRUE
+    x = np.zeros((2,) * len(shape))
+    y = np.expand_dims(x.T + x.T, 0) if shape else x + x
+    assert not np.shares_memory(y, np.reshape(y, (-1,)))
+    assert not pre.guard.holds({"a": 2})
+
+
+_REDUCED_WITH_KEEPDIMS = [
+    (name, axis, keepdims)
+    for name in sr.reduce_shape_names() for axis in (None, ()) for keepdims in (False, True)
+    if not (name in ("argmax", "argmin", "nanargmax", "nanargmin") and axis == ())
+]
+
+
+def _reduced(name: str, axis: Any, keepdims: bool) -> Callable[[Any], Any]:
+    middle = (0.5,) if name.endswith("ile") else ()
+    return lambda x: getattr(np, name)(x, *middle, axis=axis, keepdims=keepdims)
+
+
+_NO_AXES: list[tuple[Step, Callable[[Any], Any]]] = [
+    *((Step("reduce_shape", name, Ref("x"), axis, kept), _reduced(name, axis, kept))
+      for name, axis, kept in _REDUCED_WITH_KEEPDIMS),
+    (Step("reduce_shape", name="median", shape=Ref("x"), keepdims=True), _reduced("median", None, True)),
+    (Step("reduce", Ref("x"), None, True), _reduced("sum", None, True)),
+    (Step("reduce", Ref("x"), None, True), _reduced("nanmedian", None, True)),
+    (Step("reduce", Ref("x"), keepdims=True, needs_elements=True), _reduced("max", None, True)),
+    (Step("arg_reduce", Ref("x"), None, True), _reduced("argmax", None, True)),
+    (Step("broadcast", Ref("x"), Ref("x")), lambda x: x + x),
+    (Step("broadcast_to", Ref("x"), ()), lambda x: np.broadcast_to(x, ())),
+    (Step("clip", Ref("x"), None, Ref("x")), lambda x: np.clip(x, None, x)),
+    (Step("diff", Ref("x"), 0), lambda x: np.diff(x, 0)),
+    (Step("diff", shape=Ref("x"), n=0), lambda x: np.diff(x, n=0)),
+    (Step("dot", Ref("x"), Ref("x")), lambda x: np.dot(x, x)),
+    (Step("expand_dims", Ref("x"), ()), lambda x: np.expand_dims(x, ())),
+    (Step("index", Ref("x"), ()), lambda x: x[()]),
+    (Step("index", Ref("x"), Ellipsis), lambda x: x[...]),
+    (Step("inner", Ref("x"), Ref("x")), lambda x: np.inner(x, x)),
+    (Step("like", Ref("x")), np.zeros_like),
+    (Step("moveaxis", Ref("x"), (), ()), lambda x: np.moveaxis(x, (), ())),
+    (Step("pad", Ref("x"), 1), lambda x: np.pad(x, 1)),
+    (Step("searchsorted", (3,), Ref("x")), lambda x: np.searchsorted(np.ones(3), x)),
+    (Step("squeeze", Ref("x")), np.squeeze),
+    (Step("tensordot", Ref("x"), Ref("x"), 0), lambda x: np.tensordot(x, x, 0)),
+    (Step("tile", Ref("x"), ()), lambda x: np.tile(x, ())),
+    (Step("transpose", Ref("x")), np.transpose),
+    (Step("where", Ref("x"), Ref("x"), Ref("x")), lambda x: np.where(x, x, x)),
+]
+"""A call of each rule whose result has no axes where its operand has none, and what NumPy runs for it."""
+
+
+@pytest.mark.parametrize(("step", "call"), _NO_AXES, ids=lambda value: str(value.rule) if type(value) is Step else "")
+@pytest.mark.parametrize("scalar", [False, True])
+def test_requires_no_copy_knows_which_results_with_no_axes_are_scalars(
+    step: Step, call: Callable[[Any], Any], scalar: bool
+) -> None:
+    """`ravel` copies a NumPy scalar and keeps the buffer of an array with no axes (#301)."""
+    x: Any = np.float64(1) if scalar else np.array(1.0)
+    before = call(x)
+    assert np.shape(before) == ()
+    kept = isinstance(before, np.ndarray) and np.shares_memory(before, np.ravel(before))
+    chain = Chain({"x": ()}, [step, Step("ravel", Ref(0))])
+    if scalar:
+        def of_scalar(value: Any) -> Any:
+            return Ref(0) if isinstance(value, Ref) else value
+
+        after = Step(step.rule, *map(of_scalar, step.args), **{k: of_scalar(v) for k, v in step.kwargs.items()})
+        chain = Chain({"x": ("n",)}, [Step("matmul", Ref("x"), Ref("x")), after, Step("ravel", Ref(1))])
+    pre = sr.requires(chain, no_copy=True)
+    assert pre.guard == (TRUE if kept and pre.complete else FALSE)
+    assert pre.necessary == (TRUE if kept or not pre.complete else FALSE)
+    # Left open: `reduce` and `broadcast`, which stand for more than one call, and what differs with NumPy's version.
+    name = step.kwargs.get("name", step.args[0] if step.args else None)
+    keepdims = True in (*step.args[3:], step.kwargs.get("keepdims"))
+    differs = step.rule == "reduce_shape" and keepdims and str(name).endswith(("median", "ile"))
+    stands_for_more = step.rule == "broadcast" or (step.rule == "reduce" and "needs_elements" not in step.kwargs)
+    assert pre.complete is not (differs or stands_for_more)
+
+
+@pytest.mark.parametrize("scalar", [
+    Step("broadcast", Ref("x"), Ref("x")), Step("reduce_shape", "median", Ref("x"), keepdims=True),
+])
+@pytest.mark.parametrize(("view", "shape", "last"), [
+    (Step("expand_dims", Ref(0), 0), (1,), True),
+    (Step("index", Ref(0), None), (1,), True),
+    (Step("index", Ref(0), Ellipsis), (), True),
+    (Step("transpose", Ref(0)), (), None),
+    (Step("moveaxis", Ref(0), (), ()), (), None),
+    (Step("squeeze", Ref(0)), (), None),
+    (Step("diff", Ref(0), 0), (), None),
+    (Step("index", Ref(0), ()), (), False),
+])
+def test_requires_no_copy_of_a_view_of_what_may_be_a_scalar(
+    scalar: Step, view: Step, shape: tuple[int, ...], last: bool | None
+) -> None:
+    """No view of it calls `reshape` or `ravel`. `last` says whether a `ravel` of the view keeps a buffer, if known."""
+    pre = sr.requires(Chain({"x": ()}, [scalar, view]), no_copy=True)
+    assert (pre.guard, pre.complete, [path.shape for path in pre.paths]) == (TRUE, True, [shape])
+    then = sr.requires(Chain({"x": ()}, [scalar, view, Step("ravel", Ref(1))]), no_copy=True)
+    assert then.complete is (last is not None)
+    assert then.guard == (TRUE if last else FALSE)
+    assert then.necessary == (FALSE if last is False else TRUE)
+
+
+_CUT = (Ellipsis, slice(0, 0))
+_SUM = Step("reduce", Ref(1), -1)
+_JOIN = Step("vstack", [Ref(2), Ref("y"), Ref("y")])
+
+
+@pytest.mark.parametrize(("inputs", "steps", "run"), [
+    # The strides of the array cut to nothing are those of `x` with its axes swapped, and the sum follows them.
+    ({"x": (3, 2, 4)}, [Step("swapaxes", Ref("x"), 0, 1), Step("index", Ref(0), _CUT), _SUM],
+     lambda x: np.swapaxes(x, 0, 1)[..., 0:0].sum(-1)),
+    ({"x": (3, 2, 6, 4), "w": (0, 5)},
+     [Step("swapaxes", Ref("x"), 0, 1), Step("index", Ref(0), _CUT), Step("matmul", Ref(1), Ref("w"))],
+     lambda x, w: np.swapaxes(x, 0, 1)[..., 0:0] @ w),
+    # A `reshape` to the same shape keeps the strides.
+    ({"x": (3, 2, 4)},
+     [Step("index", Ref("x"), _CUT), Step("swapaxes", Ref(0), 0, 1), Step("reshape", Ref(1), (2, 3, 0)),
+      Step("reduce", Ref(2), -1)],
+     lambda x: np.reshape(np.swapaxes(x[..., 0:0], 0, 1), (2, 3, 0)).sum(-1)),
+    # A `reshape` to another shape gives strides that are not 0, where a new array has strides of 0.
+    ({"x": (3, 2, 0)}, [Step("reshape", Ref("x"), (2, 3, 0)), Step("swapaxes", Ref(0), 0, 1), _SUM],
+     lambda x: np.swapaxes(np.reshape(x, (2, 3, 0)), 0, 1).sum(-1)),
+    # So does one with a -1, also where the shape stays the same.
+    ({"x": (3, 2, 4)},
+     [Step("index", Ref("x"), _CUT), Step("swapaxes", Ref(0), 0, 1), Step("reshape", Ref(1), (2, 3, -1)),
+      Step("swapaxes", Ref(2), 0, 1), Step("reduce", Ref(3), -1)],
+     lambda x: np.swapaxes(np.reshape(np.swapaxes(x[..., 0:0], 0, 1), (2, 3, -1)), 0, 1).sum(-1)),
+    ({"x": (3, 2, 0)},
+     [Step("swapaxes", Ref("x"), 0, 1), Step("reshape", Ref(0), newshape=(2, 3, -1)), Step("swapaxes", Ref(1), 0, 1),
+      Step("reduce", Ref(2), -1)],
+     lambda x: np.swapaxes(np.reshape(np.swapaxes(x, 0, 1), (2, 3, -1)), 0, 1).sum(-1)),
+    # `numpy.expand_dims` is a `reshape`.
+    ({"x": (3, 2, 4)},
+     [Step("index", Ref("x"), _CUT), Step("swapaxes", Ref(0), 0, 1), Step("expand_dims", Ref(1), 0),
+      Step("swapaxes", Ref(2), 1, 2), Step("reduce", Ref(3), -1)],
+     lambda x: np.swapaxes(np.expand_dims(np.swapaxes(x[..., 0:0], 0, 1), 0), 1, 2).sum(-1)),
+    ({"x": ("n", 3, 5)},
+     [Step("swapaxes", Ref("x"), 1, 2), Step("expand_dims", Ref(0), 0), Step("swapaxes", Ref(1), 2, 3),
+      Step("reduce", Ref(2), 1)],
+     lambda x: np.swapaxes(np.expand_dims(np.swapaxes(x, 1, 2), 0), 2, 3).sum(1)),
+    # The strides (0, 0, 1) of `c_order((3, 2, 0))` stay the same when the axes are swapped, those of an array need not.
+    ({"x": sr.layout.c_order((3, 2, 0))}, [Step("swapaxes", Ref("x"), 0, 1), Step("reduce", Ref(0), -1)],
+     lambda x: np.swapaxes(np.reshape(x, (2, 3, 0)).reshape(3, 2, 0), 0, 1).sum(-1)),
+    # The layout has the strides (15, 5, 1) of C order for `(0, 3, 5)`; the array NumPy gives there has not.
+    ({"x": ("n", 3, 5)},
+     [Step("swapaxes", Ref("x"), 1, 2), Step("reshape", Ref(0), ("n", 1, 5, 3)), Step("swapaxes", Ref(1), 2, 3),
+      Step("reduce", Ref(2), 0)],
+     lambda x: np.swapaxes(np.reshape(np.swapaxes(x, 1, 2), (len(x), 1, 5, 3)), 2, 3).sum(0)),
+    # Cut to nothing where `k` is at least the size of the axis.
+    ({"x": ("n", 2, 4)},
+     [Step("swapaxes", Ref("x"), 0, 1), Step("index", Ref(0), (Ellipsis, slice(sr.dim("k"), None))), _SUM],
+     lambda x: np.swapaxes(x, 0, 1)[..., 4:].sum(-1)),
+    # A `reshape` to the same shape keeps the strides (4, 1), also of an array in C order. A new array has (1, 1).
+    ({"x": (3, 4), "y": (1, 3)},
+     [Step("index", Ref("x"), _CUT), Step("reshape", Ref(0), (3, 0)), Step("transpose", Ref(1)), _JOIN],
+     lambda x, y: np.vstack([np.reshape(x[..., 0:0], (3, 0)).T, y, y])),
+    ({"x": ("a", 4), "y": (1, "a")},
+     [Step("index", Ref("x"), _CUT), Step("reshape", Ref(0), ("a", 0)), Step("transpose", Ref(1)), _JOIN],
+     lambda x, y: np.vstack([np.reshape(x[..., 0:0], (len(x), 0)).T, y, y])),
+    # The new shape is the old one at some sizes only.
+    ({"x": ("a", 4), "y": (1, "b")},
+     [Step("index", Ref("x"), _CUT), Step("reshape", Ref(0), ("b", 0)), Step("transpose", Ref(1)), _JOIN],
+     lambda x, y: np.vstack([np.reshape(x[..., 0:0], (y.shape[1], 0)).T, y, y])),
+    ({"x": (3, 4), "y": (1, 3)},
+     [Step("index", Ref("x"), _CUT), Step("expand_dims", Ref(0), ()), Step("transpose", Ref(1)), _JOIN],
+     lambda x, y: np.vstack([np.expand_dims(x[..., 0:0], ()).T, y, y])),
+    # A slice with a step that leaves nothing keeps the stride of its axis, here 1 and not 2.
+    ({"x": sr.layout.f_order((2, 3, 1)), "y": (1, 1, 3)},
+     [Step("index", Ref("x"), slice(0, 0)), Step("swapaxes", Ref(0), 1, 2), Step("index", Ref(1), slice(None, None, 2)),
+      _JOIN],
+     lambda x, y: np.vstack([np.swapaxes(np.asfortranarray(x)[0:0], 1, 2)[::2], y, y])),
+    ({"x": (3, 2, 1), "y": (1, 3, 2)},
+     [Step("index", Ref("x"), _CUT), Step("transpose", Ref(0), (2, 0, 1)), Step("index", Ref(1), slice(None, None, 2)),
+      _JOIN],
+     lambda x, y: np.vstack([np.transpose(x[..., 0:0], (2, 0, 1))[::2], y, y])),
+    # The strides (4, 2) of an array cut to nothing stay where a case then gives `a` a size.
+    ({"x": sr.Layout(("a", 3, 2), (12, 4, 2)), "y": (1, "3*a")},
+     [Step("reshape", Ref("x"), (3, "a", 2)), Step("reshape", Ref(0), ("3*a", 2)), Step("index", Ref(1), _CUT),
+      Step("transpose", Ref(2)), Step("vstack", [Ref(3), Ref("y"), Ref("y")])],
+     lambda x, y: np.vstack([np.zeros((len(x), 3, 4))[..., ::2].reshape(3 * len(x), 2)[..., 0:0].T, y, y])),
+    # The layout of the sum of two arrays not in C order is not known, and a cut and a `reshape` do not make it known.
+    ({"x": (4, 3, 5)},
+     [Step("swapaxes", Ref("x"), 1, 2), Step("broadcast", Ref(0), Ref(0)), Step("index", Ref(1), slice(0, 0)),
+      Step("reshape", Ref(2), (0, 5, 3)), Step("reduce", Ref(3), 0)],
+     lambda x: np.reshape((np.swapaxes(x, 1, 2) + np.swapaxes(x, 1, 2))[0:0], (0, 5, 3)).sum(0)),
+])
+def test_requires_no_copy_follows_the_strides_of_an_array_with_no_elements(
+    inputs: dict[str, Any], steps: list[Step], run: Callable[..., Any]
+) -> None:
+    """A reduction or a product over an axis of size 0 has elements, and NumPy orders them by the operand's strides."""
+    sizes = {"n": 3 if steps[-1].args[1:] == (-1,) else 0, "k": 4, "a": 3, "b": 3}
+    chain = Chain(inputs, [*steps, Step("reshape", Ref(len(steps) - 1), (-1,))])
+    made = run(*(np.zeros(sr.substitute_shape(shape, sizes)) for shape in chain.inputs.values()))
+    assert made.size and not np.shares_memory(made, np.reshape(made, (-1,)))
+    pre = sr.requires(chain, no_copy=True)
+    assert not pre.guard.holds(sizes) and pre.necessary.holds(sizes)
+
+
+@pytest.mark.parametrize(("inputs", "steps", "run"), [
+    ({"x": (3, 2, 0)}, [Step("reduce", Ref("x"), -1)], lambda x: x.sum(-1)),
+    ({"x": sr.layout.c_order((3, 2, 0))}, [Step("reduce", Ref("x"), -1)], lambda x: x.sum(-1)),
+    ({"x": (3, 2, 4)}, [Step("index", Ref("x"), _CUT), Step("reduce", Ref(0), -1)], lambda x: x[..., 0:0].sum(-1)),
+    ({"x": (3, "b", 4)}, [Step("index", Ref("x"), _CUT), Step("reduce", Ref(0), -1)], lambda x: x[..., 0:0].sum(-1)),
+    # `expand_dims` and a `reshape` to another shape give an array with no elements new strides, in C order.
+    ({"x": (3, 2, 4)},
+     [Step("index", Ref("x"), _CUT), Step("swapaxes", Ref(0), 0, 1), Step("expand_dims", Ref(1), 0),
+      Step("reduce", Ref(2), -1)],
+     lambda x: np.expand_dims(np.swapaxes(x[..., 0:0], 0, 1), 0).sum(-1)),
+    ({"x": (3, 2, 4)},
+     [Step("index", Ref("x"), _CUT), Step("swapaxes", Ref(0), 0, 1), Step("reshape", Ref(1), (3, 2, 0)),
+      Step("reduce", Ref(2), -1)],
+     lambda x: np.reshape(np.swapaxes(x[..., 0:0], 0, 1), (3, 2, 0)).sum(-1)),
+    ({"x": ("a", "b", "c")},
+     [Step("swapaxes", Ref("x"), 0, 1), Step("swapaxes", Ref(0), 0, 1), _SUM],
+     lambda x: np.swapaxes(np.swapaxes(x, 0, 1), 0, 1).sum(-1)),
+    ({"x": ("a", "b", "c")},
+     [Step("reshape", Ref("x"), ("a*b", 1, "c")), Step("transpose", Ref(0), (2, 0, 1)), Step("squeeze", Ref(1), 2),
+      Step("index", Ref(2), (slice(None), None)), Step("moveaxis", Ref(3), 0, 2), Step("broadcast", Ref(4))],
+     lambda x: np.moveaxis(np.squeeze(np.transpose(
+         np.reshape(x, (x.shape[0] * x.shape[1], 1, x.shape[2])), (2, 0, 1)), 2)[:, None], 0, 2) + 1),
+])
+def test_requires_no_copy_knows_c_order_where_sizes_may_be_0(
+    inputs: dict[str, Any], steps: list[Step], run: Callable[..., Any]
+) -> None:
+    """Strides in C order give a result in C order, whether the array has elements or not."""
+    chain = Chain(inputs, [*steps, Step("reshape", Ref(len(steps) - 1), (-1,))])
+    pre = sr.requires(chain, no_copy=True)
+    assert pre.complete and pre.guard == TRUE
+    for values in itertools.product((0, 2, 3), repeat=3):
+        made = run(np.zeros(sr.substitute_shape(chain.inputs["x"], dict(zip("abc", values, strict=True)))))
+        assert not made.size or np.shares_memory(made, np.reshape(made, (-1,)))
+
+
+@pytest.mark.parametrize("axis", [0, 1, 2, 3])
+@pytest.mark.parametrize("build_facts", [
+    lambda name: sr.Facts().equal(name, 1),
+    lambda name: sr.Facts().at_least(name, 1).at_most(name, 1),
+    lambda name: sr.Facts().equal(name, "k").equal("k", 1),
+    lambda name: sr.Facts().at_least(name, 1).at_most(name, 2).not_equal(name, 2),
+])
+def test_requires_no_copy_unit_axis_fact_matches_literal_one(
+    axis: int, build_facts: Callable[[str], sr.Facts]
+) -> None:
+    """A fact pinning an axis to 1 gives the same proof and guard as a literal 1 in the shape (#359)."""
+    names = ("b", "c", "h", "w")
+    pinned = names[axis]
+    literal_shape = tuple(1 if i == axis else name for i, name in enumerate(names))
+    steps = [Step("broadcast", Ref("x"), Ref("x")), Step("reshape", Ref(0), ("b", -1))]
+    literal_steps = [Step("broadcast", Ref("x"), Ref("x")), Step("reshape", Ref(0), (1 if axis == 0 else "b", -1))]
+    by_fact = sr.requires(Chain({"x": names}, steps), facts=build_facts(pinned), no_copy=True)
+    by_literal = sr.requires(Chain({"x": literal_shape}, literal_steps), no_copy=True)
+    assert by_fact.complete is True
+    assert by_literal.complete is True
+    assert by_fact.open == ()
+    assert by_fact.guard == by_literal.guard
+    # Cross-check against NumPy on small sizes including 0s.
+    for other in itertools.product((0, 1, 2), repeat=3):
+        sizes = dict(zip([n for i, n in enumerate(names) if i != axis], other, strict=True))
+        sizes[pinned] = 1
+        x = np.zeros(tuple(sizes[n] for n in names))
+        if sizes["b"] == 0:
+            assert not by_fact.guard.holds(sizes)
+            continue
+        assert by_fact.guard.holds(sizes)
+        np.reshape(x + x, (sizes["b"], x[0].size), copy=False)
+
+
+def test_requires_no_copy_unit_axis_fact_small_and_other_rules() -> None:
+    """Unit-axis facts preserve C-order proofs for ravel, where, cumulative, concatenate, and sum (#359)."""
+    c_one = sr.Facts().equal("c", 1)
+    small = Chain({"x": ("n", "c")}, [Step("broadcast", Ref("x"), Ref("x")), Step("ravel", Ref(0))])
+    small_pre = sr.requires(small, facts=c_one, no_copy=True)
+    assert small_pre.complete is True and small_pre.guard == TRUE
+    assert chains._c_laid(chains._in_c_order(("n", "c")), c_one) is True
+    for n in range(4):
+        x = np.zeros((n, 1))
+        np.reshape(x + x, (-1,), copy=False)
+
+    names = ("b", "c", "h", "w")
+    literal_names = ("b", 1, "h", "w")
+    for op, run in (
+        (Step("where", Ref("x"), Ref("x"), Ref("x")), lambda x: np.where(x, x, x)),
+        (Step("cumulative", Ref("x"), axis=0), lambda x: np.cumsum(x, axis=0)),
+        (Step("concatenate", [Ref("x"), Ref("x")], axis=0), lambda x: np.concatenate([x, x], axis=0)),
+        (Step("reduce_shape", "sum", Ref("x"), axis=-1), lambda x: np.sum(x, axis=-1)),
+    ):
+        for tail in (Step("reshape", Ref(0), ("b", -1)), Step("ravel", Ref(0))):
+            by_fact = sr.requires(Chain({"x": names}, [op, tail]), facts=c_one, no_copy=True)
+            by_literal = sr.requires(Chain({"x": literal_names}, [op, tail]), no_copy=True)
+            assert by_fact.complete is True and by_fact.open == ()
+            assert by_fact.guard == by_literal.guard
+            for b, h, w in itertools.product((0, 1, 2), repeat=3):
+                out = run(np.zeros((b, 1, h, w)))
+                if tail.rule == "ravel":
+                    assert by_fact.guard.holds({"b": b, "c": 1, "h": h, "w": w})
+                    np.reshape(out, (-1,), copy=False)
+                elif b >= 1:
+                    assert by_fact.guard.holds({"b": b, "c": 1, "h": h, "w": w})
+                    np.reshape(out, (b, -1), copy=False)
+                else:
+                    assert not by_fact.guard.holds({"b": b, "c": 1, "h": h, "w": w})
+
+    # `sum` over the last axis with w == 1 also hits `_c_laid` before `reshape(("b", -1))`.
+    w_one = sr.Facts().equal("w", 1)
+    sum_last = [Step("reduce_shape", "sum", Ref("x"), axis=-1), Step("reshape", Ref(0), ("b", -1))]
+    assert sr.requires(Chain({"x": names}, sum_last), facts=w_one, no_copy=True).guard == sr.requires(
+        Chain({"x": ("b", "c", "h", 1)}, sum_last), no_copy=True
+    ).guard
+
+
+def test_c_laid_drops_zero_and_non_constant_facts_when_empty_possible() -> None:
+    """When a size may be 0, `_c_laid` keeps positive integer pins and drops 0 and non-constant facts (#359)."""
+    b, c, h = sr.dim("b"), sr.dim("c"), sr.dim("h")
+    # `b*c == c` holds only when `c == 0`; `c == 0` must not be kept in `known`.
+    zero_only = chains._Laid(sr.layout.Layout((b, c), (sr.dims.mul(b, c), 1)))
+    assert chains._c_laid(zero_only, sr.Facts().equal("c", 0)) is False
+    # `c == 2` is a positive constant pin, so it acts like a literal 2 even when `b` and `h` may be 0.
+    pos_pin = chains._Laid(sr.layout.Layout((b, c, h), (sr.dims.mul(c, h), h, 1)))
+    assert chains._c_laid(pos_pin, sr.Facts().equal("c", 2)) is True
+    # A non-constant pin `b == h` is not kept when sizes may be 0.
+    sym_stride = chains._Laid(sr.layout.Layout((b, h), (b, 1)))
+    assert chains._c_laid(sym_stride, sr.Facts().equal("b", "h")) is False
+    # A fresh name pinned to 1 is also preserved cleanly.
+    fresh_c = sr.fresh("c")
+    fresh_laid = chains._in_c_order((b, fresh_c, h))
+    assert chains._c_laid(fresh_laid, sr.Facts().equal(fresh_c, 1)) is True
+
+
+@pytest.mark.parametrize(("shape", "steps", "run"), [
+    ((3, 2, 0), [Step("broadcast", Ref(0), Ref(0))], lambda x: x + x),
+    (("a", 2, 0), [Step("broadcast", Ref(0), Ref(0))], lambda x: x + x),
+    ((3, 2, 0), [Step("concatenate", [Ref(0), Ref(0)], 0)], lambda x: np.concatenate([x, x], 0)),
+    ((3, 2, 4), [Step("index", Ref(0), _CUT), Step("broadcast", Ref(1), Ref(1))], lambda x: x[..., 0:0] + 1),
+    ((3, 2, 0), [Step("broadcast_to", Ref(0), (4, 2, 3, 0))], lambda x: np.broadcast_to(x, (4, 2, 3, 0))),
+])
+def test_requires_no_copy_of_an_unknown_layout_with_no_elements(
+    shape: tuple[Any, ...], steps: list[Step], run: Callable[[Any], Any]
+) -> None:
+    """NumPy always gives a view of an array with no elements, so its layout need not be known."""
+    def base(array: Any) -> Any:
+        return array if array.base is None else base(array.base)
+
+    x = np.zeros(sr.substitute_shape(shape, {"a": 3}))
+    made = run(np.swapaxes(x, 0, 1))
+    before = [Step("swapaxes", Ref("x"), 0, 1), *steps]
+    for step, viewed in (
+        (Step("ravel", Ref(len(steps))), np.ravel(made)),
+        (Step("reshape", Ref(len(steps)), (-1,)), np.reshape(made, (-1,))),
+        (Step("reshape", Ref(len(steps)), (0, 7)), np.reshape(made, (0, 7))),
+    ):
+        assert base(viewed) is base(made)
+        pre = sr.requires(Chain({"x": shape}, [*before, step]), no_copy=True)
+        assert (pre.guard, pre.complete, [path.shape for path in pre.paths]) == (TRUE, True, [viewed.shape])
+    # The shape is still checked.
+    pre = sr.requires(Chain({"x": shape}, [*before, Step("reshape", Ref(len(steps)), (7,))]), no_copy=True)
+    assert (pre.guard, pre.complete) == (FALSE, True)
 
 
 def test_requires_no_copy_examples_and_errors() -> None:
@@ -1187,6 +1685,189 @@ def test_requires_no_copy_examples_and_errors() -> None:
         Chain({"x": ("n", "m")}, [Step("ravel", Ref("x"))], layouts={"x": (1, 2)})  # type: ignore[dict-item]
 
 
+def _orders(shape: tuple[int, ...]) -> list[np.ndarray[Any, Any]]:
+    """Index arrays of zeros of `shape`: in C order, in F order, reversed, and strided."""
+    return [
+        np.zeros(shape, np.intp), np.zeros(shape, np.intp, order="F"),
+        np.zeros(shape[::-1], np.intp).T[tuple(slice(None, None, -1) for _ in shape)],
+        np.zeros(tuple(2 * n for n in shape), np.intp)[tuple(slice(None, None, 2) for _ in shape)],
+    ]
+
+
+_IDS = sr.IntArray(("t", "b"))
+_ANY_IDS = "b == 1 or t == 1"
+
+
+@pytest.mark.parametrize(("shape", "key", "low", "guard"), [
+    # The index arrays take every axis: the result is laid out like them.
+    (("n",), _IDS, 1, _ANY_IDS),
+    (("n", "d"), (_IDS, 0), 1, _ANY_IDS),
+    (("n", "d"), (_IDS, _IDS), 1, _ANY_IDS),
+    (("n", "d"), (_IDS, [0]), 1, _ANY_IDS),
+    (("n", "d"), (sr.IntArray(("b",)), _IDS), 1, _ANY_IDS),
+    # So it is where the axes left hold one element.
+    (("n",), (None, _IDS), 1, _ANY_IDS),
+    (("n",), (_IDS, Ellipsis), 1, _ANY_IDS),
+    (("n", 1), _IDS, 1, _ANY_IDS),
+    (("n", "d"), (_IDS, slice(0, 1)), 1, _ANY_IDS),
+    (("n", "d"), (_IDS, slice(0, 1), None), 1, _ANY_IDS),
+    (("n", "d"), _IDS, 1, "d != 1 or b == 1 or t == 1"),
+    (("n", 1, "d"), (_IDS, slice(None), _IDS), 1, _ANY_IDS),
+    (("n", "d", "n"), (None, _IDS, slice(None), _IDS), 1, "d != 1 or b == 1 or t == 1"),
+    # These are in C order for every order of the index arrays.
+    (("n", "d"), _IDS, 2, "True"),
+    (("n", 3), (None, _IDS), 1, "True"),
+    (("n", "d", "n"), (_IDS, slice(None), _IDS), 2, "True"),
+    (("n",), sr.IntArray(("t",)), 1, "True"),
+    (("n",), sr.IntArray(("t", 1)), 1, "True"),
+    (("n",), sr.IntArray((1, "t", 1)), 1, "True"),
+    (("n", "d"), (sr.IntArray(("t", 1)), sr.IntArray(("b",))), 1, "True"),
+    (("n", "d"), (sr.IntArray(("b",)), sr.IntArray(("t", 1))), 1, "True"),
+    (("n", "d"), (sr.Mask(("n",), 1), sr.IntArray(("t",))), 1, "True"),
+])
+def test_requires_no_copy_holds_for_every_order_of_the_index_arrays(
+    shape: tuple[Any, ...], key: Any, low: int, guard: str
+) -> None:
+    """NumPy lays out `x[ids]` like `ids` where the axes left hold one element, and in C order elsewhere (#350)."""
+    facts = sr.Facts()
+    for name in ("n", "d", "t", "b"):
+        facts = facts.at_least(name, low)
+    steps = [Step("index", Ref("x"), key), Step("reshape", Ref(0), (-1,))]
+    pre = sr.requires(Chain({"x": shape}, steps), facts=facts, no_copy=True)
+    assert pre.complete == (guard == "True")
+    copied = False
+    for n, d, t, b in itertools.product(range(low, 4), repeat=4):
+        sizes = {"n": n, "d": d, "t": t, "b": b}
+        assert pre.guard.holds(sizes) == eval(guard, {}, sizes), (pre.guard, sizes)
+        items = key if isinstance(key, tuple) else (key,)
+        choices: list[list[Any]] = [
+            _orders(cast("tuple[int, ...]", sr.substitute_shape(item.shape, sizes))) if isinstance(item, sr.IntArray)
+            else [np.arange(n) == 0] if isinstance(item, sr.Mask) else [item]
+            for item in items
+        ]
+        x = np.zeros(sr.substitute_shape(sr.shape(*shape), sizes))
+        for chosen in itertools.product(*choices):
+            picked = x[chosen]
+            kept = np.shares_memory(picked, picked.reshape(-1))
+            assert kept or not pre.guard.holds(sizes), (sizes, picked.strides)
+            copied = copied or not kept
+    # Each open path has an order of the index arrays that copies.
+    assert copied == (not pre.complete)
+
+
+@pytest.mark.parametrize("shape", [("t", "b"), ("t", -1), ("t", 1, "b")])
+def test_a_reshape_that_joins_no_axes_is_a_view_for_every_order(shape: tuple[Any, ...]) -> None:
+    facts = sr.Facts().at_least("n", 1).at_least("t", 1).at_least("b", 1)
+    steps = [Step("index", Ref("x"), _IDS), Step("reshape", Ref(0), shape)]
+    pre = sr.requires(Chain({"x": ("n",)}, steps), facts=facts, no_copy=True)
+    assert (pre.guard, pre.complete) == (TRUE, True)
+    for ids in _orders((2, 3)):
+        picked = np.zeros(1)[ids]
+        assert np.shares_memory(picked, picked.reshape([{"t": 2, "b": 3}.get(size, size) for size in shape]))
+    # The first step leaves the order unknown still.
+    steps.append(Step("reshape", Ref(1), (-1,)))
+    assert not sr.requires(Chain({"x": ("n",)}, steps), facts=facts, no_copy=True).complete
+
+
+@pytest.mark.parametrize(("ids", "shape"), [
+    (("t", "b", "k"), ("t", "b", "k")),
+    (("t", "b", "k"), ("t", "b", "k", 1)),
+    (("t", "b", "k"), ("t", "b", 1, "k")),
+    (("t", "b", "k"), (1, "t", "b", "k")),
+    (("t", "b", "k"), ("t", "b", -1)),
+    (("t", "b", 4), ("t", 1, "b", 2, 2)),
+    (("t", 1, "b"), ("t", "b")),
+])
+def test_a_reshape_that_joins_no_axes_is_a_view_whichever_sizes_are_1(
+    ids: tuple[Any, ...], shape: tuple[Any, ...]
+) -> None:
+    """The proof reads no size as 1 or not, so three axes and no facts cost it nothing."""
+    steps = [Step("index", Ref("x"), sr.IntArray(ids)), Step("reshape", Ref(0), shape)]
+    facts = sr.Facts().at_least("n", 1).at_least("t", 1).at_least("b", 1).at_least("k", 1)
+    pre = sr.requires(Chain({"x": ("n",)}, steps), facts=facts, no_copy=True)
+    assert (pre.guard, pre.complete) == (TRUE, True)
+    assert sr.requires(Chain({"x": ("n",)}, steps), no_copy=True).complete
+    for t, b, k in itertools.product((1, 2, 3), repeat=3):
+        sizes = {"t": t, "b": b, "k": k}
+        old = tuple(sizes.get(size, size) for size in ids)
+        for order in itertools.permutations(range(len(old))):
+            index = np.zeros([old[axis] for axis in order], np.intp).transpose(np.argsort(order))
+            picked = np.zeros(1)[index]
+            assert np.shares_memory(picked, picked.reshape([sizes.get(size, size) for size in shape]))
+    # A lookup that such a reshape reads keeps the sizes at which its order does not matter.
+    steps = [steps[0], steps[1], Step("ravel", Ref(1))]
+    pre = sr.requires(Chain({"x": ("n",)}, steps), facts=facts, no_copy=True)
+    assert not pre.complete and pre.guard.holds({"n": 1, "t": 1, "b": 1, "k": 1})
+
+
+def test_a_reshape_that_splits_an_axis_is_a_view_where_it_divides() -> None:
+    steps = [Step("index", Ref("x"), _IDS), Step("reshape", Ref(0), ("t", 2, -1))]
+    facts = sr.Facts().at_least("n", 1).at_least("t", 1).at_least("b", 1)
+    pre = sr.requires(Chain({"x": ("n",)}, steps), facts=facts, no_copy=True)
+    assert (str(pre.guard), pre.complete) == ("b % 2 == 0", True)
+
+
+@pytest.mark.parametrize(("make", "then", "run"), [
+    (Step("reduce", Ref(0), axis=-1), [], lambda y: np.sum(y, axis=-1)),
+    (Step("reduce", Ref(0), axis=0, keepdims=True), [], lambda y: np.sum(y, axis=0, keepdims=True)),
+    (Step("reduce_shape", "median", Ref(0), axis=0), [], lambda y: np.median(y, axis=0)),
+    (Step("index", Ref(0), (0, [0, 0])), [], lambda y: y[0, [0, 0]]),
+    (Step("reduce", Ref(0), axis=-1), [Step("stack", [Ref(1), Ref(1)])], lambda y: np.stack([np.sum(y, axis=-1)] * 2)),
+    (
+        Step("reduce", Ref(0), axis=-1),
+        [Step("expand_dims", Ref(1), 1), Step("broadcast", Ref("y"), Ref(2))],
+        lambda y: np.zeros((3, 8)) + np.sum(y, axis=-1)[:, None],
+    ),
+])
+def test_a_new_array_with_one_axis_is_in_c_order(make: Step, then: list[Step], run: Any) -> None:
+    """NumPy packs it whatever the order of the operand, so `ravel` keeps its buffer (#350)."""
+    facts = sr.Facts().at_least("n", 1).at_least("t", 1).at_least("b", 1)
+    steps = [Step("index", Ref("x"), _IDS), make, *then]
+    chain = Chain({"x": ("n",), "y": ("t", 8)}, [*steps, Step("ravel", Ref(len(steps) - 1))])
+    pre = sr.requires(chain, facts=facts, no_copy=True)
+    assert (pre.guard, pre.complete) == (TRUE, True)
+    for ids in _orders((3, 2)):
+        made = run(np.zeros(1)[ids])
+        assert np.shares_memory(made, np.ravel(made))
+
+
+def test_one_axis_that_is_not_of_a_new_array_may_be_strided() -> None:
+    """`numpy.diff` for `n=0` gives its operand back, and an index by integers and slices is a view."""
+    strided = np.broadcast_to(np.zeros(1), (3,))
+    assert not np.shares_memory(strided, np.ravel(np.diff(strided, n=0)))
+    broadcast = Step("broadcast_to", Ref("x"), (3,))
+    column = sr.IntArray(())  # It may be `numpy.int64(0)`, an integer to NumPy.
+    turned = Chain({"x": (2, 3)}, [Step("transpose", Ref("x")), Step("index", Ref(0), column), Step("ravel", Ref(1))])
+    assert not sr.requires(turned, no_copy=True).complete
+    row = np.zeros((2, 3)).T[np.int64(0)]
+    assert not np.shares_memory(row, np.ravel(row))
+    for step in (
+        Step("diff", Ref(0), n=0), Step("diff", Ref(0), 0), Step("index", Ref(0), slice(None)),
+    ):
+        pre = sr.requires(Chain({"x": (1,)}, [broadcast, step, Step("ravel", Ref(1))]), no_copy=True)
+        assert (pre.guard, pre.complete) == (FALSE, False)
+    pre = sr.requires(Chain({"x": (1,)}, [broadcast, Step("diff", Ref(0)), Step("ravel", Ref(1))]), no_copy=True)
+    assert (pre.guard, pre.complete) == (TRUE, True)
+
+
+def test_lookups_joined_into_one_array_split_the_paths_once() -> None:
+    """Eight lookups, each of a table of its own width: a split at each would give 256 paths."""
+    count = 8
+    facts = sr.Facts().at_least("b", 1).at_least("t", 1)
+    for at in range(count):
+        facts = facts.at_least(f"n{at}", 1).at_least(f"d{at}", 1)
+    steps = [Step("index", Ref(f"x{at}"), _IDS) for at in range(count)]
+    joined = [Step("concatenate", [Ref(at) for at in range(count)], axis=-1), Step("reshape", Ref(count), (-1,))]
+    chain = Chain({f"x{at}": (f"n{at}", f"d{at}") for at in range(count)}, [*steps, *joined])
+    pre = sr.requires(chain, facts=facts, no_copy=True)
+    assert len(pre.open) == 1
+    ones = {name: 1 for name in ("b", "t", *(f"{kind}{at}" for kind in "nd" for at in range(count)))}
+    assert pre.guard.holds(ones) and pre.guard.holds({**ones, "b": 2})
+    assert not pre.guard.holds({**ones, "b": 2, "t": 2})
+    assert not pre.guard.holds({name: 2 for name in ones} | {"d3": 1})
+    assert pre.guard.holds({name: 2 for name in ones})
+
+
 def test_requires_attention_reshape_and_advanced_index() -> None:
     # Multi-head attention reshape `(b, s, d) -> (b, s, 4, -1) -> (b, 4, s, d//4)` is complete.
     attn = Chain(
@@ -1226,3 +1907,431 @@ def test_requires_attention_reshape_and_advanced_index() -> None:
                     except IndexError:
                         ok = False
                     assert adv_pre.guard.holds(sizes) == ok, (sizes, ok)
+
+
+# --- The limits of a Dialect (#306) ---------------------------------------------------------------------------
+
+
+_ONES = (1,) * 32
+
+
+@pytest.mark.parametrize("no_copy", [False, True])
+@pytest.mark.parametrize(("limits", "inputs", "steps", "guard"), [
+    # The shape of a case is held to the limits.
+    ({"max_axes": 64}, {"x": ("n",)}, [Step("broadcast_to", Ref("x"), (1,) * 64 + (5,))], "False"),
+    ({"max_axes": 65}, {"x": ("n",)}, [Step("broadcast_to", Ref("x"), (1,) * 64 + (5,))], "n == 5 or n == 1"),
+    ({"max_size": 100}, {"x": ("n",)}, [Step("broadcast_to", Ref("x"), (200,))], "False"),
+    # One case is past the limit and the other is not, and no later step reads the result.
+    ({"max_axes": 1}, {"x": ("n", 4)}, [Step("squeeze", Ref("x")), Step("expand_dims", (), 0)], "n == 1"),
+    # NumPy's `dot` and `inner` take operands of 32 axes.
+    ({"max_axes": 64}, {"x": (*_ONES, "n")}, [Step("dot", Ref("x"), ("k", 1))], "False"),
+    ({"max_axes": 64}, {"x": (*_ONES, "n")}, [Step("inner", Ref("x"), b=("k",))], "False"),
+    ({"max_axes": 64}, {"x": (*_ONES[1:], "n")}, [Step("dot", Ref("x"), ("k", 1))], "n == k"),
+    ({"max_size": 100}, {"x": (*_ONES, "n")}, [Step("dot", Ref("x"), ("k", 1))], "n == k"),
+    ({"max_axes": 64}, {"x": ("n",)}, [Step("inner", Ref("x"), b=(*_ONES, "k"))], "False"),
+    # A view.
+    ({"max_axes": 2}, {"x": ("n", "m")}, [Step("expand_dims", Ref("x"), 0)], "False"),
+    ({"max_axes": 64}, {"x": (1,) * 64}, [Step("expand_dims", Ref("x"), 0)], "False"),
+    ({"max_axes": 3, "max_size": 10}, {"x": ("n", "m")}, [Step("expand_dims", Ref("x"), 0)], "True"),
+    ({"max_size": 10}, {"x": (4, 4)}, [Step("ravel", Ref("x"))], "False"),
+    # A formula is held to `max_size` by its least value.
+    ({"max_size": 100}, {"x": ("n",)}, [Step("outer", Ref("x"), (3,))], "True"),
+])
+def test_the_guard_keeps_the_limits_of_the_dialect(
+    limits: dict[str, int], inputs: dict[str, Any], steps: list[Step], guard: str, no_copy: bool
+) -> None:
+    pre = sr.library("numpy", **limits).requires(Chain(inputs, steps), no_copy=no_copy)
+    assert (str(pre.guard), pre.complete) == (guard, True)
+
+
+def test_the_limits_read_the_facts() -> None:
+    three = sr.Facts().at_least("m", 3)
+    rules = sr.library("numpy", max_size=10)
+    view = Chain({"x": (5, "m")}, [Step("expand_dims", Ref("x"), 0)])
+    case = Chain({"x": ("n",)}, [Step("broadcast_to", Ref("x"), ("m", 5))])
+    for no_copy in (False, True):
+        assert str(rules.requires(view, facts=three, no_copy=no_copy).guard) == "False"
+        assert str(rules.requires(case, facts=three, no_copy=no_copy).guard) == "False"
+        assert str(rules.requires(view, no_copy=no_copy).guard) == "True"
+
+
+def _first_refusal(rules: sr.Dialect, chain: Chain, sizes: dict[str, int]) -> tuple[int, str] | None:
+    """The first step that `rules` refuse at these sizes, and the kind of the refusal, or None where all are `Known`."""
+    values: dict[str | int, Any] = {name: sr.substitute_shape(shape, sizes) for name, shape in chain.inputs.items()}
+    for index, step in enumerate(chain.steps):
+        kwargs = {key: _resolve(value, values) for key, value in step.kwargs.items()}
+        answer = _step_lookup(rules)(step.rule)(*_resolve(step.args, values), **kwargs)
+        if isinstance(answer, sr.Refused):
+            return index, answer.refusal.kind
+        assert isinstance(answer, sr.Known), (chain, index, sizes, answer)
+        values[index] = answer.value
+    return None
+
+
+_NARROW = replace(NUMPY, operand_axes=dict.fromkeys(NUMPY.operand_axes, 2))
+"""NumPy, with operands of 2 axes for its `dot` and `inner` in place of 32."""
+
+
+@pytest.mark.parametrize("no_copy", [False, True])
+@SMALL_RUNS
+@given(
+    st.one_of(random_chain(), random_view_chain()), st.none() | st.integers(1, 4), st.none() | st.integers(1, 12),
+)
+def test_the_limits_take_from_a_guard_the_sizes_they_refuse(
+    no_copy: bool, drawn: tuple[tuple[str, ...], dict[str, tuple[str | int, ...]], Chain, Any],
+    max_axes: int | None, max_size: int | None,
+) -> None:
+    names, _, chain, _ = drawn
+    rules = _dialect.Dialect(_NARROW, _dialect.RULES, max_axes=max_axes, max_size=max_size)
+    pre, unlimited = rules.requires(chain, no_copy=no_copy), sr.requires(chain, no_copy=no_copy)
+    for values in itertools.product(range(4), repeat=len(names)):
+        sizes = dict(zip(names, values, strict=True))
+        refusal = _first_refusal(rules, chain, sizes)
+        if not pre.guard.holds(sizes):
+            assert refusal is not None or not unlimited.guard.holds(sizes), (chain, pre.guard, sizes)
+        elif refusal is not None:
+            # A size that is a formula is held to `max_size` by its least value, not by its value here.
+            index, kind = refusal
+            assert kind == "size-too-large", (chain, pre.guard, sizes, refusal)
+            paths = rules.requires(Chain(chain.inputs, chain.steps[: index + 1]), no_copy=no_copy).paths
+            shapes = [path.shape for path in paths if path.when.holds(sizes)]
+            assert shapes and all(any(not isinstance(size, int) for size in shape) for shape in shapes), (
+                chain, pre.guard, sizes, shapes,
+            )
+
+
+def test_a_cropped_axis_does_not_prove_a_guard() -> None:
+    """Issue #351: torch crops axis 1, and raises for axis 0 at `n = 2` and `k = 3`; the guard was True."""
+    chain = Chain(inputs={"x": ("n", 8)}, steps=[Step("pad", Ref("x"), [("k", "-k"), (0, -1)])])
+    torch = sr.library("torch")
+    pre = torch.requires(chain)
+    assert not pre.guard.holds({"n": 2, "k": 3}) and pre.guard.holds({"n": 3, "k": 3}) and pre.complete
+    # Widths that are never negative leave the certain crop alone.
+    padded = torch.requires(replace(chain, steps=[Step("pad", Ref("x"), [("k", "k"), (0, -1)])]))
+    assert padded.guard == TRUE and padded.complete
+
+
+def test_a_fact_about_the_length_of_a_mask() -> None:
+    # Issue #315: `requires` fixes `d` for a branch, and a bound of the mask's length then raised ValueError.
+    mask = sr.Mask(("n",))
+    facts = sr.Facts().at_most(mask.length, "n")
+    rows = Step("index", Ref("x"), mask)
+    matmul = Chain({"x": ("n", "d"), "w": (3, "c")}, [rows, Step("matmul", Ref(0), Ref("w"))])
+    squeeze = Chain({"x": ("n", "d")}, [rows, Step("squeeze", Ref(0), 1)])
+    for chain, size in ((matmul, 3), (squeeze, 1)):
+        for given_facts in (None, facts):
+            assert sr.requires(chain, facts=given_facts).guard == compare("d", "==", size)
+
+
+@pytest.mark.parametrize("make", [sr.sym, sr.fresh])
+def test_a_fresh_name_of_the_caller_is_in_the_guard(make: Callable[[str], Any]) -> None:
+    # Only a name in an input's shape counted as the caller's, so any other left the path open.
+    n = make("n")
+    reshape = Chain({"x": ("h", "c", "d")}, [Step("reshape", Ref("x"), (n, "d"))])
+    turned = Chain({"x": ("h", "d")}, [Step("transpose", Ref("x"))])
+    for pre, guard in (
+        (sr.requires(reshape), compare("c*d*h", "==", sr.dims.mul("d", n))),
+        (sr.requires(turned, expect=("d", n)), compare("h", "==", n)),
+    ):
+        assert pre.complete
+        for h, c, d, size in itertools.product(range(5), repeat=4):
+            sizes = {"h": h, "c": c, "d": d, sr.fmt(n): size}
+            assert pre.guard.holds(sizes) == guard.holds(sizes)
+
+
+def test_the_length_of_a_mask_in_the_chain_stays_open() -> None:
+    # Nobody knows it before the chain runs, though an argument, `expect` or a fact names it too.
+    mask = sr.Mask(("n",))
+    k = mask.length
+    rows = Step("index", Ref("x"), mask)
+    rest = Step("index", Ref("x"), (~mask, slice(None)))
+    for chain, facts, expect in (
+        (Chain({"x": ("n", "d")}, [rows, Step("reshape", Ref(0), (k, "c"))]), None, None),
+        (Chain({"x": ("n", "d")}, [rows]), None, (3, "d")),
+        (Chain({"x": ("n", "d")}, [rest]), None, (3, "d")),
+        (Chain({"x": ("n", "d")}, [rows]), sr.Facts().at_most(k, "n"), ("m", "d")),
+        (Chain({"x": ("n", "d"), "y": ("m", "d")}, [rows]), None, ("m", "d")),
+    ):
+        pre = sr.requires(chain, facts=facts, expect=expect)
+        assert not pre.complete and "#" not in str(pre.guard) and "#" not in str(pre.necessary)
+    # The length in the shape of an input is known.
+    pre = sr.requires(Chain({"x": ("n", "d"), "y": (k, "d")}, [rows]), expect=(3, "d"))
+    assert pre.complete and pre.guard == compare(k, "==", 3)
+
+
+@pytest.mark.parametrize("length", [None, "k"])
+def test_expect_is_compared_under_the_facts(length: str | None) -> None:
+    # The comparison with `expect` did not read the facts: it repeated `k == 3`, or left an unnamed length open.
+    mask = sr.Mask(("n",), length=length)
+    k = mask.length
+    chain = Chain({"x": ("n", "d"), "w": (3, "c")}, [Step("index", Ref("x"), mask), Step("matmul", Ref(0), Ref("w"))])
+    runs = compare("d", "==", 3)
+    for facts, size, guard in (
+        (sr.Facts().equal(k, 1), k, runs),
+        (sr.Facts().equal(k, 3), k, runs),
+        (sr.Facts().equal(k, 3), 3, runs),
+        (sr.Facts().equal(k, "m"), "m", runs),
+        (sr.Facts().equal(k, "2*m"), "2*m", runs),
+        (sr.Facts().equal(k, 3), 4, FALSE),
+        (sr.Facts().at_most(k, 2), 3, FALSE),
+    ):
+        pre = sr.requires(chain, facts=facts, expect=(size, "c"))
+        assert pre.complete and pre.guard == guard, (facts, size, pre)
+    fixed = sr.requires(chain, facts=sr.Facts().equal(k, 3), expect=("m", "c"))
+    assert fixed.complete
+    for d, m in itertools.product(range(5), repeat=2):
+        assert fixed.guard.holds({"d": d, "m": m, sr.fmt(k): 3}) == (d == 3 and m == 3)
+
+
+@pytest.mark.parametrize("value", [3, "c", "m", "2*m", "m + 1"])
+def test_a_fact_that_fixes_the_length_of_a_mask_closes_the_path(value: str | int) -> None:
+    # The facts keep the first of two equal names, `c` for `c == k#1` but `k#1` for `k#1 == m`: both close the path.
+    answers = []
+    for length in (None, "k"):
+        mask = sr.Mask(("n",), length=length)
+        k = mask.length
+        facts = sr.Facts().equal(k, value)
+        rows = Step("index", Ref("x"), mask)
+        x = {"x": ("n", "d")}
+        found = [
+            sr.requires(Chain(x, [rows, Step("reshape", Ref(0), ("a", "b"))]), facts=facts),
+            sr.requires(Chain(x, [rows, Step("broadcast", Ref(0), ("a", "d"))]), facts=facts),
+            sr.requires(Chain(x, [rows]), facts=facts, expect=(3, "d")),
+            sr.requires(Chain(x, [rows]), facts=facts, expect=("a", "d")),
+        ]
+        assert all(pre.complete for pre in found)
+        answers.append((sr.fmt(k), found))
+    for ours, theirs in zip(answers[0][1], answers[1][1], strict=True):
+        assert answers[0][0] not in ours.guard.names()
+        for a, b, d, c, m in itertools.product(range(5), repeat=5):
+            count = {3: 3, "c": c, "m": m, "2*m": 2 * m, "m + 1": m + 1}[value]
+            sizes = {"a": a, "b": b, "d": d, "c": c, "m": m, "k": count}
+            assert ours.guard.holds(sizes) == theirs.guard.holds(sizes)
+
+
+def test_the_shape_of_an_inverted_mask_is_the_callers() -> None:
+    # `~mask` has the length `p - k#1`: `p` is known, though it is a fresh name in a mask's length.
+    p = sr.fresh("p")
+    for mask in (sr.Mask((p,)), ~sr.Mask((p,))):
+        chain = Chain({"x": ("h", "d")}, [Step("reshape", Ref("x"), (p,)), Step("index", Ref(0), mask)])
+        pre = sr.requires(chain)
+        assert pre.complete and pre.guard == compare(sr.dims.mul("d", "h"), "==", p)
+
+
+def test_dataclasses_replace_on_step() -> None:
+    # Issue #361: dataclasses.replace passed args= and kwargs= as rule keywords.
+    step = Step("matmul", Ref("x"), Ref("w"))
+    same = replace(step)
+    assert same == step
+    assert copy.copy(step) == step
+    assert pickle.loads(pickle.dumps(step)) == step
+    assert replace(step, rule="inner") == Step("inner", Ref("x"), Ref("w"))
+
+    inputs = {"x": ("n", 3), "w": ("k", "m")}
+    assert replace(Chain(inputs, [step])) == Chain(inputs, [step])
+    assert sr.requires(Chain(inputs, [same])).guard == sr.requires(Chain(inputs, [step])).guard == compare("k", "==", 3)
+
+    turned = {"x": ("n", "d"), "w": ("c", "d")}
+    assert [str(r) for r in sr.repair_graph(Chain(turned, [same]))] == [
+        str(r) for r in sr.repair_graph(Chain(turned, [step]))
+    ]
+
+    with_kw = Step("reduce", Ref("x"), axis=0, keepdims=True)
+    assert replace(with_kw) == with_kw
+    assert replace(with_kw, rule="arg_reduce") == Step("arg_reduce", Ref("x"), axis=0, keepdims=True)
+    assert replace(with_kw, args=(Ref("y"),)) == Step("reduce", Ref("y"), axis=0, keepdims=True)
+    assert replace(with_kw, kwargs={"axis": 1}) == Step("reduce", Ref("x"), axis=1)
+
+    with pytest.raises(TypeError, match="unexpected keyword"):
+        replace(with_kw, axis=1)
+    with pytest.raises(TypeError, match="cannot take rule keyword"):
+        Step("matmul", Ref("x"), args=(Ref("w"),))
+    with pytest.raises(TypeError, match="cannot take rule keyword"):
+        Step("matmul", args=(Ref("x"),))
+    with pytest.raises(TypeError, match="cannot take rule keyword"):
+        Step("matmul", kwargs={"axis": 0})
+    with pytest.raises(TypeError, match="must be a tuple"):
+        replace(step, args=[Ref("x"), Ref("w")])
+    with pytest.raises(TypeError, match="must be a mapping"):
+        replace(step, kwargs=123)
+    with pytest.raises(ValueError, match="pass facts to requires"):
+        replace(step, kwargs={"facts": sr.Facts()})
+
+
+def test_tidy_guard_five_axis_broadcast_325() -> None:
+    # Issue #325: _tidy_guard completes each resolution pass before restarting subsumption.
+    chain_3 = Chain(
+        {k: tuple(f"{k}{i}" for i in range(3)) for k in "xyz"},
+        [Step("broadcast", Ref("x"), Ref("y"), Ref("z"))],
+    )
+    pre_3 = sr.requires(chain_3)
+    assert pre_3.complete is True and len(pre_3.paths) == 27
+    for vals in itertools.product(range(3), repeat=9):
+        sizes = {f"{k}{i}": vals[ki * 3 + i] for ki, k in enumerate("xyz") for i in range(3)}
+        ok = all(len({s for s in (sizes[f"x{i}"], sizes[f"y{i}"], sizes[f"z{i}"]) if s != 1}) <= 1 for i in range(3))
+        assert pre_3.guard.holds(sizes) == ok, sizes
+
+    chain_5 = Chain(
+        {k: tuple(f"{k}{i}" for i in range(5)) for k in "xyz"},
+        [Step("broadcast", Ref("x"), Ref("y"), Ref("z"))],
+    )
+    pre_5 = sr.requires(chain_5)
+    assert pre_5.complete is True and len(pre_5.paths) == 243
+
+
+def test_deeply_nested_chains_helpers_at_depth_1200() -> None:
+    from shaperules.cases import AllOf
+    from shaperules.chains import _factor_common, _generic, _masks
+
+    a, b = sr.dims.sym("a"), sr.dims.sym("b")
+    depth = 1200
+    cond = compare(a, ">=", 1)
+    for i in range(depth):
+        leaf = compare(a, "!=", i + 2) if i % 2 == 0 else compare(b, "!=", i + 2)
+        cond = (cond & leaf) if i % 2 == 0 else (cond | leaf)
+    assert _generic(cond) == cond
+    assert _tidy_guard(cond).holds({"a": 1, "b": 1}) == cond.holds({"a": 1, "b": 1})
+
+    all_c = compare(a, ">=", 1)
+    for i in range(depth):
+        all_c = AllOf((all_c, compare(a, "!=", i + 2)))
+    factored = _factor_common(all_c)
+    assert len(factored) == depth + 1
+
+    # Also check _generic drops 0/1-pinned branches and _masks preserves order.
+    pinned = any_of(compare(a, "==", 0), all_c)
+    assert _generic(pinned) == all_of(*factored)
+
+    m1, m2 = sr.Mask(("n",)), sr.Mask(("m",))
+    t: Any = m1
+    for _ in range(depth):
+        t = (t,)
+    assert list(_masks((t, [m2]))) == [m1, m2]
+
+
+def test_large_computed_step_shapes_in_requires_and_given_by() -> None:
+    """Computed step outputs >= 2**63 pass through later steps, limits, and _given_by; caller inputs stay gated."""
+    big = 2**63
+    d = sr.library("numpy", max_axes=64, max_size=big - 1)
+    c_limit = Chain({"x": (2**62, 2)}, [Step("reshape", Ref("x"), (-1,))])
+    pre_nc = d.requires(c_limit, no_copy=True)
+    pre_c = d.requires(c_limit, no_copy=False)
+    assert pre_nc == pre_c and pre_nc.guard == FALSE and pre_nc.complete is True
+
+    # Under max_size=None, all 11 step-1 rules handle Ref(0) == (2**63,) consistently for no_copy=False/True.
+    step1_expected: list[tuple[Step, bool, tuple[int, ...] | None]] = [
+        (Step("reshape", Ref(0), (-1,)), True, (big,)),
+        (Step("transpose", Ref(0)), True, (big,)),
+        (Step("squeeze", Ref(0)), True, (big,)),
+        (Step("index", Ref(0), slice(None)), True, (big,)),
+        (Step("reduce_shape", "sum", Ref(0), keepdims=True), True, (1,)),
+        (Step("broadcast", Ref(0), Ref("y")), False, None),
+        (Step("matmul", Ref(0), Ref("y")), False, None),
+        (Step("pad", Ref(0), (1, 1)), True, (big + 2,)),
+        (Step("diff", Ref(0)), True, (big - 1,)),
+        (Step("like", Ref(0)), True, (big,)),
+        (Step("broadcast_to", Ref("z"), Ref(0)), False, None),
+    ]
+    for step1, succeeds, want_shape in step1_expected:
+        ch = Chain({"x": (2**62,), "y": (big - 1,), "z": (1,)}, [Step("repeat", Ref("x"), 2), step1])
+        pre_false = sr.requires(ch, no_copy=False)
+        pre_true = sr.requires(ch, no_copy=True)
+        assert pre_false == pre_true, (step1.rule, pre_false, pre_true)
+        assert pre_false.complete is True
+        if succeeds:
+            assert pre_false.guard == TRUE and pre_false.paths[0].shape == want_shape
+        else:
+            assert pre_false.guard == FALSE and pre_false.paths == ()
+
+    # Symbolic sibling axis alongside computed 2**63 works for both no_copy=False and no_copy=True.
+    c_sym = Chain(
+        {"x": (2**62, "n")},
+        [Step("repeat", Ref("x"), 2, axis=0), Step("transpose", Ref(0)), Step("reshape", Ref(1), (-1,))],
+    )
+    assert sr.requires(c_sym, no_copy=False).complete is True
+    pre_sym_nc = sr.requires(c_sym, no_copy=True)
+    assert pre_sym_nc.complete is True
+    assert {p.shape for p in pre_sym_nc.paths} == {(0,), (big,)}
+
+    # _given_by tracks computed (2**63,) layouts across steps.
+    c_gb = Chain(
+        {"x": (2**62,)},
+        [Step("repeat", Ref("x"), 2), Step("transpose", Ref(0)), Step("reshape", Ref(1), (2**62, 2))],
+    )
+    gb_wide = chains._given_by(c_gb, 1, None, _step_lookup(None))
+    assert isinstance(gb_wide, sr.layout.Layout) and gb_wide.shape == (big,)
+    gb_back = chains._given_by(c_gb, 2, None, _step_lookup(None))
+    assert isinstance(gb_back, sr.layout.Layout) and gb_back.shape == (2**62, 2)
+
+    # Keyword shape=Ref(0) and Ref(0) beside Ref(0) work.
+    c_kw = Chain({"x": (2**62,)}, [Step("repeat", Ref("x"), 2), Step("transpose", shape=Ref(0))])
+    assert sr.requires(c_kw, no_copy=True).paths[0].shape == (big,)
+    c_both = Chain({"x": (2**62,)}, [Step("repeat", Ref("x"), 2), Step("broadcast", Ref(0), Ref(0))])
+    assert sr.requires(c_both, no_copy=True).paths[0].shape == (big,)
+
+    # Non-NumPy dialects handle computed (2**63,) step outputs when max_size=None.
+    c_rep = Chain({"x": (2**62,)}, [Step("repeat", Ref("x"), 2), Step("transpose", Ref(0))])
+    for lib_name in ("torch", "jax", "mlx", "array-api-strict"):
+        lib = sr.library(lib_name, max_axes=64, max_size=None)
+        pre = lib.requires(c_rep)
+        assert pre.complete is True and pre.guard == TRUE and pre.paths[0].shape == (big,), (lib_name, pre)
+
+    # Caller-supplied input shapes and literal step arguments >= 2**63 still raise UnsupportedArgument.
+    with pytest.raises(sr.UnsupportedArgument):
+        sr.requires(Chain({"x": (big,)}, [Step("transpose", Ref("x"))]))
+    with pytest.raises(sr.UnsupportedArgument):
+        sr.requires(Chain({"x": (2**62,)}, [Step("repeat", Ref("x"), 2), Step("reshape", Ref(0), (big,))]))
+    with pytest.raises(sr.UnsupportedArgument):
+        bad_lit = Chain({"x": (2**62,)}, [Step("repeat", Ref("x"), 2), Step("reshape", Ref(0), (big,))])
+        sr.requires(bad_lit, no_copy=True)
+
+
+def test_step_snapshots_mutable_args_and_kwargs() -> None:
+    """Mutating caller lists or dicts after Step/Chain creation cannot alter Step or bypass DAG checks."""
+    from types import MappingProxyType
+
+    operands = [Ref("x"), Ref("x")]
+    step = Step("concatenate", operands, axis=0)
+    chain = Chain({"x": ("n", 3)}, [step])
+    assert type(step.args[0]) is list
+    operands.append(Ref(99))
+    operands[0] = Ref("missing")
+    assert step.args == ([Ref("x"), Ref("x")],)
+    assert sr.requires(chain).guard == TRUE
+
+    # Nested list inside a tuple (e.g., an index key containing a list).
+    idx_list: list[Any] = [0, 1]
+    key = (idx_list, slice(None))
+    idx_step = Step("index", Ref("x"), key)
+    assert type(idx_step.args[1]) is tuple and type(idx_step.args[1][0]) is list
+    idx_list.append(Ref("missing"))
+    idx_list[0] = Ref(5)
+    assert idx_step.args[1] == ([0, 1], slice(None))
+
+    # Dict inside kwargs is snapshotted as a read-only MappingProxyType with copied nested lists.
+    nested_list = [0, 1]
+    settings_dict: dict[str, Any] = {"axes": nested_list}
+    fn_step = Step("function_shape", "numpy.transpose", Ref("x"), settings=settings_dict)
+    assert isinstance(fn_step.kwargs["settings"], MappingProxyType)
+    assert type(fn_step.kwargs["settings"]["axes"]) is list
+    settings_dict["extra"] = Ref("missing")
+    nested_list.append(2)
+    assert dict(fn_step.kwargs["settings"]) == {"axes": [0, 1]}
+    with pytest.raises(TypeError):
+        fn_step.kwargs["settings"]["axes"] = (0, 1)
+    # Round-trips through pickle and copy.deepcopy even with MappingProxyType snapshots.
+    assert pickle.loads(pickle.dumps(fn_step)) == fn_step
+    assert copy.deepcopy(fn_step) == fn_step
+
+    # Wrapping a mutable dict in MappingProxyType before passing still isolates the Step.
+    backing: dict[str, Any] = {"axes": [1, 0]}
+    mp_step = Step("function_shape", "numpy.transpose", Ref("x"), settings=MappingProxyType(backing))
+    backing["axes"].append(2)
+    backing["other"] = 1
+    assert dict(mp_step.kwargs["settings"]) == {"axes": [1, 0]}
+
+    # dataclasses.replace also snapshots fresh caller containers.
+    arg_list = [Ref("x")]
+    replaced = replace(step, args=(arg_list,))
+    arg_list.append(Ref(99))
+    assert replaced.args == ([Ref("x")],)

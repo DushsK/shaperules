@@ -65,6 +65,7 @@ The answer is MLX's wherever the two differ. These are the main differences, eac
 - **An integer or an index array alone is not checked.** As the whole key, a position out of range is taken, `x[7]` of an array of 5 elements, and the values of the result are undefined. It is refused only on an empty axis. In a tuple an integer is checked as NumPy checks it, and an integer beside index arrays is gathered like the arrays' positions, unchecked.
 - **A negative integer of a tuple is brought into range twice**, with no index array in the key: on an axis of size `n`, an integer `i` with `-2n <= i <= -n - 2` is taken as `i + 2n`, so `x[-4,]` of `(2, 3)` is `(3,)` where NumPy refuses. An axis whose size may fall in that stretch answers `Unknown`.
 - **A slice of step 0 answers `Unknown`.** MLX divides by the step: on Apple silicon the slice is empty, and on x86-64 Linux the process ends with SIGFPE ([#249](https://github.com/sofeikov/shaperules/issues/249)). No answer holds on every CPU.
+- **Whether index arrays stand together is decided by the array's axes**, so a `...` that stands for no axis does not keep them, or one and an integer, apart: `x[:, i, ..., 0]` of `(5, 3, 4)` is `(5, 2)` for `i` of 2 positions, where NumPy gives `(2, 5)`. Where the `...` stands for a run of axes alone, which may hold none, the answer is `Unknown` unless both orders give one shape. A fact that the run has an axis, `sr.Facts().rank_at_least("B", 1)`, settles it: the arrays are then apart.
 - **Positions on an empty axis** are taken only where the slice they gather holds no element, and MLX reads some slices of the key before the gather and others after, so such a key answers `Unknown`.
 
 ```python
@@ -80,6 +81,15 @@ Known(value=())
 'index-out-of-bounds'
 >>> mlx.index((2, 3), (-4,))
 Known(value=(3,))
+>>> mlx.index((5, 3, 4), (slice(None), sr.IntArray((2,)), ..., 0))
+Known(value=(5, 2))
+>>> sr.index((5, 3, 4), (slice(None), sr.IntArray((2,)), ..., 0))
+Known(value=(2, 5))
+>>> run, key = (5, 3, "*B", 4), (slice(None), sr.IntArray((2,)), ..., 0)
+>>> isinstance(mlx.index(run, key), sr.Unknown)
+True
+>>> mlx.index(run, key, facts=sr.Facts().rank_at_least("B", 1))
+Known(value=(2, 5, Run('B')))
 >>> print(mlx.index((3,), slice(None, None, 0)).reason)
 index: mlx's slice divides by its step: a step of 0 gives an empty slice on Apple silicon and ends the process on x86-64
 
@@ -132,7 +142,7 @@ pad: mlx's pad has no mode 'reflect'
 
 ### Element types
 
-MLX's defaults are 32-bit and it has no `complex128`. A Python int alone is `int32`, and a Python float `float32`. Where NumPy gives `float64` from an `int32` or `int64` beside a `float32`, or from a `uint64` beside a signed int, MLX gives `float32`, and `complex64` where NumPy gives `complex128`, as for a `complex64` beside a `float64`. `mean` of an int is `float32`, `sum` of an `int8` is `int32`, and `argmax` and `argmin` give `uint32`. `float16` is not widened by an int: `int32` with `float16` is `float16`. MLX has `bfloat16` and `float64`, 14 types in all.
+MLX's defaults are 32-bit and it has no `complex128`. A Python int alone is `int32`, and a Python float `float32`. Where NumPy gives `float64` from an `int32` or `int64` beside a `float32`, or from a `uint64` beside a signed int, MLX gives `float32`, and `complex64` where NumPy gives `complex128`, as for a `complex64` beside a `float64`. `mean` of an int is `float32`, `sum` of an `int8` is `int32`, and `argmax` and `argmin` give `uint32`. `reduce_dtype("sum", ...)` and `reduce_dtype("prod", ...)` apply to arrays with at least one axis: 0-d arrays keep their input dtype. `float16` is not widened by an int: `int32` with `float16` is `float16`. MLX has `bfloat16` and `float64`, 14 types in all.
 
 ```python
 >>> mlx.result_type("int64", "float32")
@@ -232,6 +242,10 @@ mlx returns one operand as it is, reading neither the axis nor the operand's axe
 - **`concatenate`**: one operand, which MLX gives back as it is, the axis unchecked: `concatenate([a(2,)], axis=3)` is `(2,)`.
 - **`pad`**: mode `"edge"` of an axis that may hold no element, padded on one side only, by an edge it does not have.
 - **`reduce_shape`**: `median` over no axes, `axis=()`, of an array with axes, which MLX refuses where every other reduction takes it as no axes.
+
+One more bug is handled inside the rule itself (`Functions.reshape_negative_unknown`), so that `Unknown` cases are kept free of false refusals too:
+
+- **`reshape`**: a negative size below `-1` whose product can match the operand's element count. MLX compares only the element counts and returns an array with the negative size: `reshape((6,), (-2, -3))` is `(-2, -3)` and `reshape((0,), (0, -2))` is `(0, -2)`, while `reshape((6,), (-2, 3))` is refused. Such a call answers `Unknown` instead of `Refused`, and no case of an `Unknown` is `Refused` for it.
 
 ## Answers left `Unknown` by design
 

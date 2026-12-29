@@ -7,6 +7,7 @@ with its own signature.
 """
 from __future__ import annotations
 
+import copy as _copy
 import dataclasses
 import importlib.util
 import inspect
@@ -189,7 +190,7 @@ def test_a_rule_answers_for_its_library() -> None:
 
 def test_a_nested_rule_answers_for_the_library() -> None:
     """`hstack` joins through `concatenate`, which reads the library set by the outer call."""
-    joins = Joins(empty_1d_operand=EmptyOperand.DROPPED, scalars_first=False, flat_axis=True)
+    joins = Joins(empty_1d_operand=EmptyOperand.DROPPED, scalars_first=False, flat_axis=True, stack_none_is_zero=False)
     left_out = Dialect(copy(joins=joins), RULES)
     assert isinstance(sr.hstack([(0,), (0, 0)]), sr.Refused)
     assert left_out.hstack([(0,), (0, 0)]) == sr.Known(sr.shape(0, 0))
@@ -407,6 +408,52 @@ def test_the_element_types_cannot_be_changed(write: Callable[[Any], object]) -> 
     with pytest.raises((AttributeError, TypeError)):
         write(sr.library("numpy").dtypes)
     assert (sr.result_type("int8", "int8"), sr.library("numpy").result_type(1, "int8")) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "settings"),
+    [
+        ("numpy", {}),
+        ("jax", {}),
+        ("jax", {"x64": True}),
+        ("torch", {}),
+        ("mlx", {}),
+        ("array-api-strict", {}),
+    ],
+    ids=["numpy", "jax32", "jax64", "torch", "mlx", "array-api-strict"],
+)
+def test_library_dtypes_pickle_and_copy(name: str, settings: dict[str, Any]) -> None:
+    dtypes = sr.library(name, **settings).dtypes
+    for protocol in (0, 2, 4, 5):
+        rebuilt = pickle.loads(pickle.dumps(dtypes, protocol))
+        assert rebuilt is dtypes
+        assert rebuilt == dtypes
+        assert hash(rebuilt) == hash(dtypes)
+    assert _copy.copy(dtypes) is dtypes
+    assert _copy.deepcopy(dtypes) is dtypes
+
+
+def test_library_dtypes_equality_and_hashing() -> None:
+    jax32 = sr.library("jax").dtypes
+    jax32_limited = sr.library("jax", max_axes=8).dtypes
+    jax64 = sr.library("jax", x64=True).dtypes
+    numpy = sr.library("numpy").dtypes
+    torch = sr.library("torch").dtypes
+    assert jax32 == jax32_limited
+    assert hash(jax32) == hash(jax32_limited)
+    assert jax32 != jax64
+    assert numpy != torch
+    assert (numpy == "numpy") is False
+    assert {jax32, jax32_limited, jax64, numpy, torch} == {jax32, jax64, numpy, torch}
+    custom = Dialect(fewer_types(), RULES).dtypes
+    assert custom == custom and custom != numpy
+    with pytest.raises(TypeError, match="unnamed library"):
+        pickle.dumps(custom)
+    assert _copy.copy(custom) is custom and _copy.deepcopy(custom) is custom
+    with pytest.raises(AttributeError):
+        jax32.DTYPES = ()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        delattr(jax32, "DTYPES")
 
 
 def test_the_dtypes_functions_answer_for_the_library() -> None:
@@ -653,6 +700,12 @@ def test_the_operand_limit_is_held_with_a_limit_on_axes() -> None:
         np.dot(np.zeros((1,) * 40), np.zeros((1,) * 40))
     # A run of axes counts as none.
     assert isinstance(sr.library("numpy", max_axes=64).broadcast(("*B",) + (1,) * 32, ()), sr.Known)
+    # When `most < max_axes`, operands past `max_axes` are still left to the rule.
+    assert sr.library("numpy", max_axes=64).dot((1,) * 65, (1,)) == sr.Known((1,) * 64)
+    # When `most == max_axes`, operands past `max_axes` are refused as `too-many-axes`.
+    torch_over = sr.library("torch", max_axes=64).vecdot((1,) * 65, (1,) * 65)
+    assert isinstance(torch_over, sr.Refused)
+    assert (torch_over.refusal.kind, torch_over.refusal.raises) == ("too-many-axes", "RuntimeError")
 
 
 def test_the_limits_hold_under_every_library() -> None:

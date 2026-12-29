@@ -244,7 +244,7 @@ class PadNegative(Enum):
     CROPS = "crops"
     """In mode `"constant"`, cuts the axis, and is refused where the cuts leave less than nothing.
 
-    In the other modes it is refused where it falls on an axis.
+    In the other modes it is refused where it falls on an axis, but for those of `Functions.pad_last_axes`.
     """
 
 
@@ -322,8 +322,8 @@ class Indexing:
 
     NumPy and JAX decide by the places in the key, so it does:
     `a(2, 3, 4)[:, i, ..., i]` is `(5, 2)` for `i` of 5 positions. torch
-    decides by the axes of the array, where such a `...` is nothing, and
-    gives `(2, 5)`.
+    and MLX decide by the axes of the array, where such a `...` is nothing,
+    and give `(2, 5)`.
     """
     masks_before_broadcast: bool
     """Whether a mask that does not fit its axes is refused before index arrays that do not broadcast.
@@ -591,6 +591,8 @@ class Joins:
 
     torch's `cat` has no `dim=None`.
     """
+    stack_none_is_zero: bool
+    """Whether `stack` reads `axis=None` as `axis=0`, as MLX's `mx.stack` does, rather than refusing it."""
 
 
 @dataclass(frozen=True)
@@ -651,6 +653,12 @@ class Functions:
 
     Refused before anything else is read.
     """
+    repeat_python_count: bool
+    """Whether one count of `repeat` must be a Python int, a NumPy integer refused with `TypeError`.
+
+    array-api-strict takes an int or an array. Several counts are not read
+    here: they stand for an array.
+    """
     repeat_negative_refused: bool
     """Whether `repeat` refuses a negative count given alone even where no element reads it, on an empty axis.
 
@@ -677,11 +685,14 @@ class Functions:
     Its axes before the last must then be those of the values, which have
     as many axes; a sorted array of one axis takes values of any shape.
     """
-    pad_constant_only: bool
-    """Whether `pad` pads every axis only in mode `"constant"`, refusing the other modes.
+    pad_last_axes: frozenset[str] | None
+    """The modes that pad only the last axes of a batch, every other mode but `"constant"` refused; None for no limit.
 
-    torch's `F.pad` pads every axis in its constant mode only; its other
-    modes pad the last one to three axes of a batch of arrays.
+    torch's `F.pad` pads every axis in its constant mode only. `reflect`,
+    `replicate` (NumPy's `"edge"`) and `circular` (`"wrap"`) take an array
+    of two to five axes, pad its last three at most and never its first,
+    and need the padded axes to be long enough for the widths. A negative
+    width crops in these modes too.
     """
     pad_modes: frozenset[str] | None
     """The modes of NumPy's the library's `pad` has, or None for every one; a call in another answers `Unknown`.
@@ -723,10 +734,27 @@ class Functions:
 
     torch refuses it in every one with `TypeError`: its shape is a sequence,
     `(3,)`. MLX's `tile` takes one count, and its `reshape` and
-    `broadcast_to` refuse one size with `TypeError`. A Python int is a
-    shape of `broadcast` under every library but one that needs shapes
-    (`broadcast_needs_shapes`), and this says whether a NumPy integer is
-    one too.
+    `broadcast_to` refuse one size with `TypeError`, as array-api-strict's
+    `reshape` does. A Python int is a shape of `broadcast` under every
+    library but one that needs shapes (`broadcast_needs_shapes`), and this
+    says whether a NumPy integer is one too.
+    """
+    reshape_takes_list: bool
+    """Whether `reshape` takes a list as the shape, `[2, -1]`, and not only a tuple.
+
+    array-api-strict's refuses a list with `TypeError`, where its
+    `broadcast_to` takes one.
+    """
+    reshape_negative_unknown: str | None
+    """Why `reshape` with a negative size below -1 whose product can match is `Unknown`; None where it is refused.
+
+    NumPy reads any negative size as -1, and torch and JAX refuse any
+    negative size below -1 (`reshape-size`). MLX compares only the
+    products of the shapes and returns an array with the negative size
+    when they match: `reshape((6,), (-2, -3))` is `(-2, -3)` and
+    `reshape((0,), (0, -2))` is `(0, -2)`, while `reshape((6,), (-2, 3))`
+    is refused. Where the product can equal the operand's element count,
+    the answer is `Unknown` with this reason, in `_signed`'s cases too.
     """
 
 
@@ -828,6 +856,14 @@ class Arguments:
     `repeat`, `concatenate` and `argpartition` read it as `axis=None`;
     the rest find it out of range. torch and JAX: none.
     """
+    ravel_axis_by_dtype: frozenset[str]
+    """The rules, keyed as `several_axes` keys them, that read -2**31 as no axis for some element types only.
+
+    NumPy's `nanargmax` and `nanargmin` flatten an integer or bool array
+    at `axis=-2**31` (`NPY_RAVEL_AXIS`) and raise `AxisError` for a float
+    or complex one; when the array is empty they raise `ValueError` for
+    every element type. torch, JAX, and MLX: none.
+    """
     numpy_casts: bool
     """Whether the counts, shapes, positions and keys are read through NumPy's own conversions.
 
@@ -859,6 +895,15 @@ class Arguments:
     a library (`shaperules._gate.narrowing`). Where several axes are taken,
     `several_axes` says how; one axis given as several is refused
     `axis-not-integer`, `TypeError`, as under every library. torch: True.
+    """
+    int32_arguments: Mapping[str, str]
+    """The rules whose integer arguments must fit a 32-bit signed int (`-2**31` to `2**31 - 1`), by exception.
+
+    Each key is a rule name as `Library.raises` keys it, and its value is
+    the exception class raised when a value does not fit
+    (`"argument-overflow"`). MLX uses 32-bit signed integers for indices,
+    slice bounds, pad widths, tile repetitions, repeat counts, and shape
+    dimensions. NumPy, torch, JAX, and array-api-strict use an empty map.
     """
 
 
@@ -1161,7 +1206,7 @@ class Library:
     cells of each int alone.
     """
     power_operator_before_2_3: bool
-    """Whether the versions the tables describe include NumPy 2.1 and 2.2, whose `**` read an exponent's value.
+    """Whether the versions the tables describe include NumPy 2.1 to 2.3.1, whose `**` read an exponent otherwise.
 
     `dtypes._power_before_2_3` answers `Unknown` where those versions gave
     another type than the tables' newest one.

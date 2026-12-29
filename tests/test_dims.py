@@ -1,6 +1,7 @@
 """The size algebra: every claim holds for every assignment of the names."""
 from __future__ import annotations
 
+import copy
 import itertools
 import os
 import pickle
@@ -188,6 +189,25 @@ def test_any_is_one_object_and_equals_nothing() -> None:
     assert not dims.equal(ANY, ANY)
     assert not dims.unequal(ANY, ANY)
     assert dims.mul(ANY, 0) == 0
+
+
+@pytest.mark.parametrize("shape", [
+    (dims.Run("B"), 3),
+    (dims.ANY_RUN, sr.sym("n"), ANY),
+    (dims.Run("B"), sr.parse("2*n+1"), 4),
+])
+def test_run_not_modelled_pickle_and_copy(shape: dims.Shape) -> None:
+    err = dims.RunNotModelled(shape)
+    copies = [
+        *(pickle.loads(pickle.dumps(err, protocol)) for protocol in (0, 2, 4, 5)),
+        copy.copy(err),
+        copy.deepcopy(err),
+    ]
+    for rebuilt in copies:
+        assert type(rebuilt) is dims.RunNotModelled
+        assert rebuilt.shape == err.shape
+        assert str(rebuilt) == str(err)
+        assert rebuilt.args == err.args
 
 
 def test_fresh_names_differ() -> None:
@@ -531,3 +551,30 @@ def test_unequal_with_pairwise_not_equal_facts() -> None:
     # Still False when equality is possible.
     assert not dims.unequal("n//2", "m//2", f)
     assert not dims.unequal("n*k + 1", "m*k + 1", f)
+
+
+def test_substitute_shape_runs_nfkc_and_validation() -> None:
+    shape = dims.as_shape(("*B", "n"))
+    assert dims.substitute_shape(shape, {}, runs={"B": (2, 3)}) == (2, 3, sr.sym("n"))
+    assert dims.substitute_shape(shape, {}, runs={"\uff22": (2, 3)}) == (2, 3, sr.sym("n"))
+    # Identical sizes under NFKC-equivalent keys are accepted.
+    assert dims.substitute_shape(shape, {}, runs={"B": (2, 3), "\uff22": (2, 3)}) == (2, 3, sr.sym("n"))
+    # Distinct sizes under NFKC-equivalent keys raise ValueError in either order.
+    for bad_runs in (
+        {"B": (2, 3), "\uff22": (4, 5)},
+        {"\uff22": (4, 5), "B": (2, 3)},
+        {"\uff22": (2, 3), "\U0001d401": (4, 5)},
+    ):
+        with pytest.raises(ValueError, match="run 'B' is given two sizes"):
+            dims.substitute_shape(shape, {}, runs=bad_runs)
+    # Micro sign and Greek mu also collide under NFKC.
+    with pytest.raises(ValueError, match="is given two sizes"):
+        dims.substitute_shape(dims.as_shape(("*μ", "n")), {}, runs={"\u00b5": (2,), "\u03bc": (3,)})
+    # Bare str, bytes, bytearray, and non-sequences are rejected even if the run is absent from the shape.
+    for bad_val in ("23", b"23", bytearray(b"23"), 23, {1: 2, 3: 4}):
+        with pytest.raises(TypeError, match="are a sequence"):
+            dims.substitute_shape(shape, {}, runs={"B": bad_val})  # type: ignore[dict-item]
+        with pytest.raises(TypeError, match="are a sequence"):
+            dims.substitute_shape(dims.as_shape(("n",)), {}, runs={"B": bad_val})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match="runs is a mapping"):
+        dims.substitute_shape(shape, {}, runs=[("B", (2, 3))])  # type: ignore[arg-type]

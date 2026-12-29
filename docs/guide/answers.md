@@ -38,7 +38,7 @@ The product of a `(2, n)` matrix and an `(n, 5)` matrix is `(2, 5)` whatever `n`
 | `kind` | A stable identifier of the check that failed, such as `'broadcast'` or `'axis-out-of-range'`. Branch on this. |
 | `message` | The reason in words. `str(refusal)` gives the same text. |
 | `raises` | The name of the exception NumPy raises on a single-fault call: `'ValueError'`, `'IndexError'`, `'AxisError'`, `'TypeError'`, `'OverflowError'` (a Python int that does not fit its type, `int-overflow`, or a shape-text or `tile` product past `intp`, `argument-overflow`) or `'ZeroDivisionError'` (`average` of an empty result, `average-empty`). [Refusals](../reference/refusals.md) gives the exception of each kind. Under [JAX](jax.md#the-exceptions) and [torch](torch.md#the-exceptions) it is the class that library raises, such as `'RuntimeError'`. |
-| `axis` | The axis at fault, for a refusal about one axis, else `None`: the axis as written for `'axis-out-of-range'` and `'axis-repeated'`, and the axis where the sizes disagree for `'broadcast'` and the joins, counted from the end for the two that broadcast. A caller that writes its own message reads it here. |
+| `axis` | The axis at fault, for a refusal about one axis, else `None`: the axis as written for `'axis-out-of-range'` and `'axis-repeated'`, and the axis where the sizes disagree for `'broadcast'` and the joins, counted from the end for the two that broadcast. It is `None` for these where each axis fits on its own and no sizes fit them all at once: the message lists the axes. A caller that writes its own message reads it here. |
 | `sizes` | The sizes that met and never fit, for a refusal about sizes, else `()`. |
 | `measured` | True when `raises` was read from a library's generated tables for these element types, and not given by the rule. It is left out of the repr and of `==`. |
 
@@ -273,7 +273,7 @@ n % 2 != 0 -> Refused(refusal=Refusal(kind='reshape-size', ...))
 
 ```
 
-The other way, a test the code makes becomes facts for the branch it guards. `as_facts` turns a condition into `Facts` where facts can say it — bounds, `n != c`, `d % c == 0`, `b == 2*c`, and those joined by "and" — and answers None where they cannot, as for `n == 1 or n == 3`, `n % 2 != 0` or `n != m`:
+The other way, a test the code makes becomes facts for the branch it guards. `as_facts` turns a condition into `Facts` where facts can say it — bounds, `n != c`, `n != m`, `d % c == 0`, `b == 2*c`, and those joined by "and" — and answers None where they cannot, as for `n == 1 or n == 3`, `n % 2 != 0` or `n + 1 != 2*m`:
 
 ```python
 >>> answer = sr.index(("n", 4), 0)
@@ -284,6 +284,10 @@ n == 0 -> Refused(refusal=Refusal(kind='index-out-of-bounds', ...))
 >>> branch = answer.cases.splits[0].cases[0].when   # inside `if n >= 1:`
 >>> sr.index(("n", 4), 0, facts=branch.as_facts())
 Known(value=(4,))
+>>> sr.cases.compare("n", "!=", "m").as_facts() == sr.Facts().not_equal("n", "m")
+True
+>>> sr.cases.compare("n + 1", "!=", "2*m").as_facts() is None
+True
 
 ```
 

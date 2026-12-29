@@ -1,4 +1,4 @@
-"""Shape-demand meet-semilattice, backward adjoints, and local parameter solvers.
+"""Shape-demand meet-semilattice and backward adjoints.
 
 Whole-DAG shape repair propagates shape demands backward over a bounded
 meet-semilattice `(ShapeDemand, <=, meet, TOP_DEMAND, BOT_DEMAND)`:
@@ -6,27 +6,38 @@ meet-semilattice `(ShapeDemand, <=, meet, TOP_DEMAND, BOT_DEMAND)`:
 - `TOP_DEMAND` accepts every shape; `BOT_DEMAND` accepts none.
 - `meet_demand(a, b, facts)` combines two constraints (greatest lower bound)
   and cross-tightens `Fixed` slots against `Numel` via `dims.exact_div`.
+- `join_demand(...)` accepts what any of its demands accepts, for a step that
+  takes operands of more than one rank.
 - Every backward adjoint over-approximates the true pre-image of its rule so
-  valid upstream repairs are never pruned.
-- Local solvers solve rule parameters directly from input shapes and output
-  demands without rank-factorial or subset-exponential cutoffs.
+  valid upstream repairs are never pruned. `_EdgeCall` holds the step without
+  the operand asked about, so no adjoint can read that operand's own shape,
+  which may be the fault under repair. A rule that acts axis by axis is
+  inverted from its own answer for an operand of unknown sizes
+  (`_axiswise_backward`), under the library the rules answer for.
+- Local step-parameter solvers live in `shaperules._step_edits` and are
+  re-exported lazily here.
 """
 from __future__ import annotations
 
+import functools
+import inspect
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import Any, TypeAlias, cast
+from enum import Enum, StrEnum
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
-from .axes import _normalize_axis, normalize_axes
-from .chains import Ref, Step, _resolve
+from . import forms
+from ._context import LIBRARY
+from ._libraries import Library
+from .axes import _normalize_axis
+from .cases import AllOf, Case, Cases, Compare, Condition, Split
+from .chains import _SHAPE_RULES, Ref, Step
 from .dims import (
     AnyDim,
     Dim,
     Run,
     Shape,
-    add,
     as_shape,
     at_least,
     at_most,
@@ -34,16 +45,22 @@ from .dims import (
     equal,
     exact_div,
     fmt,
+    normalize,
     prod,
     run_at,
     sub,
     unequal,
 )
 from .facts import Facts
-from .outcome import Refused
+from .forms import PolyForm
+from .outcome import Known, Refused, Unknown
 
-ArgLoc: TypeAlias = int | tuple[int, int]
-"""Location of an operand `Ref` in `Step.args`: position `i`, or `(i, j)` inside a sequence."""
+ArgLoc: TypeAlias = int | str | tuple[int | str, ...]
+"""Location of an operand `Ref` in a `Step`.
+
+A position `i` in `Step.args` or a name in `Step.kwargs`; inside a sequence,
+a tuple of that and the index there: `(0, 1)`, or `("shapes", 1)`.
+"""
 
 EdgeDemand: TypeAlias = tuple[ArgLoc, Ref, "ShapeDemand"]
 """A backward demand attached to one operand edge of a step."""
@@ -64,6 +81,9 @@ class SlotKind(StrEnum):
     AT_LEAST = "at_least"
     """Axis size at least `bound`."""
 
+    AT_MOST = "at_most"
+    """Axis size at most `bound`."""
+
     BCAST = "bcast"
     """Axis size equal to 1 or `dim`."""
 
@@ -71,33 +91,207 @@ class SlotKind(StrEnum):
     """Axis size equal to `dim`."""
 
 
+def _dim_key(dim: Dim) -> tuple[str, str]:
+    """Return a deterministic sort key for dimensions."""
+    return (fmt(dim), repr(dim))
+
+
+def _dedup_dims(dims: Sequence[Dim], facts: Facts | None) -> list[Dim]:
+    """Deduplicate dimensions modulo `equal(..., facts)`, keeping the minimum key per class."""
+    kept: list[Dim] = []
+    for dim in sorted(set(dims), key=_dim_key):
+        if not any(equal(prev, dim, facts) for prev in kept):
+            kept.append(dim)
+    return kept
+
+
 @dataclass(frozen=True, slots=True)
 class SlotDemand:
-    """One axis constraint in the bounded meet-semilattice `S`."""
+    """One axis constraint in the bounded meet-semilattice `S`.
 
-    kind: SlotKind
-    dim: Dim | None = None
-    bound: int = 0
+    Represents the conjunction:
+    - `bot=True`: unsatisfiable (`⊥`)
+    - otherwise: `lo <= x`, `x <= hi` (when `hi is not None`),
+      `x == d` for every `d` in `exact`, and `x == 1 or x == d` for every `d` in `bcast`.
+    """
+
+    lo: int = 0
+    hi: int | None = None
+    exact: frozenset[Dim] = frozenset()
+    bcast: frozenset[Dim] = frozenset()
+    bot: bool = False
+
+    def is_bot(self) -> bool:
+        """Return True when this slot constraint is unsatisfiable."""
+        return self.bot
+
+    def is_top(self) -> bool:
+        """Return True when this slot imposes no constraint."""
+        return not self.bot and self.lo == 0 and self.hi is None and not self.exact and not self.bcast
+
+    @property
+    def kind(self) -> SlotKind:
+        """Return the primary `SlotKind` for compatibility with single-constraint callers."""
+        if self.bot:
+            return SlotKind.BOT
+        if self.exact:
+            return SlotKind.EXACT
+        if self.bcast:
+            return SlotKind.BCAST
+        if self.hi is not None:
+            return SlotKind.AT_MOST
+        if self.lo > 0:
+            return SlotKind.AT_LEAST
+        return SlotKind.TOP
+
+    @property
+    def dim(self) -> Dim | None:
+        """Return the canonical representative dimension for `exact` or `bcast`, or `None`."""
+        if self.exact:
+            return min(self.exact, key=_dim_key)
+        if self.bcast:
+            return min(self.bcast, key=_dim_key)
+        return None
+
+    @property
+    def bound(self) -> int:
+        """Return the numeric bound for pure `AT_MOST` or `AT_LEAST` slots."""
+        if self.exact or self.bcast:
+            return 0
+        if self.hi is not None:
+            return self.hi
+        return self.lo
 
     def __str__(self) -> str:
         """Render this slot constraint compactly."""
-        if self.kind is SlotKind.TOP:
-            return "?"
-        if self.kind is SlotKind.BOT:
+        if self.bot:
             return "⊥"
-        if self.kind is SlotKind.AT_LEAST:
-            return f">={self.bound}"
-        assert self.dim is not None
-        if self.kind is SlotKind.BCAST:
-            return f"1|{fmt(self.dim)}"
-        return fmt(self.dim)
+        parts: list[str] = []
+        if self.lo > 0:
+            parts.append(f">={self.lo}")
+        if self.hi is not None:
+            parts.append(f"<={self.hi}")
+        for d in sorted(self.exact, key=_dim_key):
+            parts.append(fmt(d))
+        for d in sorted(self.bcast, key=_dim_key):
+            parts.append(f"1|{fmt(d)}")
+        return "&".join(parts) if parts else "?"
 
 
-TOP_SLOT = SlotDemand(SlotKind.TOP)
+TOP_SLOT = SlotDemand()
 """Unconstrained slot accepting any size."""
 
-BOT_SLOT = SlotDemand(SlotKind.BOT)
+BOT_SLOT = SlotDemand(bot=True)
 """Contradictory slot accepting no size."""
+
+
+def _norm_slot(
+    lo: int = 0,
+    hi: int | None = None,
+    exact: frozenset[Dim] = frozenset(),
+    bcast: frozenset[Dim] = frozenset(),
+    facts: Facts | None = None,
+) -> SlotDemand:
+    """Canonicalize a conjunction of axis constraints, returning `BOT_SLOT` on contradiction."""
+    if lo < 0:
+        lo = 0
+    if hi is not None:
+        if hi < 0 or lo > hi:
+            return BOT_SLOT
+        if lo == hi:
+            exact = exact | frozenset((lo,))
+            lo, hi = 0, None
+
+    if not exact and not bcast:
+        return SlotDemand(lo=lo, hi=hi)
+
+    raw_exact: list[Dim] = []
+    for d in exact:
+        s = facts.simplify(d) if facts is not None else d
+        if not isinstance(s, AnyDim):
+            raw_exact.append(s)
+    raw_bcast: list[Dim] = []
+    for d in bcast:
+        s = facts.simplify(d) if facts is not None else d
+        if not isinstance(s, AnyDim):
+            raw_bcast.append(s)
+
+    ex = _dedup_dims(raw_exact, facts)
+    bc = _dedup_dims(raw_bcast, facts)
+
+    while True:
+        changed = False
+        ints = [d for d in ex if isinstance(d, int)]
+        if len(ints) > 1:
+            return BOT_SLOT
+        if ints:
+            k = ints[0]
+            if k < lo or (hi is not None and k > hi):
+                return BOT_SLOT
+            lo, hi = 0, None
+            if k == 1 and bc:
+                bc = []
+                changed = True
+            elif k != 1 and bc:
+                ex = _dedup_dims([*ex, *bc], facts)
+                bc = []
+                changed = True
+
+        for i, d in enumerate(ex):
+            if lo > 0 and at_most(d, lo - 1, facts):
+                return BOT_SLOT
+            if hi is not None and at_least(d, hi + 1, facts):
+                return BOT_SLOT
+            for d2 in ex[i + 1:]:
+                if unequal(d, d2, facts):
+                    return BOT_SLOT
+
+        if not bc:
+            break
+
+        must_ne_one = (
+            lo >= 2
+            or (hi is not None and hi == 0)
+            or any(unequal(d, 1, facts) for d in ex)
+        )
+        if must_ne_one:
+            ex = _dedup_dims([*ex, *bc], facts)
+            bc = []
+            continue
+
+        if any(equal(d, 1, facts) for d in bc):
+            ex = _dedup_dims([*ex, 1], facts)
+            bc = []
+            continue
+
+        new_bc = [b for b in bc if not any(equal(b, e, facts) for e in ex)]
+        if len(new_bc) != len(bc):
+            bc = new_bc
+            changed = True
+
+        force_one = False
+        for i, b in enumerate(bc):
+            if lo > 0 and at_most(b, lo - 1, facts):
+                force_one = True
+                break
+            if hi is not None and at_least(b, hi + 1, facts):
+                force_one = True
+                break
+            if any(unequal(b, e, facts) for e in ex):
+                force_one = True
+                break
+            if any(unequal(b, b2, facts) for b2 in bc[i + 1:]):
+                force_one = True
+                break
+        if force_one:
+            ex = _dedup_dims([*ex, 1], facts)
+            bc = []
+            continue
+
+        if not changed:
+            break
+
+    return SlotDemand(lo=lo, hi=hi, exact=frozenset(ex), bcast=frozenset(bc))
 
 
 def exact_slot(size: Dim, facts: Facts | None = None) -> SlotDemand:
@@ -105,7 +299,7 @@ def exact_slot(size: Dim, facts: Facts | None = None) -> SlotDemand:
     if isinstance(size, AnyDim):
         return TOP_SLOT
     simplified = facts.simplify(size) if facts is not None else size
-    return SlotDemand(SlotKind.EXACT, dim=simplified)
+    return _norm_slot(exact=frozenset((simplified,)), facts=facts)
 
 
 def bcast_slot(size: Dim, facts: Facts | None = None) -> SlotDemand:
@@ -115,112 +309,75 @@ def bcast_slot(size: Dim, facts: Facts | None = None) -> SlotDemand:
     simplified = facts.simplify(size) if facts is not None else size
     if equal(simplified, 1, facts):
         return exact_slot(1, facts)
-    return SlotDemand(SlotKind.BCAST, dim=simplified)
+    return _norm_slot(bcast=frozenset((simplified,)), facts=facts)
 
 
 def at_least_slot(bound: int) -> SlotDemand:
     """Build an `AtLeast(bound)` slot, normalizing `bound <= 0` to `TOP_SLOT`."""
     if bound <= 0:
         return TOP_SLOT
-    return SlotDemand(SlotKind.AT_LEAST, bound=bound)
+    return SlotDemand(lo=bound)
 
 
-def _canonical_dim(a: Dim, b: Dim) -> Dim:
-    """Pick a deterministic representative between two dimensions for commutativity."""
-    return a if (fmt(a), repr(a)) <= (fmt(b), repr(b)) else b
+def at_most_slot(bound: int) -> SlotDemand:
+    """Build an `AtMost(bound)` slot, normalizing a bound of 0 to `Exact(0)` and a negative one to `BOT_SLOT`."""
+    if bound < 0:
+        return BOT_SLOT
+    if bound == 0:
+        return SlotDemand(exact=frozenset((0,)))
+    return SlotDemand(hi=bound)
 
 
 def meet_slot(a: SlotDemand, b: SlotDemand, facts: Facts | None = None) -> SlotDemand:
     """Compute the sound greatest lower bound of two axis constraints."""
-    if a.kind is SlotKind.BOT or b.kind is SlotKind.BOT:
+    if a.bot or b.bot:
         return BOT_SLOT
-    if a.kind is SlotKind.TOP:
+    if a.is_top():
         return b
-    if b.kind is SlotKind.TOP:
+    if b.is_top():
         return a
-
-    # Canonicalize pair order so the implementation is symmetric by construction.
-    if _slot_order(a.kind) > _slot_order(b.kind):
-        a, b = b, a
-
-    if a.kind is SlotKind.AT_LEAST:
-        if b.kind is SlotKind.AT_LEAST:
-            return at_least_slot(max(a.bound, b.bound))
-        assert b.dim is not None
-        if b.kind is SlotKind.BCAST:
-            if a.bound >= 2:
-                if at_most(b.dim, a.bound - 1, facts):
-                    return BOT_SLOT
-                return exact_slot(b.dim, facts)
-            if at_most(b.dim, 0, facts):
-                return exact_slot(1, facts)
-            return b
-        # b is EXACT
-        if at_most(b.dim, a.bound - 1, facts):
-            return BOT_SLOT
-        return b
-
-    if a.kind is SlotKind.BCAST:
-        assert a.dim is not None and b.dim is not None
-        if b.kind is SlotKind.BCAST:
-            if equal(a.dim, b.dim, facts):
-                return SlotDemand(SlotKind.BCAST, dim=_canonical_dim(a.dim, b.dim))
-            if unequal(a.dim, b.dim, facts):
-                return exact_slot(1, facts)
-            # Neither proven equal nor unequal: keep sound over-approximation.
-            return SlotDemand(SlotKind.BCAST, dim=_canonical_dim(a.dim, b.dim))
-        # b is EXACT
-        if equal(b.dim, 1, facts) or equal(b.dim, a.dim, facts):
-            return b
-        if unequal(b.dim, 1, facts) and unequal(b.dim, a.dim, facts):
-            return BOT_SLOT
-        return b
-
-    # Both are EXACT.
-    assert a.dim is not None and b.dim is not None
-    if equal(a.dim, b.dim, facts):
-        return SlotDemand(SlotKind.EXACT, dim=_canonical_dim(a.dim, b.dim))
-    if unequal(a.dim, b.dim, facts):
-        return BOT_SLOT
-    return SlotDemand(SlotKind.EXACT, dim=_canonical_dim(a.dim, b.dim))
-
-
-def _slot_order(kind: SlotKind) -> int:
-    """Order slot kinds for symmetric dispatch in `meet_slot`."""
-    order = {
-        SlotKind.AT_LEAST: 0,
-        SlotKind.BCAST: 1,
-        SlotKind.EXACT: 2,
-    }
-    return order[kind]
+    lo = max(a.lo, b.lo)
+    if a.hi is None:
+        hi = b.hi
+    elif b.hi is None:
+        hi = a.hi
+    else:
+        hi = min(a.hi, b.hi)
+    return _norm_slot(lo=lo, hi=hi, exact=a.exact | b.exact, bcast=a.bcast | b.bcast, facts=facts)
 
 
 def slot_accepts(slot: SlotDemand, size: Dim | Run, facts: Facts | None = None) -> bool:
     """Return True when `size` may satisfy `slot` (sound over-approximation)."""
-    if slot.kind is SlotKind.BOT:
+    if slot.bot:
         return False
-    if slot.kind is SlotKind.TOP or isinstance(size, (AnyDim, Run)):
+    if slot.is_top() or isinstance(size, (AnyDim, Run)):
         return True
-    if slot.kind is SlotKind.AT_LEAST:
-        return not at_most(size, slot.bound - 1, facts)
-    assert slot.dim is not None
-    if slot.kind is SlotKind.BCAST:
-        return (not unequal(size, 1, facts)) or (not unequal(size, slot.dim, facts))
-    return not unequal(size, slot.dim, facts)
+    if slot.lo > 0 and at_most(size, slot.lo - 1, facts):
+        return False
+    if slot.hi is not None and at_least(size, slot.hi + 1, facts):
+        return False
+    if any(unequal(size, d, facts) for d in slot.exact):
+        return False
+    if slot.bcast and unequal(size, 1, facts) and any(unequal(size, d, facts) for d in slot.bcast):
+        return False
+    return True
 
 
 def slot_proven(slot: SlotDemand, size: Dim | Run, facts: Facts | None = None) -> bool:
     """Return True when `size` is proven to satisfy `slot` for all admissible sizes."""
-    if slot.kind is SlotKind.TOP:
+    if slot.is_top():
         return True
-    if slot.kind is SlotKind.BOT or isinstance(size, (AnyDim, Run)):
+    if slot.bot or isinstance(size, (AnyDim, Run)):
         return False
-    if slot.kind is SlotKind.AT_LEAST:
-        return at_least(size, slot.bound, facts)
-    assert slot.dim is not None
-    if slot.kind is SlotKind.BCAST:
-        return equal(size, 1, facts) or equal(size, slot.dim, facts)
-    return equal(size, slot.dim, facts)
+    if slot.lo > 0 and not at_least(size, slot.lo, facts):
+        return False
+    if slot.hi is not None and not at_most(size, slot.hi, facts):
+        return False
+    if not all(equal(size, d, facts) for d in slot.exact):
+        return False
+    if slot.bcast and not (equal(size, 1, facts) or all(equal(size, d, facts) for d in slot.bcast)):
+        return False
+    return True
 
 
 class PatternKind(StrEnum):
@@ -238,15 +395,46 @@ class PatternKind(StrEnum):
     SUFFIX = "suffix"
     """Right-aligned broadcast suffix matching `slots` from the end."""
 
+    ANY_OF = "any_of"
+    """Any of the demands in `options`."""
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, init=False)
 class ShapeDemand:
-    """An element `(pattern, numel, min_rank)` of the shape-demand semilattice `L`."""
+    """An element `(pattern, numels, min_rank, unit_dims)` of the shape-demand semilattice `L`, or a finite join."""
 
     kind: PatternKind
-    slots: tuple[SlotDemand, ...] = ()
-    numel: Dim | None = None
-    min_rank: int = 0
+    slots: tuple[SlotDemand, ...]
+    numels: frozenset[Dim]
+    min_rank: int
+    options: tuple[ShapeDemand, ...]
+    unit_dims: frozenset[Dim]
+
+    def __init__(
+        self,
+        kind: PatternKind,
+        slots: tuple[SlotDemand, ...] = (),
+        numel: Dim | None = None,
+        min_rank: int = 0,
+        options: tuple[ShapeDemand, ...] = (),
+        *,
+        numels: frozenset[Dim] | None = None,
+        unit_dims: frozenset[Dim] = frozenset(),
+    ) -> None:
+        all_numels = (
+            numels if numels is not None else (frozenset((numel,)) if numel is not None else frozenset())
+        )
+        object.__setattr__(self, "kind", kind)
+        object.__setattr__(self, "slots", slots)
+        object.__setattr__(self, "numels", all_numels)
+        object.__setattr__(self, "min_rank", min_rank)
+        object.__setattr__(self, "options", options)
+        object.__setattr__(self, "unit_dims", unit_dims)
+
+    @property
+    def numel(self) -> Dim | None:
+        """Canonical volume constraint, or `None` when unconstrained."""
+        return min(self.numels, key=_dim_key) if self.numels else None
 
     def is_bot(self) -> bool:
         """Return True when this demand is unsatisfiable."""
@@ -254,19 +442,23 @@ class ShapeDemand:
 
     def is_top(self) -> bool:
         """Return True when this demand imposes no constraint."""
-        return self.kind is PatternKind.TOP and self.numel is None and self.min_rank == 0
+        return self.kind is PatternKind.TOP and not self.numels and self.min_rank == 0 and not self.unit_dims
 
     def __str__(self) -> str:
         """Render this demand compactly."""
         if self.kind is PatternKind.BOT:
             return "⊥"
+        if self.kind is PatternKind.ANY_OF:
+            return " or ".join(str(option) for option in self.options)
         parts: list[str] = []
         if self.kind is PatternKind.FIXED:
             parts.append("(" + ", ".join(str(s) for s in self.slots) + ")")
         elif self.kind is PatternKind.SUFFIX:
             parts.append("(*, " + ", ".join(str(s) for s in self.slots) + ")")
-        if self.numel is not None:
-            parts.append(f"numel={fmt(self.numel)}")
+        if self.numels:
+            parts.extend(f"numel={fmt(v)}" for v in sorted(self.numels, key=_dim_key))
+        if self.unit_dims:
+            parts.extend(f"{fmt(u)}=1" for u in sorted(self.unit_dims, key=_dim_key))
         if self.min_rank > 0:
             parts.append(f"rank>={self.min_rank}")
         return " & ".join(parts) if parts else "⊤"
@@ -279,20 +471,46 @@ BOT_DEMAND = ShapeDemand(PatternKind.BOT)
 """Contradictory shape demand accepting no shape."""
 
 
+def _norm_numels(numels: frozenset[Dim], facts: Facts | None) -> frozenset[Dim] | None:
+    """Normalize a conjunction of volume equalities, returning `None` on contradiction."""
+    if not numels:
+        return frozenset()
+    slot = _norm_slot(exact=numels, facts=facts)
+    return None if slot.bot else slot.exact
+
+
+def _norm_unit_dims(unit_dims: frozenset[Dim], facts: Facts | None) -> frozenset[Dim] | None:
+    """Normalize a conjunction of `dim == 1` constraints, returning `None` on contradiction."""
+    if not unit_dims:
+        return frozenset()
+    slot = _norm_slot(exact=unit_dims | frozenset((1,)), facts=facts)
+    return None if slot.bot else slot.exact - frozenset((1,))
+
+
 def fixed_demand(
     slots: Sequence[SlotDemand],
     *,
     numel: Dim | None = None,
     min_rank: int = 0,
     facts: Facts | None = None,
+    numels: frozenset[Dim] | None = None,
+    unit_dims: frozenset[Dim] = frozenset(),
 ) -> ShapeDemand:
     """Build a `FIXED` demand, collapsing to `BOT_DEMAND` on contradiction and cross-tightening."""
     slot_tuple = tuple(slots)
-    if any(s.kind is SlotKind.BOT for s in slot_tuple):
+    if any(s.bot for s in slot_tuple):
         return BOT_DEMAND
     if len(slot_tuple) < min_rank:
         return BOT_DEMAND
-    return _cross_tighten(ShapeDemand(PatternKind.FIXED, slot_tuple, numel, len(slot_tuple)), facts)
+    raw_numels = numels if numels is not None else (frozenset((numel,)) if numel is not None else frozenset())
+    norm_n = _norm_numels(raw_numels, facts)
+    norm_u = _norm_unit_dims(unit_dims, facts)
+    if norm_n is None or norm_u is None:
+        return BOT_DEMAND
+    return _cross_tighten(
+        ShapeDemand(PatternKind.FIXED, slot_tuple, min_rank=len(slot_tuple), numels=norm_n, unit_dims=norm_u),
+        facts,
+    )
 
 
 def suffix_demand(
@@ -300,66 +518,211 @@ def suffix_demand(
     *,
     numel: Dim | None = None,
     min_rank: int = 0,
+    facts: Facts | None = None,
+    numels: frozenset[Dim] | None = None,
+    unit_dims: frozenset[Dim] = frozenset(),
 ) -> ShapeDemand:
     """Build a `SUFFIX` demand, stripping leading `TOP_SLOT`s that impose no constraint."""
     slot_tuple = tuple(slots)
-    if any(s.kind is SlotKind.BOT for s in slot_tuple):
+    if any(s.bot for s in slot_tuple):
+        return BOT_DEMAND
+    raw_numels = numels if numels is not None else (frozenset((numel,)) if numel is not None else frozenset())
+    norm_n = _norm_numels(raw_numels, facts)
+    norm_u = _norm_unit_dims(unit_dims, facts)
+    if norm_n is None or norm_u is None:
         return BOT_DEMAND
     start = 0
-    while start < len(slot_tuple) and slot_tuple[start].kind is SlotKind.TOP:
+    while start < len(slot_tuple) and slot_tuple[start].is_top():
         start += 1
     trimmed = slot_tuple[start:]
     if not trimmed:
-        return ShapeDemand(PatternKind.TOP, (), numel, min_rank)
-    return ShapeDemand(PatternKind.SUFFIX, trimmed, numel, min_rank)
+        return ShapeDemand(PatternKind.TOP, (), min_rank=min_rank, numels=norm_n, unit_dims=norm_u)
+    return ShapeDemand(PatternKind.SUFFIX, trimmed, min_rank=min_rank, numels=norm_n, unit_dims=norm_u)
 
 
 def numel_demand(volume: Dim, *, min_rank: int = 0, facts: Facts | None = None) -> ShapeDemand:
     """Build a volume-only demand requiring `vol(S) == volume`."""
     if isinstance(volume, AnyDim):
         return ShapeDemand(PatternKind.TOP, (), None, min_rank)
-    simplified = facts.simplify(volume) if facts is not None else volume
-    return ShapeDemand(PatternKind.TOP, (), simplified, min_rank)
+    norm_n = _norm_numels(frozenset((volume,)), facts)
+    if norm_n is None:
+        return BOT_DEMAND
+    return ShapeDemand(PatternKind.TOP, (), min_rank=min_rank, numels=norm_n)
 
 
-def demand_from_shape(shape: Shape, facts: Facts | None = None) -> ShapeDemand:
-    """Convert an expected `Shape` (possibly containing `ANY` or `Run`) into a `ShapeDemand`."""
-    if run_at(shape) is not None:
-        return ShapeDemand(PatternKind.TOP, (), None, len(shape) - 1)
+_MAX_OPTIONS = 12
+"""Maximum number of demands kept apart in one join; past it they are widened to one demand."""
+
+
+def _options(demand: ShapeDemand) -> tuple[ShapeDemand, ...]:
+    """The demands `demand` is the join of: itself where it is not one, none for `BOT_DEMAND`."""
+    if demand.kind is PatternKind.ANY_OF:
+        return demand.options
+    return () if demand.is_bot() else (demand,)
+
+
+def _covers(wide: ShapeDemand, narrow: ShapeDemand) -> bool:
+    """Return True when `wide` plainly accepts every shape `narrow` accepts, both of them not joins."""
+    if wide == narrow or wide.is_top():
+        return True
+    if not (wide.numels <= narrow.numels and wide.unit_dims <= narrow.unit_dims and wide.min_rank <= narrow.min_rank):
+        return False
+    if wide.kind is PatternKind.TOP:
+        return True
+    if wide.kind is not PatternKind.FIXED or narrow.kind is not PatternKind.FIXED:
+        return False
+    return len(wide.slots) == len(narrow.slots) and all(
+        _slot_covers(w, n) for w, n in zip(wide.slots, narrow.slots, strict=True)
+    )
+
+
+def _slot_covers(wide: SlotDemand, narrow: SlotDemand) -> bool:
+    """Return True when `wide` plainly accepts every size `narrow` accepts."""
+    if wide == narrow or wide.is_top() or narrow.bot:
+        return True
+    if wide.bot or narrow.is_top():
+        return False
+    narrow_int = next((d for d in narrow.exact if isinstance(d, int)), None)
+    if wide.lo > 0 and not (narrow.lo >= wide.lo or (narrow_int is not None and narrow_int >= wide.lo)):
+        return False
+    if wide.hi is not None and not (
+        (narrow.hi is not None and narrow.hi <= wide.hi) or (narrow_int is not None and narrow_int <= wide.hi)
+    ):
+        return False
+    if not (wide.exact <= narrow.exact):
+        return False
+    if wide.bcast and not (narrow_int == 1 or wide.bcast <= (narrow.exact | narrow.bcast)):
+        return False
+    return True
+
+
+def join_demand(*demands: ShapeDemand) -> ShapeDemand:
+    """Accept every shape that one of `demands` accepts.
+
+    The demands are kept apart, in the order given, which is the order the
+    solvers try them in. More than `_MAX_OPTIONS` of them are widened to one
+    demand: axis by axis where they have one rank, else to what they share of
+    the last axes, the volume and the least rank.
+    """
+    kept: list[ShapeDemand] = []
+    for demand in demands:
+        for option in _options(demand):
+            if any(_covers(other, option) for other in kept):
+                continue
+            kept = [other for other in kept if not _covers(option, other)]
+            kept.append(option)
+    if not kept:
+        return BOT_DEMAND
+    if len(kept) == 1:
+        return kept[0]
+    if len(kept) <= _MAX_OPTIONS:
+        return ShapeDemand(PatternKind.ANY_OF, min_rank=min(d.min_rank for d in kept), options=tuple(kept))
+    first = kept[0]
+    numels = first.numels if all(d.numels == first.numels for d in kept) else frozenset()
+    unit_dims = functools.reduce(lambda a, b: a & b, (d.unit_dims for d in kept))
+    if all(d.kind is PatternKind.FIXED and len(d.slots) == len(first.slots) for d in kept):
+        slots = tuple(
+            column[0] if all(slot == column[0] for slot in column) else TOP_SLOT
+            for column in zip(*(d.slots for d in kept), strict=True)
+        )
+        return ShapeDemand(PatternKind.FIXED, slots, min_rank=len(slots), numels=numels, unit_dims=unit_dims)
+    shared = [
+        column[0] if all(slot == column[0] for slot in column) else TOP_SLOT
+        for column in zip(*(reversed(d.slots) for d in kept), strict=False)
+    ]
+    return suffix_demand(shared[::-1], min_rank=min(d.min_rank for d in kept), numels=numels, unit_dims=unit_dims)
+
+
+def demand_from_shape(shape: Shape, facts: Facts | None = None, *, most_axes: int = 0) -> ShapeDemand:
+    """Convert an expected `Shape` (possibly containing `ANY` or `Run`) into a `ShapeDemand`.
+
+    A run may have any number of axes, so only the axes after it have a known
+    place, counted from the end. Those before it have one in a shape of a
+    known rank: each rank up to `most_axes` is one option of the demand, and a
+    longer shape another one that keeps the count of those axes only.
+    """
+    at = run_at(shape)
+    if at is not None:
+        before, after = ([exact_slot(cast(Dim, d), facts) for d in part] for part in (shape[:at], shape[at + 1:]))
+        least = len(before) + len(after)
+        ranks = range(least, min(most_axes + 1, least + _MAX_OPTIONS - 1)) if before else ()
+        return join_demand(
+            *(fixed_demand((*before, *(TOP_SLOT,) * (rank - least), *after), facts=facts) for rank in ranks),
+            suffix_demand(after, min_rank=least + len(ranks)),
+        )
     slots = tuple(exact_slot(cast(Dim, d), facts) for d in shape)
     return fixed_demand(slots, facts=facts)
 
 
+_MAX_EXACT_COMBOS = 8
+"""Cap on exact-dim combinations inspected per cross-tightening step."""
+
+
+def _exact_products(slots: Sequence[SlotDemand], skip: int) -> list[Dim]:
+    """Return products of exact representatives for every slot except `skip`."""
+    exact_lists = [sorted(s.exact, key=_dim_key) for i, s in enumerate(slots) if i != skip]
+    if any(not dims for dims in exact_lists):
+        return []
+    combos = 1
+    for dims in exact_lists:
+        combos *= len(dims)
+        if combos > _MAX_EXACT_COMBOS:
+            return [prod(tuple(dims[0] for dims in exact_lists))]
+    return [prod(choice) for choice in itertools.product(*exact_lists)]
+
+
 def _cross_tighten(demand: ShapeDemand, facts: Facts | None) -> ShapeDemand:
-    """Cross-tighten `FIXED` slots against `numel` via `dims.exact_div`."""
-    if demand.kind is not PatternKind.FIXED or demand.numel is None:
+    """Cross-tighten `FIXED` slots against `numels` via `dims.exact_div`."""
+    if demand.kind is not PatternKind.FIXED or not demand.numels:
         return demand
-    open_indices = [i for i, s in enumerate(demand.slots) if s.kind is not SlotKind.EXACT]
-    if not open_indices:
-        dims = tuple(s.dim for s in demand.slots if s.dim is not None)
-        vol = prod(dims)
-        if unequal(vol, demand.numel, facts):
-            return BOT_DEMAND
-        return demand
-    if len(open_indices) == 1:
-        idx = open_indices[0]
-        target_slot = demand.slots[idx]
-        if target_slot.kind not in (SlotKind.TOP, SlotKind.AT_LEAST):
-            return demand
-        others = tuple(s.dim for i, s in enumerate(demand.slots) if i != idx and s.dim is not None)
-        known_prod = prod(others)
-        if can_be(known_prod, 0, facts):
-            return demand
-        quot = exact_div(demand.numel, known_prod)
-        if quot is None:
-            return demand
-        tightened = meet_slot(target_slot, exact_slot(quot, facts), facts)
-        if tightened.kind is SlotKind.BOT:
-            return BOT_DEMAND
-        new_slots = list(demand.slots)
-        new_slots[idx] = tightened
-        return ShapeDemand(PatternKind.FIXED, tuple(new_slots), demand.numel, demand.min_rank)
-    return demand
+    slots = list(demand.slots)
+    rank = len(slots)
+    for _ in range(rank + 2):
+        changed = False
+        for idx in range(rank):
+            others = _exact_products(slots, idx)
+            if not others:
+                continue
+            target = slots[idx]
+            for known_prod in others:
+                if can_be(known_prod, 0, facts):
+                    continue
+                for vol_target in demand.numels:
+                    quot = exact_div(vol_target, known_prod)
+                    if quot is None:
+                        continue
+                    tightened = meet_slot(target, exact_slot(quot, facts), facts)
+                    if tightened.bot:
+                        return BOT_DEMAND
+                    if tightened != target:
+                        target = tightened
+                        changed = True
+            slots[idx] = target
+        if not changed:
+            break
+    # Check volume consistency when every slot is exact.
+    if all(s.exact for s in slots):
+        exact_lists = [sorted(s.exact, key=_dim_key) for s in slots]
+        combos = 1
+        for dims in exact_lists:
+            combos *= len(dims)
+        choices = (
+            itertools.product(*exact_lists)
+            if combos <= _MAX_EXACT_COMBOS
+            else iter([tuple(dims[0] for dims in exact_lists)])
+        )
+        for choice in choices:
+            vol = prod(choice)
+            for vol_target in demand.numels:
+                if unequal(vol, vol_target, facts):
+                    return BOT_DEMAND
+    return ShapeDemand(
+        PatternKind.FIXED,
+        tuple(slots),
+        min_rank=demand.min_rank,
+        numels=demand.numels,
+        unit_dims=demand.unit_dims,
+    )
 
 
 def meet_demand(a: ShapeDemand, b: ShapeDemand, facts: Facts | None = None) -> ShapeDemand:
@@ -368,21 +731,17 @@ def meet_demand(a: ShapeDemand, b: ShapeDemand, facts: Facts | None = None) -> S
         return BOT_DEMAND
     if a.is_top():
         return b
-    if b.is_top():
+    if b.is_top() or a == b:
         return a
+    if a.kind is PatternKind.ANY_OF or b.kind is PatternKind.ANY_OF:
+        return join_demand(*(meet_demand(x, y, facts) for x in _options(a) for y in _options(b)))
 
     # Meet volume invariants.
-    if a.numel is None:
-        numel = b.numel
-    elif b.numel is None:
-        numel = a.numel
-    elif equal(a.numel, b.numel, facts):
-        numel = _canonical_dim(a.numel, b.numel)
-    elif unequal(a.numel, b.numel, facts):
+    numels = _norm_numels(a.numels | b.numels, facts)
+    if numels is None:
         return BOT_DEMAND
-    else:
-        numel = _canonical_dim(a.numel, b.numel)
 
+    unit_set: set[Dim] = set(a.unit_dims) | set(b.unit_dims)
     min_rank = max(a.min_rank, b.min_rank)
 
     # Meet rank patterns.
@@ -394,7 +753,7 @@ def meet_demand(a: ShapeDemand, b: ShapeDemand, facts: Facts | None = None) -> S
         if len(a.slots) != len(b.slots):
             return BOT_DEMAND
         met = tuple(meet_slot(x, y, facts) for x, y in zip(a.slots, b.slots, strict=True))
-        if any(s.kind is SlotKind.BOT for s in met):
+        if any(s.bot for s in met):
             return BOT_DEMAND
         kind, slots = PatternKind.FIXED, met
     elif a.kind is PatternKind.SUFFIX and b.kind is PatternKind.SUFFIX:
@@ -407,10 +766,13 @@ def meet_demand(a: ShapeDemand, b: ShapeDemand, facts: Facts | None = None) -> S
             s1 = a.slots[i1] if i1 >= 0 else TOP_SLOT
             s2 = b.slots[i2] if i2 >= 0 else TOP_SLOT
             ms = meet_slot(s1, s2, facts)
-            if ms.kind is SlotKind.BOT:
+            if ms.bot:
                 return BOT_DEMAND
             out_slots.append(ms)
-        return suffix_demand(out_slots, numel=numel, min_rank=min_rank)
+        unit_dims = _norm_unit_dims(frozenset(unit_set), facts)
+        if unit_dims is None:
+            return BOT_DEMAND
+        return suffix_demand(out_slots, min_rank=min_rank, facts=facts, numels=numels, unit_dims=unit_dims)
     else:
         fixed, suf = (a, b) if a.kind is PatternKind.FIXED else (b, a)
         r = len(fixed.slots)
@@ -422,23 +784,37 @@ def meet_demand(a: ShapeDemand, b: ShapeDemand, facts: Facts | None = None) -> S
             fi = r - k + j
             if fi >= 0:
                 ms = meet_slot(new_fixed[fi], suf.slots[j], facts)
-                if ms.kind is SlotKind.BOT:
+                if ms.bot:
                     return BOT_DEMAND
                 new_fixed[fi] = ms
-            elif not slot_accepts(suf.slots[j], 1, facts):
-                return BOT_DEMAND
+            else:
+                ms = meet_slot(exact_slot(1, facts), suf.slots[j], facts)
+                if ms.bot:
+                    return BOT_DEMAND
+                unit_set.update(d for d in ms.exact if d != 1)
         kind, slots = PatternKind.FIXED, tuple(new_fixed)
+
+    unit_dims = _norm_unit_dims(frozenset(unit_set), facts)
+    if unit_dims is None:
+        return BOT_DEMAND
 
     if kind is PatternKind.FIXED:
         if len(slots) < min_rank:
             return BOT_DEMAND
-        return _cross_tighten(ShapeDemand(kind, slots, numel, len(slots)), facts)
-    return ShapeDemand(kind, slots, numel, min_rank)
+        return _cross_tighten(
+            ShapeDemand(kind, slots, min_rank=len(slots), numels=numels, unit_dims=unit_dims),
+            facts,
+        )
+    return ShapeDemand(kind, slots, min_rank=min_rank, numels=numels, unit_dims=unit_dims)
 
 
 def demand_accepts(demand: ShapeDemand, shape: Shape, facts: Facts | None = None) -> bool:
     """Return True when `shape` may satisfy `demand` (sound over-approximation)."""
     if demand.is_bot():
+        return False
+    if demand.kind is PatternKind.ANY_OF:
+        return any(demand_accepts(option, shape, facts) for option in demand.options)
+    if any(unequal(u, 1, facts) for u in demand.unit_dims):
         return False
     if run_at(shape) is not None:
         return True
@@ -457,9 +833,9 @@ def demand_accepts(demand: ShapeDemand, shape: Shape, facts: Facts | None = None
             val: Dim = cast(Dim, shape[si]) if si >= 0 else 1
             if not slot_accepts(demand.slots[j], val, facts):
                 return False
-    if demand.numel is not None:
+    if demand.numels:
         vol = prod(cast(tuple[Dim, ...], shape))
-        if unequal(vol, demand.numel, facts):
+        if any(unequal(vol, target, facts) for target in demand.numels):
             return False
     return True
 
@@ -467,6 +843,10 @@ def demand_accepts(demand: ShapeDemand, shape: Shape, facts: Facts | None = None
 def demand_proven(demand: ShapeDemand, shape: Shape, facts: Facts | None = None) -> bool:
     """Return True when `shape` is proven to satisfy `demand`."""
     if demand.is_bot():
+        return False
+    if demand.kind is PatternKind.ANY_OF:
+        return any(demand_proven(option, shape, facts) for option in demand.options)
+    if not all(equal(u, 1, facts) for u in demand.unit_dims):
         return False
     if run_at(shape) is not None:
         return demand.is_top()
@@ -485,46 +865,37 @@ def demand_proven(demand: ShapeDemand, shape: Shape, facts: Facts | None = None)
             val: Dim = cast(Dim, shape[si]) if si >= 0 else 1
             if not slot_proven(demand.slots[j], val, facts):
                 return False
-    if demand.numel is not None:
+    if demand.numels:
         vol = prod(cast(tuple[Dim, ...], shape))
-        if not equal(vol, demand.numel, facts):
+        if not all(equal(vol, target, facts) for target in demand.numels):
             return False
     return True
 
 
 def _operand_refs(step: Step) -> list[tuple[ArgLoc, Ref]]:
-    """Collect every shape-operand `(arg_location, Ref)` in `step.args`."""
+    """Collect every `(arg_location, Ref)` of `step`, given by position or by keyword, in a sequence or not."""
     out: list[tuple[ArgLoc, Ref]] = []
-    start = 1 if step.rule == "reduce_shape" else 0
-    for i in range(start, len(step.args)):
-        arg = step.args[i]
-        if isinstance(arg, Ref):
-            out.append((i, arg))
-        elif isinstance(arg, (list, tuple)) and step.rule in (
-            "concatenate", "stack", "hstack", "vstack", "dstack", "column_stack", "broadcast_arrays"
-        ):
-            for j, item in enumerate(arg):
-                if isinstance(item, Ref):
-                    out.append(((i, j), item))
+    for position, value in enumerate(step.args):
+        _collect_refs((position,), value, out)
+    for name, value in step.kwargs.items():
+        _collect_refs((name,), value, out)
     return out
 
 
-def _shape_at(arg: Any, known: Mapping[str | int, Shape]) -> Shape | None:
-    """Resolve an operand `Ref` or constant shape against `known`, returning None if absent."""
-    if isinstance(arg, Ref):
-        return known.get(arg.to)
-    try:
-        resolved = _resolve(arg, known)
-        return as_shape(resolved)
-    except (KeyError, TypeError, ValueError):
-        return None
+def _collect_refs(path: tuple[int | str, ...], value: Any, out: list[tuple[ArgLoc, Ref]]) -> None:
+    """Append each `Ref` in `value`, which is at `path`, reading lists and tuples as `chains._resolve` does."""
+    if isinstance(value, Ref):
+        out.append((path[0] if len(path) == 1 else path, value))
+    elif type(value) is list or type(value) is tuple:
+        for index, item in enumerate(value):
+            _collect_refs((*path, index), item, out)
 
 
 def _argument(step: Step, name: str, default: Any = None) -> Any:
     """Read a step argument positionally or by keyword."""
     if name in step.kwargs:
         return step.kwargs[name]
-    order = _FIELD_ORDER.get(step.rule, ())
+    order = _field_order(step.rule)
     if name in order:
         idx = order.index(name)
         if idx < len(step.args):
@@ -532,19 +903,26 @@ def _argument(step: Step, name: str, default: Any = None) -> Any:
     return default
 
 
-def _has_field(step: Step, name: str) -> bool:
-    """Return True when `step` specifies `name` positionally or by keyword."""
-    if name in step.kwargs:
-        return True
-    order = _FIELD_ORDER.get(step.rule, ())
-    return name in order and order.index(name) < len(step.args)
+@functools.cache
+def _signature(rule: str) -> tuple[tuple[str, ...], str | None, frozenset[str]]:
+    """The parameters of `rule`: those a position fills, in order; the one that takes the rest; and every name."""
+    parameters = inspect.signature(_SHAPE_RULES[rule]).parameters.values()
+    order = tuple(p.name for p in parameters if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    rest = next((p.name for p in parameters if p.kind is inspect.Parameter.VAR_POSITIONAL), None)
+    named = frozenset(p.name for p in parameters if p.kind is not inspect.Parameter.VAR_POSITIONAL)
+    return order, rest, named - {"facts"}
+
+
+def _field_order(rule: str) -> tuple[str, ...]:
+    """The parameters of `rule` a position fills, in order, by name."""
+    return _signature(rule)[0]
 
 
 def _replace_fields(step: Step, *updates: FieldUpdate) -> Step:
     """Return a copy of `step` with `updates` preserving positional/keyword style."""
     args = list(step.args)
     kwargs = dict(step.kwargs)
-    order = _FIELD_ORDER.get(step.rule, ())
+    order = _field_order(step.rule)
     for name, value in updates:
         if name in kwargs:
             kwargs[name] = value
@@ -555,24 +933,9 @@ def _replace_fields(step: Step, *updates: FieldUpdate) -> Step:
     return Step(step.rule, *args, **kwargs)
 
 
-def _moveaxis_perm(rank: int, source: int, destination: int) -> tuple[int, ...]:
-    """Return the permutation tuple produced by `moveaxis(a, source, destination)`."""
-    order = [i for i in range(rank) if i != source]
-    order.insert(destination, source)
-    return tuple(order)
-
-
-def _inverse_perm(perm: tuple[int, ...]) -> tuple[int, ...]:
-    """Return the inverse of permutation `perm`."""
-    inv = [0] * len(perm)
-    for out_i, in_i in enumerate(perm):
-        inv[in_i] = out_i
-    return tuple(inv)
-
-
-def _bcast_or_top(size: Dim, facts: Facts | None) -> SlotDemand:
-    """Return `TOP_SLOT` for sibling size `1`, else `Bcast(size)`."""
-    if isinstance(size, AnyDim) or equal(size, 1, facts):
+def _bcast_or_top(size: Dim, facts: Facts | None, *, assume_ne_one: bool = False) -> SlotDemand:
+    """Return `Bcast(size)` when sibling size is proven not `1` (or assumed so for hints), else `TOP_SLOT`."""
+    if isinstance(size, AnyDim) or (equal(size, 1, facts) if assume_ne_one else not unequal(size, 1, facts)):
         return TOP_SLOT
     return bcast_slot(size, facts)
 
@@ -581,26 +944,28 @@ def _broadcast_invert(
     out_demand: ShapeDemand,
     sibling: Shape | None,
     facts: Facts | None,
+    *,
+    assume_ne_one: bool = False,
 ) -> ShapeDemand:
     """Invert a binary broadcast against a known sibling shape (sound over-approximation)."""
     if sibling is not None and run_at(sibling) is not None:
         return TOP_DEMAND
-    if out_demand.kind is PatternKind.TOP:
-        if sibling is None:
-            return TOP_DEMAND
-        # Seed broadcast compatibility with sibling even when sink demand is TOP.
-        slots = [_bcast_or_top(cast(Dim, d), facts) for d in sibling]
-        return suffix_demand(slots)
     if out_demand.kind is PatternKind.BOT:
         return BOT_DEMAND
+    if out_demand.kind is PatternKind.TOP and sibling is None:
+        return TOP_DEMAND
+    if out_demand.kind is PatternKind.FIXED and not out_demand.slots:
+        return out_demand if not sibling else BOT_DEMAND
     if sibling is None:
-        if out_demand.kind is PatternKind.FIXED:
-            slots = [
-                bcast_slot(s.dim, facts) if s.kind is SlotKind.EXACT and s.dim is not None else s
-                for s in out_demand.slots
-            ]
-            return suffix_demand(slots)
-        return out_demand
+        # An axis of size 1, or none at all, is stretched to what the others ask for.
+        return suffix_demand([
+            functools.reduce(
+                lambda acc, d: meet_slot(acc, bcast_slot(d, facts), facts),
+                sorted(s.exact | s.bcast, key=_dim_key),
+                TOP_SLOT,
+            )
+            for s in out_demand.slots
+        ])
 
     out_slots = out_demand.slots
     r_out = len(out_slots)
@@ -629,15 +994,19 @@ def _broadcast_invert(
         elif t.kind is SlotKind.AT_LEAST:
             if equal(b_dim, 1, facts):
                 req.append(t)
-            elif at_least(b_dim, t.bound, facts):
+            elif at_least(b_dim, t.bound, facts) and (assume_ne_one or unequal(b_dim, 1, facts)):
                 req.append(bcast_slot(b_dim, facts))
             else:
                 req.append(TOP_SLOT)
         else:
-            req.append(_bcast_or_top(b_dim, facts))
+            req.append(_bcast_or_top(b_dim, facts, assume_ne_one=assume_ne_one))
     req.reverse()
+    # Siblings with no axis but of size 1 stretch no axis of the operand, so the volume is its own.
+    volume = out_demand.numel if all(equal(cast(Dim, d), 1, facts) for d in sibling) else None
+    # Only the operand can give more axes than the siblings have.
+    min_rank = out_demand.min_rank if out_demand.min_rank > r_sib else 0
     # A missing leading axis of the target operand acts as 1; collapse satisfied prefixes.
-    return suffix_demand(req)
+    return suffix_demand(req, numel=volume, min_rank=min_rank)
 
 
 def _exact_volume(demand: ShapeDemand) -> Dim | None:
@@ -649,6 +1018,91 @@ def _exact_volume(demand: ShapeDemand) -> Dim | None:
     return None
 
 
+class _Unseen(Enum):
+    """What stands in an `_EdgeCall` for an operand whose shape an adjoint may not read."""
+
+    ASKED = "asked"
+    """The operand the demand is for: its shape is what the repair may change, so it is no fact."""
+
+    UNKNOWN = "unknown"
+    """Another operand whose shape is not proven."""
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class _EdgeCall:
+    """A step as the adjoint of one operand sees it: every argument by name, without that operand's shape.
+
+    Attributes:
+        rule: The rule's name.
+        arguments: The arguments by parameter name, each `Ref` replaced by its
+            proven shape or by an `_Unseen`. A rule that takes its operands one
+            by one holds them as a tuple under that parameter's name.
+        key: The arguments as text, which tells `True` from `1`, for the cache of `_branches`.
+    """
+
+    rule: str
+    arguments: Mapping[str, Any]
+    key: str
+
+    def get(self, name: str, default: Any = None) -> Any:
+        """Return the argument `name`, or `default` where the step leaves it out."""
+        return self.arguments.get(name, default)
+
+    def asks(self, name: str) -> bool:
+        """Return True when the operand asked about is the argument `name`."""
+        return self.arguments.get(name) is _Unseen.ASKED
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _EdgeCall) and (self.rule, self.key) == (other.rule, other.key)
+
+    def __hash__(self) -> int:
+        return hash((self.rule, self.key))
+
+
+def _edge_call(step: Step, loc: ArgLoc, known: Mapping[str | int, Shape]) -> _EdgeCall | None:
+    """Bind `step` for the operand at `loc`, or return None where its arguments do not fit the rule."""
+    asked = loc if isinstance(loc, tuple) else (loc,)
+
+    def fill(path: tuple[int | str, ...], value: Any) -> Any:
+        if isinstance(value, Ref):
+            return _Unseen.ASKED if path == asked else known.get(value.to, _Unseen.UNKNOWN)
+        if type(value) is list:
+            return [fill((*path, i), item) for i, item in enumerate(value)]
+        if type(value) is tuple:
+            return tuple(fill((*path, i), item) for i, item in enumerate(value))
+        return value
+
+    order, rest, named = _signature(step.rule)
+    given = [fill((i,), value) for i, value in enumerate(step.args)]
+    arguments: dict[str, Any] = dict(zip(order, given, strict=False))
+    if rest is not None:
+        arguments[rest] = tuple(given[len(order):])
+    elif len(given) > len(order):
+        return None
+    for name, value in step.kwargs.items():
+        if name in arguments or name not in named:
+            return None
+        arguments[name] = fill((name,), value)
+    return _EdgeCall(step.rule, arguments, repr(sorted(arguments.items(), key=lambda item: item[0])))
+
+
+def _holds_unknown(value: Any) -> bool:
+    """Return True when `value` is an operand whose shape is not proven, or holds one."""
+    if type(value) is list or type(value) is tuple:
+        return any(_holds_unknown(item) for item in value)
+    return value is _Unseen.UNKNOWN
+
+
+def _as_proven(value: Any) -> Shape | None:
+    """The shape of an operand of an `_EdgeCall`, or None where it is not proven or not a shape."""
+    if isinstance(value, _Unseen) or value is None:
+        return None
+    try:
+        return as_shape(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def backward_demands(
     step: Step,
     out_demand: ShapeDemand,
@@ -656,147 +1110,669 @@ def backward_demands(
     *,
     facts: Facts | None = None,
     self_interfering: bool = False,
+    one_edge: bool = False,
 ) -> list[EdgeDemand]:
-    """Compute sound backward `ShapeDemand`s for every `Ref` operand of `step`."""
-    refs = _operand_refs(step)
-    if not refs:
-        return []
-    if out_demand.is_bot():
-        return [(loc, ref, BOT_DEMAND) for loc, ref in refs]
+    """Compute sound backward `ShapeDemand`s for every `Ref` operand of `step`.
 
-    rule = step.rule
+    The demand on an operand is read from `out_demand`, the step's parameters
+    and the shapes of its other operands, for the library the rules answer
+    for. What `known_shapes` says of the operand itself is not read: that
+    shape is what the repair may change. Another operand whose shape is not
+    known may have any shape. With `self_interfering`, a repair may change
+    more than one operand at once, so none of the others is taken as known.
 
-    # When a blame node feeds multiple operands of this step, avoid holding
-    # co-varying siblings constant so diamond repairs are never wrongly pruned.
-    if self_interfering and rule not in ("transpose", "swapaxes", "moveaxis", "reshape", "ravel", "broadcast_to"):
-        return [(loc, ref, TOP_DEMAND) for loc, ref in refs]
-
-    # 1. Group actions (axis permutations).
-    if rule in ("transpose", "swapaxes", "moveaxis"):
-        loc, ref = refs[0]
-        src_shape = known_shapes.get(ref.to)
-        if out_demand.kind is PatternKind.FIXED:
-            rank = len(out_demand.slots)
-            perm = _step_permutation(step, rank)
-            if perm is not None:
-                inv = _inverse_perm(perm)
-                in_slots = tuple(out_demand.slots[inv[i]] for i in range(rank))
-                return [(loc, ref, fixed_demand(in_slots, numel=out_demand.numel, facts=facts))]
-            return [(loc, ref, fixed_demand([TOP_SLOT] * rank, numel=_exact_volume(out_demand), facts=facts))]
-        if src_shape is not None and run_at(src_shape) is None:
-            return [(loc, ref, ShapeDemand(PatternKind.TOP, (), out_demand.numel, len(src_shape)))]
-        return [(loc, ref, ShapeDemand(PatternKind.TOP, (), out_demand.numel, out_demand.min_rank))]
-
-    # 2. Broadcast monoid.
-    if rule == "broadcast_to":
-        loc, ref = refs[0]
-        target = _argument(step, "target")
-        try:
-            tgt_shape = as_shape(target)
-        except (TypeError, ValueError):
-            return [(loc, ref, TOP_DEMAND)]
-        if run_at(tgt_shape) is not None:
-            return [(loc, ref, TOP_DEMAND)]
-        slots = [bcast_slot(cast(Dim, d), facts) for d in tgt_shape]
-        return [(loc, ref, suffix_demand(slots))]
-
-    if rule in ("broadcast", "where", "clip", "broadcast_arrays"):
-        out_edges: list[EdgeDemand] = []
-        raw_operands = step.args[0] if rule == "broadcast_arrays" else step.args
-        all_shapes = [_shape_at(arg, known_shapes) for arg in raw_operands]
-        for _idx, (loc, ref) in enumerate(refs):
-            pos = loc[1] if isinstance(loc, tuple) else loc
-            sib_shapes = [s for j, s in enumerate(all_shapes) if j != pos and s is not None]
-            if len(sib_shapes) == 1:
-                demand = _broadcast_invert(out_demand, sib_shapes[0], facts)
-            elif sib_shapes and all(run_at(s) is None for s in sib_shapes):
-                merged_sib = _combine_sibling_broadcast(sib_shapes, facts)
-                demand = _broadcast_invert(out_demand, merged_sib, facts)
-            else:
-                demand = _broadcast_invert(out_demand, None, facts)
-            out_edges.append((loc, ref, demand))
-        return out_edges
-
-    # 3. Contractions.
-    if rule == "matmul":
-        return _matmul_backward(step, out_demand, known_shapes, facts)
-    if rule in ("dot", "inner", "vecdot", "tensordot", "outer"):
-        return _product_backward(step, out_demand, known_shapes, facts)
-
-    # 4. Projections and injections.
-    if rule in ("reduce", "reduce_shape", "arg_reduce"):
-        return _reduce_backward(step, out_demand, known_shapes, facts)
-    if rule == "squeeze":
-        return _squeeze_backward(step, out_demand, known_shapes, facts)
-    if rule == "expand_dims":
-        return _expand_dims_backward(step, out_demand, known_shapes, facts)
-    if rule == "index":
-        return [(refs[0][0], refs[0][1], TOP_DEMAND)]
-
-    # 5. Volume-preserving.
-    if rule in ("reshape", "ravel"):
-        loc, ref = refs[0]
-        vol = _exact_volume(out_demand)
-        if vol is None and rule == "reshape":
-            newshape = _argument(step, "newshape")
-            if isinstance(newshape, Sequence) and not isinstance(newshape, (str, bytes)):
-                try:
-                    parsed = as_shape(newshape)
-                    if run_at(parsed) is None and all(d != -1 for d in parsed):
-                        vol = prod(cast(tuple[Dim, ...], parsed))
-                except (TypeError, ValueError):
-                    vol = None
-        return [(loc, ref, numel_demand(vol, facts=facts) if vol is not None else TOP_DEMAND)]
-
-    # 6. Affine / additive axis ops.
-    if rule in ("concatenate", "stack"):
-        return _join_backward(step, out_demand, known_shapes, facts)
-    if rule == "diff":
-        return _diff_backward(step, out_demand, known_shapes, facts)
-    if rule == "pad":
-        return _pad_backward(step, out_demand, known_shapes, facts)
-    if rule == "tile":
-        return _tile_backward(step, out_demand, known_shapes, facts)
-    if rule == "repeat":
-        return _repeat_backward(step, out_demand, known_shapes, facts)
-
-    # 7. Shape-preserving (and unmodeled ops).
-    if rule in ("cumulative", "partition", "argpartition"):
-        return [(refs[0][0], refs[0][1], out_demand)]
-    return [(loc, ref, TOP_DEMAND) for loc, ref in refs]
+    A step may take one producer twice, as `broadcast(x, x)` does. A repair of
+    the producer changes both operands, so neither is known to the other.
+    With `one_edge` the demands are for a repair of one operand alone, on its
+    edge, which leaves the other as it is.
+    """
+    known = {} if self_interfering else known_shapes
+    edges: list[EdgeDemand] = []
+    for loc, ref in _operand_refs(step):
+        others = known if one_edge else {name: shape for name, shape in known.items() if name != ref.to}
+        call = _edge_call(step, loc, others)
+        if call is None:
+            edges.append((loc, ref, TOP_DEMAND))
+            continue
+        solved = [demand for option in _options(out_demand) for demand in _solved_demands(call, option, facts)]
+        fitting = [demand for demand in solved if demand is not None]
+        if solved and not fitting:
+            # The parameters fit no operand: this step is at fault, and says little about its operand.
+            fitting = [_misfit_demand(call, option, facts) for option in _options(out_demand)]
+        edges.append((loc, ref, join_demand(*fitting)))
+    return edges
 
 
-def _step_permutation(step: Step, rank: int) -> tuple[int, ...] | None:
-    """Extract normalized permutation tuple from a transpose/swapaxes/moveaxis step."""
-    if step.rule == "transpose":
-        axes = _argument(step, "axes")
-        if axes is None:
-            return tuple(reversed(range(rank)))
-        norm = normalize_axes(axes, rank)
-        if isinstance(norm, Refused) or len(norm) != rank:
-            return None
-        return norm
-    if step.rule == "swapaxes":
-        a1 = _argument(step, "axis1")
-        a2 = _argument(step, "axis2")
-        if not isinstance(a1, int) or not isinstance(a2, int):
-            return None
-        n1, n2 = _normalize_axis(a1, rank), _normalize_axis(a2, rank)
-        if isinstance(n1, Refused) or isinstance(n2, Refused):
-            return None
-        perm = list(range(rank))
-        perm[n1], perm[n2] = perm[n2], perm[n1]
-        return tuple(perm)
-    if step.rule == "moveaxis":
-        src = _argument(step, "source")
-        dst = _argument(step, "destination")
-        if not isinstance(src, int) or not isinstance(dst, int):
-            return None
-        ns, nd = _normalize_axis(src, rank), _normalize_axis(dst, rank)
-        if isinstance(ns, Refused) or isinstance(nd, Refused):
-            return None
-        return _moveaxis_perm(rank, ns, nd)
+def _solved_demands(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> list[ShapeDemand | None]:
+    """The demands `_operand_demand` gives for one `out_demand`, which may be a volume of any rank.
+
+    A volume alone, as a later `cumulative` with `axis=None` asks for, is a
+    size where the output has one axis. Where the step neither keeps the
+    volume nor fixes the operand's rank, the output of one axis, of none and
+    of more are asked about apart, so that this size is not lost.
+    """
+    found = _operand_demand(call, out_demand, facts)
+    volume = out_demand.numel
+    if (
+        found is None or volume is None or out_demand.kind is not PatternKind.TOP or out_demand.min_rank > 1
+        or all(option.numel is not None or option.kind is PatternKind.FIXED for option in _options(found))
+    ):
+        return [found]
+    by_rank = [fixed_demand((exact_slot(volume, facts),))]
+    if out_demand.min_rank == 0:
+        by_rank.append(fixed_demand((), numel=volume, facts=facts))
+    by_rank.append(ShapeDemand(PatternKind.TOP, (), volume, 2))
+    return [_operand_demand(call, option, facts) for option in by_rank if not option.is_bot()]
+
+
+def _misfit_demand(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand:
+    """The demand of a step whose parameters fit no operand: what holds for any parameters it may be given."""
+    if call.rule not in _PERMUTATIONS:
+        return TOP_DEMAND
+    if out_demand.kind is not PatternKind.FIXED:
+        return ShapeDemand(PatternKind.TOP, (), out_demand.numel, out_demand.min_rank)
+    return fixed_demand((TOP_SLOT,) * len(out_demand.slots), numel=_exact_volume(out_demand), facts=facts)
+
+
+def _operand_demand(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand | None:
+    """Compute the demand on the operand `call` asks about, for one `out_demand` that is no join and not `BOT`.
+
+    None where the step's parameters fit no operand that gives such an output.
+    """
+    rule = call.rule
+    if rule in _AXISWISE:
+        return _axiswise_backward(call, out_demand, facts)
+    broadcast_ops = _broadcast_operands(call)
+    if broadcast_ops is not None:
+        return _broadcast_backward(broadcast_ops, out_demand, facts)
+    if rule == "broadcast_to" and call.asks("shape"):
+        target = _as_proven(call.get("target"))
+        if target is None or run_at(target) is not None:
+            return TOP_DEMAND
+        return suffix_demand([bcast_slot(cast(Dim, d), facts) for d in target])
+    if rule in ("matmul", "dot", "inner", "outer"):
+        for side, other in (("a", "b"), ("b", "a")):
+            if call.asks(side):
+                sibling = _as_proven(call.get(other))
+                if rule == "matmul":
+                    return _matmul_operand_demand(out_demand, sibling, is_left=side == "a", facts=facts)
+                return _product_operand_demand(rule, out_demand, sibling, is_left=side == "a", facts=facts)
+        return TOP_DEMAND
+    if rule in ("reshape", "ravel") and call.asks("shape"):
+        return _reshape_backward(call, out_demand, facts)
+    if rule == "concatenate":
+        return _concatenate_backward(call, out_demand, facts)
+    if rule == "stack":
+        return _stack_backward(call, out_demand, facts)
+    return TOP_DEMAND
+
+
+def _broadcast_backward(
+    operands: Sequence[Any],
+    out_demand: ShapeDemand,
+    facts: Facts | None,
+    *,
+    assume_ne_one: bool = False,
+) -> ShapeDemand:
+    """Sound backward demand for one operand of a broadcast, given all of them."""
+    if not any(operand is _Unseen.ASKED for operand in operands):
+        return TOP_DEMAND
+    siblings = [_as_proven(operand) for operand in operands if operand is not _Unseen.ASKED]
+    proven = [s for s in siblings if s is not None and run_at(s) is None]
+    if not siblings or len(proven) < len(siblings):
+        # An operand that may have any shape may stretch every axis, and add axes.
+        return _broadcast_invert(out_demand, None, facts, assume_ne_one=assume_ne_one)
+    return _broadcast_invert(
+        out_demand, _combine_sibling_broadcast(proven, facts), facts, assume_ne_one=assume_ne_one
+    )
+
+
+def _broadcast_operands(call: _EdgeCall) -> Sequence[Any] | None:
+    """Return the broadcast operand list for broadcast rules, or None for other rules."""
+    if call.rule in ("broadcast", "broadcast_arrays"):
+        return cast(Sequence[Any], call.get("shapes"))
+    if call.rule == "where":
+        return [call.get(name) for name in ("condition", "x", "y")]
+    if call.rule == "clip":
+        bounds = [call.get(name) for name in ("a_min", "a_max")]
+        return [call.get("a"), *(b for b in bounds if b is not None)]
     return None
+
+
+def _broadcast_target_hint(
+    step: Step,
+    loc: ArgLoc,
+    out_demand: ShapeDemand,
+    known_shapes: Mapping[str | int, Shape],
+    *,
+    facts: Facts | None = None,
+) -> ShapeDemand | None:
+    """Optimistic sibling-matching hint for `EdgeEdit` target proposals only (not Galois-sound for pruning).
+
+    Treats symbolic sibling axes not proven equal to `1` as `Bcast(size)` so
+    edge-adapter target generation aligns with siblings instead of falling back
+    to `TOP_DEMAND` and proposing extra size-1 axes.
+    """
+    call = _edge_call(step, loc, known_shapes)
+    if call is None:
+        return None
+    operands = _broadcast_operands(call)
+    if operands is None:
+        return None
+    options = _options(out_demand)
+    if not options:
+        return BOT_DEMAND
+    return join_demand(*(_broadcast_backward(operands, option, facts, assume_ne_one=True) for option in options))
+
+
+def _reshape_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand:
+    """Sound backward demand for `reshape` and `ravel`: the volume, from the output or from `newshape`."""
+    volume = _exact_volume(out_demand)
+    newshape = call.get("newshape")
+    if volume is None and isinstance(newshape, Sequence) and not isinstance(newshape, (str, bytes)):
+        try:
+            parsed = as_shape(newshape)
+        except (TypeError, ValueError):
+            return TOP_DEMAND
+        if run_at(parsed) is None:
+            volume = prod(cast(tuple[Dim, ...], parsed))
+    return TOP_DEMAND if volume is None else numel_demand(volume, facts=facts)
+
+
+# --- Rules that act axis by axis ------------------------------------------------------
+
+_PERMUTATIONS = frozenset({"transpose", "swapaxes", "moveaxis"})
+_REDUCTIONS = frozenset({"reduce", "reduce_shape", "arg_reduce"})
+_FLATTENING = frozenset({"cumulative", "partition", "argpartition", "repeat"})
+"""Rules that flatten the operand first where `axis` is None."""
+
+_AXISWISE: Mapping[str, frozenset[str]] = {
+    **dict.fromkeys(_PERMUTATIONS | _REDUCTIONS | _FLATTENING, frozenset({"shape"})),
+    "squeeze": frozenset({"shape"}),
+    "expand_dims": frozenset({"shape"}),
+    "pad": frozenset({"shape"}),
+    "tile": frozenset({"shape"}),
+    "diff": frozenset({"shape", "prepend", "append"}),
+}
+"""The rules whose output axes each come from one axis of the operand, and which parameters are operands."""
+
+_MAX_BRANCHES = 32
+"""Maximum number of cases of one answer read by `_branches`."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Branch:
+    """One case of a rule's answer for an operand of one rank and any sizes: how input axes map to output axes.
+
+    *Example:* `diff(x, n=2)` of rank 1 has two: where axis 0 is at least 2,
+    the output is `(axis 0 - 2,)`; where it is at most 1, `(0,)`.
+
+    Attributes:
+        needs: What the case asks of each axis of the operand.
+        out: The output's sizes as formulas in the operand's axes, or None
+            where the rule does not say.
+    """
+
+    needs: tuple[SlotDemand, ...]
+    out: tuple[Dim, ...] | None
+
+
+def _axis_atom(index: int) -> PolyForm:
+    """The size of axis `index` of the operand asked about: a name no caller can write."""
+    return forms.atom(f"<axis {index}>")
+
+
+_AXIS_INDEX: Mapping[str, int] = {f"<axis {i}>": i for i in range(256)}
+"""The index of each axis by the name `_axis_atom` gives it."""
+
+_OTHER = "<other"
+"""How the name of a size of another, unknown operand starts."""
+
+
+@functools.lru_cache(maxsize=4096)
+def _branches(library: Library, call: _EdgeCall, rank: int, other_rank: int) -> tuple[_Branch, ...] | None:
+    """Ask the rule itself how it maps the axes of an operand of `rank` axes, whatever their sizes.
+
+    The operand asked about gets one unknown size for each axis, and so does
+    every operand not proven, with `other_rank` axes. The answer then holds
+    at every size, for `library`, which must be the library the rules answer
+    for. None where the rule does not take the call at any size. A rule that
+    does not answer gives one branch that says nothing.
+    """
+    silent = (_Branch((TOP_SLOT,) * rank, None),)
+    if rank >= len(_AXIS_INDEX):
+        return silent
+    atoms = tuple(_axis_atom(i) for i in range(rank))
+    found = _ask_rule(call, atoms, other_rank, None)
+    if found != silent or not rank:
+        return found
+    # Some rules are in doubt only where an axis is empty: ask for no empty axis, then for each axis empty.
+    filled = Facts()
+    for atom in atoms:
+        filled = filled.at_least(atom, 1)
+    parts = [(at_least_slot(1), range(rank), _ask_rule(call, atoms, other_rank, filled))]
+    if parts[0][2] == silent:
+        return silent
+    for i in range(rank):
+        emptied: tuple[Dim, ...] = (*atoms[:i], 0, *atoms[i + 1:])
+        parts.append((exact_slot(0), range(i, i + 1), _ask_rule(call, emptied, other_rank, None)))
+    return tuple(
+        _Branch(
+            tuple(meet_slot(need, slot) if i in axes else need for i, need in enumerate(branch.needs)), branch.out
+        )
+        for slot, axes, branches in parts for branch in branches or ()
+    )
+
+
+def _ask_rule(
+    call: _EdgeCall, sizes: tuple[Dim, ...], other_rank: int, facts: Facts | None
+) -> tuple[_Branch, ...] | None:
+    """The branches of the rule's answer for an operand of `sizes`: see `_branches`."""
+    rank = len(sizes)
+    silent = (_Branch((TOP_SLOT,) * rank, None),)
+    arguments = dict(call.arguments)
+    for name in _AXISWISE[call.rule]:
+        if arguments.get(name) is _Unseen.ASKED:
+            arguments[name] = sizes
+        elif arguments.get(name) is _Unseen.UNKNOWN:
+            arguments[name] = tuple(forms.atom(f"{_OTHER} {name} {i}>") for i in range(other_rank))
+    try:
+        answer = _SHAPE_RULES[call.rule](**arguments, facts=facts)
+    except (TypeError, ValueError):
+        # The rule does not take an argument of this form.
+        return None
+    if isinstance(answer, Refused):
+        return None
+    if isinstance(answer, Known):
+        return (_Branch((TOP_SLOT,) * rank, answer.value),) if run_at(answer.value) is None else silent
+    cases = answer.cases if isinstance(answer, Unknown) else None
+    if isinstance(cases, (Known, Refused)) or cases is None:
+        return silent
+    return _branches_of(cases, rank) or silent
+
+
+def _branches_of(cases: Cases, rank: int) -> tuple[_Branch, ...]:
+    """The branches of an answer in cases, one for each choice of cases that are no refusal; none past the cap."""
+    places: list[list[Case[Any]] | Dim] = []
+    count = 1
+    for part in cases.parts:
+        if isinstance(part, Split):
+            open_cases = [case for case in part.cases if isinstance(case.then, Known)]
+            count *= len(open_cases)
+            places.append(open_cases)
+        else:
+            places.append(part)
+    if not 0 < count <= _MAX_BRANCHES:
+        return ()
+    found: list[_Branch] = []
+    for chosen in itertools.product(*(place for place in places if isinstance(place, list))):
+        needs = [TOP_SLOT] * rank
+        same: dict[str, int] = {}
+        for case in chosen:
+            _read_condition(case.when, needs, same)
+        left = iter(chosen)
+        sizes: list[Any] = []
+        for place in places:
+            sizes.extend(cast("Known[Any]", next(left).then).value if isinstance(place, list) else (place,))
+        if any(isinstance(size, Run) for size in sizes):
+            return ()
+        out = tuple(_axis_atom(same[_lone_name(size)]) if _lone_name(size) in same else size for size in sizes)
+        if all(slot.kind is not SlotKind.BOT for slot in needs):
+            found.append(_Branch(tuple(needs), out))
+    return tuple(found)
+
+
+def _lone_name(size: Dim) -> str:
+    """The name `size` is, or no name where it is a number or a larger formula."""
+    if isinstance(size, PolyForm) and len(size.terms) == 1:
+        (monomial, coefficient), = size.terms
+        if coefficient == 1 and len(monomial) == 1 and isinstance(monomial[0], str):
+            return monomial[0]
+    return ""
+
+
+def _read_condition(when: Condition, needs: list[SlotDemand], same: dict[str, int]) -> None:
+    """Meet into `needs` what `when` asks of one axis alone, and drop the rest, which only widens the branch.
+
+    An axis that equals a size of an unknown operand is noted in `same`.
+    """
+    if isinstance(when, AllOf):
+        for part in when.parts:
+            _read_condition(part, needs, same)
+        return
+    if not isinstance(when, Compare) or isinstance(when.left, AnyDim) or isinstance(when.right, AnyDim):
+        return
+    if when.op == "==":
+        for one, other in ((when.left, when.right), (when.right, when.left)):
+            if _lone_name(one) in _AXIS_INDEX and _lone_name(other).startswith(_OTHER):
+                same[_lone_name(other)] = _AXIS_INDEX[_lone_name(one)]
+                return
+    term = _axis_term(sub(when.left, when.right))
+    if term is None or term.axis is None or not isinstance(term.scale, int):
+        return
+    slot = TOP_SLOT
+    if when.op == "==":
+        slot = _solve_axis(exact_slot(0), term, None)
+    elif isinstance(term.offset, int) and when.op in (">=", "<="):
+        upward = (when.op == ">=") == (term.scale > 0)
+        bound = -term.offset if term.scale > 0 else term.offset
+        size = abs(term.scale)
+        slot = at_least_slot(-(-bound // size)) if upward else at_most_slot(bound // size)
+    needs[term.axis] = meet_slot(needs[term.axis], slot)
+
+
+@dataclass(frozen=True, slots=True)
+class _AxisTerm:
+    """An output size as `scale * (axis of the operand) + offset`; `axis` is None where it depends on no axis."""
+
+    axis: int | None
+    scale: Dim
+    offset: Dim
+
+
+def _axis_term(size: Dim) -> _AxisTerm | None:
+    """Read `size` as a multiple of one axis of the operand plus a rest, or return None where it is not one."""
+    found = forms.names(size)
+    if any(name.startswith(_OTHER) for name in found) or isinstance(size, AnyDim):
+        return None
+    axes = [name for name in found if name in _AXIS_INDEX]
+    if not axes:
+        return _AxisTerm(None, 0, size)
+    if len(axes) > 1 or not isinstance(size, PolyForm):
+        return None
+    name = axes[0]
+    scale: list[tuple[Any, int]] = []
+    offset: list[tuple[Any, int]] = []
+    for monomial, coefficient in size.terms:
+        rest = tuple(atom for atom in monomial if atom != name)
+        if len(rest) == len(monomial):
+            offset.append((monomial, coefficient))
+        elif len(rest) == len(monomial) - 1:
+            scale.append((rest, coefficient))
+        else:
+            return None
+    term = _AxisTerm(_AXIS_INDEX[name], _sum_of(scale), _sum_of(offset))
+    # The axis may still stand inside a rounded division.
+    return None if name in (*forms.names(term.scale), *forms.names(term.offset)) else term
+
+
+def _sum_of(terms: Sequence[tuple[Any, int]]) -> Dim:
+    """The size `terms`, taken from a size's own terms, add up to."""
+    return normalize(PolyForm(tuple(terms)))
+
+
+def _solve_axis(slot: SlotDemand, term: _AxisTerm, facts: Facts | None) -> SlotDemand:
+    """What an axis of the operand must be so that `slot` accepts `scale * axis + offset`."""
+    scale, offset = term.scale, term.offset
+    if slot.is_top() or slot.bot or (scale == 1 and offset == 0):
+        return slot
+    result = TOP_SLOT
+    if slot.exact:
+        for dim in sorted(slot.exact, key=_dim_key):
+            left = sub(dim, offset)
+            if isinstance(left, AnyDim):
+                continue
+            cur_scale = scale
+            if isinstance(cur_scale, int) and cur_scale < 0:
+                left, cur_scale = sub(0, left), -cur_scale
+            if at_most(left, -1, facts):
+                return BOT_SLOT
+            if can_be(cur_scale, 0, facts):
+                continue
+            quotient = exact_div(left, cur_scale)
+            if quotient is not None:
+                result = meet_slot(result, exact_slot(quotient, facts), facts)
+            elif isinstance(left, int) and isinstance(cur_scale, int):
+                return BOT_SLOT
+    if isinstance(scale, int) and scale > 0 and isinstance(offset, int):
+        if slot.lo > 0:
+            result = meet_slot(result, at_least_slot(-(-(slot.lo - offset) // scale)), facts)
+        if slot.hi is not None:
+            result = meet_slot(result, at_most_slot((slot.hi - offset) // scale), facts)
+    return result
+
+
+def _volume_factor(branch: _Branch) -> Dim | None:
+    """How many times the operand's volume the output's is under one case, or None where the case does not say.
+
+    *Example:* it is 6 for `tile(x, (2, 3))`, and 1 for `squeeze`, which only
+    takes away axes of size 1. `sum` over an axis has none.
+    """
+    if branch.out is None:
+        return None
+    factors: list[Dim] = []
+    used: set[int] = set()
+    for size in branch.out:
+        term = _axis_term(size)
+        if term is None:
+            return None
+        if term.axis is None:
+            factors.append(term.offset)
+        elif term.offset != 0 or term.axis in used:
+            return None
+        else:
+            used.add(term.axis)
+            factors.append(term.scale)
+    if any(slot != exact_slot(1) for i, slot in enumerate(branch.needs) if i not in used):
+        return None
+    return prod(tuple(factors))
+
+
+def _volume_before(volume: Dim | None, branches: Sequence[_Branch], facts: Facts | None) -> Dim | None:
+    """The operand's volume where the output's is `volume`, or None where the cases in `branches` do not fix it."""
+    factors = {_volume_factor(branch) for branch in branches}
+    factor = factors.pop() if len(factors) == 1 else None
+    if volume is None or factor is None or can_be(factor, 0, facts):
+        return None
+    return exact_div(volume, factor)
+
+
+def _branch_demand(branch: _Branch, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand:
+    """The demand on an operand of one rank under one case: what the case needs, and `out_demand` solved for it."""
+    slots = list(branch.needs)
+    if branch.out is None:
+        return fixed_demand(slots, facts=facts)
+    wanted = meet_demand(out_demand, fixed_demand((TOP_SLOT,) * len(branch.out)), facts)
+    if wanted.is_bot():
+        return BOT_DEMAND
+    for slot, size in zip(wanted.slots, branch.out, strict=True):
+        term = _axis_term(size)
+        if term is None:
+            continue
+        if term.axis is None:
+            if not slot_accepts(slot, term.offset, facts):
+                return BOT_DEMAND
+            continue
+        slots[term.axis] = meet_slot(slots[term.axis], _solve_axis(slot, term, facts), facts)
+    return fixed_demand(slots, numel=_volume_before(wanted.numel, (branch,), facts), facts=facts)
+
+
+def _axiswise_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand | None:
+    """Sound backward demand for a rule that maps each axis of its operand on its own.
+
+    The rank of the operand comes from the rank `out_demand` asks for and the
+    axes the parameters name (`_operand_ranks`). For each rank it may be, the
+    rule says how it maps the axes (`_branches`), and `out_demand` is solved
+    for them (`_branch_demand`). The demand accepts all the ranks and cases
+    that fit; it is None where the rule takes the parameters at none of them.
+    """
+    operands = _AXISWISE[call.rule]
+    if not any(call.asks(name) for name in operands) or any(
+        _holds_unknown(value) for name, value in call.arguments.items() if name not in operands
+    ):
+        return TOP_DEMAND
+    library = LIBRARY.get()
+    rule = call.rule
+    out_rank = len(out_demand.slots) if out_demand.kind is PatternKind.FIXED else None
+
+    ask = _branches if _is_plain(call.arguments) else _branches.__wrapped__
+
+    def cases_of(rank: int) -> tuple[_Branch, ...] | None:
+        return ask(library, call, rank, rank if out_rank is None else out_rank)
+
+    def of_rank(rank: int) -> list[ShapeDemand] | None:
+        found = cases_of(rank)
+        return None if found is None else [_branch_demand(branch, out_demand, facts) for branch in found]
+
+    if call.get("axis", _default_axis(rule)) is None and rule in _FLATTENING:
+        # The operand is flattened first, so its volume is what an operand of one axis has as its size.
+        volumes = of_rank(1)
+        if volumes is None:
+            return None
+        flat = [
+            numel_demand(d.slots[0].dim, facts=facts)
+            if d.slots[0].kind is SlotKind.EXACT and d.slots[0].dim is not None else TOP_DEMAND
+            for option in volumes for d in _options(option)
+        ]
+        return join_demand(*flat, *(of_rank(0) or ()))
+    if _takes_every_axis(library, call):
+        return _every_axis_backward(call, out_demand, of_rank, out_rank, facts)
+
+    ranks = _operand_ranks(call, out_rank)
+    if ranks is None:
+        ranked = _unranked_backward(call, out_demand, cases_of, facts)
+        # An operand with no axes may come back with one.
+        scalar = of_rank(0)
+        if ranked is None and scalar is None:
+            return None
+        return join_demand(*(() if ranked is None else (ranked,)), *(scalar or ()))
+    if not call.asks("shape") and of_rank(max(ranks) + 1) is not None:
+        # The rule takes an end of a rank that does not fit the array, so it does not read the ends at all.
+        return TOP_DEMAND
+    solved = [of_rank(rank) for rank in ranks]
+    if all(found is None for found in solved):
+        return None
+    return join_demand(*(demand for found in solved if found is not None for demand in found))
+
+
+def _is_plain(value: Any) -> bool:
+    """Return True when the text of `value` names it in full, as that of a large NumPy array does not."""
+    if isinstance(value, Mapping):
+        return all(_is_plain(item) for item in value.values())
+    if type(value) in (list, tuple, PolyForm):
+        return type(value) is PolyForm or all(_is_plain(item) for item in value)
+    return value is None or type(value) in (bool, int, str, float, AnyDim, _Unseen)
+
+
+@functools.cache
+def _default_axis(rule: str) -> Any:
+    """The default of the parameter `axis` of `rule`; a value that is not None where it has no such parameter."""
+    parameter = inspect.signature(_SHAPE_RULES[rule]).parameters.get("axis")
+    return 0 if parameter is None else parameter.default
+
+
+def _takes_every_axis(library: Library, call: _EdgeCall) -> bool:
+    """Return True when a reduction or `squeeze` acts on every axis of its operand, whatever its rank.
+
+    It does for `axis=None`, and in some libraries for `axis=()`: the rule
+    says which, for an operand of two axes.
+    """
+    if call.rule not in _REDUCTIONS and call.rule != "squeeze":
+        return False
+    axis = call.get("axis")
+    if axis is None:
+        return True
+    if not isinstance(axis, (tuple, list)) or len(axis) > 0:
+        return False
+    untouched = _Branch((TOP_SLOT,) * 2, (_axis_atom(0), _axis_atom(1)))
+    return _branches(library, call, 2, 2) != (untouched,)
+
+
+def _every_axis_backward(
+    call: _EdgeCall,
+    out_demand: ShapeDemand,
+    of_rank: Callable[[int], list[ShapeDemand] | None],
+    out_rank: int | None,
+    facts: Facts | None,
+) -> ShapeDemand | None:
+    """Sound backward demand for a reduction or `squeeze` over every axis, whose operand may have any rank."""
+    if call.rule == "squeeze":
+        # Only axes of size 1 are taken away, so the volume stays and the rank does not grow.
+        volume = _exact_volume(out_demand)
+        widest = ShapeDemand(PatternKind.TOP, (), None, out_demand.min_rank)
+        return widest if volume is None else numel_demand(volume, min_rank=out_demand.min_rank, facts=facts)
+    if out_rank is None:
+        return TOP_DEMAND
+    if out_rank == 0 and any(not branch.out for branch in _branches(LIBRARY.get(), call, 2, 2) or ()):
+        return TOP_DEMAND
+    # A result with axes has them from `keepdims`, one for each axis of the operand.
+    solved = [of_rank(rank) for rank in (out_rank, 0)]
+    if all(found is None for found in solved):
+        return None
+    return join_demand(*(demand for found in solved for demand in found or ()))
+
+
+def _operand_ranks(call: _EdgeCall, out_rank: int | None) -> tuple[int, ...] | None:
+    """Every rank the operand may have for an output of `out_rank` axes, likeliest first, or None where any.
+
+    A rule adds or takes away at most the axes its parameters name. An operand
+    with no axes is always asked about: some libraries read it as one with one.
+    """
+    rule = call.rule
+    if out_rank is None:
+        return None
+    if rule == "tile":
+        return tuple(range(out_rank, -1, -1))
+    if not call.asks("shape"):
+        # An end of `diff`: an array of as many axes, or one element.
+        return (out_rank, 0)
+    shift = 0
+    if rule in _REDUCTIONS or rule in ("squeeze", "expand_dims"):
+        axis = call.get("axis")
+        shift = len(axis) if isinstance(axis, (tuple, list)) else 1
+    likely = max(0, out_rank - shift if rule == "expand_dims" else out_rank + shift)
+    ranks = (likely, *range(out_rank + shift, max(out_rank - shift, 0) - 1, -1), 0)
+    return tuple(dict.fromkeys(ranks))
+
+
+_MAX_NAMED_RANK = 32
+"""Maximum rank at which `_unranked_backward` asks a rule for its map."""
+
+
+def _named_rank(call: _EdgeCall) -> int:
+    """The least rank of an operand that has every axis the parameters of `call` name, and at least 1."""
+    named = 1
+    for name in ("axis", "axes", "axis1", "axis2", "source", "destination"):
+        value = call.get(name)
+        for axis in value if isinstance(value, (tuple, list)) else (value,):
+            if isinstance(axis, int):
+                named = max(named, axis + 1, -axis)
+    for name in ("reps", "pad_width", "prepend", "append"):
+        value = call.get(name)
+        if isinstance(value, (tuple, list)):
+            named = max(named, len(value))
+    return min(named, _MAX_NAMED_RANK)
+
+
+def _unranked_backward(
+    call: _EdgeCall,
+    out_demand: ShapeDemand,
+    cases_of: Callable[[int], tuple[_Branch, ...] | None],
+    facts: Facts | None,
+) -> ShapeDemand | None:
+    """Sound backward demand on an operand with axes, where `out_demand` leaves the rank of the output open.
+
+    A rule leaves alone every axis its parameters do not name. So its maps for
+    the ranks up to the last axis named, and for two more, show what it does
+    at every rank: whether the output is the operand, by how much it changes
+    the volume, and how many axes it takes away. None where the rule takes the
+    parameters at no such rank.
+    """
+    if not call.asks("shape"):
+        return TOP_DEMAND
+    maps = [(rank, branch) for rank in range(1, _named_rank(call) + 3) for branch in cases_of(rank) or ()]
+    if not maps:
+        return None
+    if all(branch.out == tuple(_axis_atom(i) for i in range(rank)) for rank, branch in maps):
+        return out_demand
+    least: int | None = None
+    for rank, branch in maps:
+        if branch.out is None:
+            return TOP_DEMAND
+        taken = rank - len(branch.out)
+        least = taken if least is None else min(least, taken)
+    volume = _volume_before(out_demand.numel, [branch for _, branch in maps], facts)
+    return ShapeDemand(PatternKind.TOP, (), volume, max(0, out_demand.min_rank + (least or 0)))
 
 
 def _combine_sibling_broadcast(siblings: Sequence[Shape], facts: Facts | None) -> Shape | None:
@@ -820,29 +1796,6 @@ def _combine_sibling_broadcast(siblings: Sequence[Shape], facts: Facts | None) -
         out.append(chosen)
     out.reverse()
     return tuple(out)
-
-
-def _matmul_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demands for `matmul(a, b)` covering 1-D and batched operands."""
-    if len(step.args) != 2:
-        return [(loc, ref, TOP_DEMAND) for loc, ref in _operand_refs(step)]
-    left_arg, right_arg = step.args[0], step.args[1]
-    left_shape = _shape_at(left_arg, known)
-    right_shape = _shape_at(right_arg, known)
-    out_edges: list[EdgeDemand] = []
-
-    if isinstance(left_arg, Ref):
-        demand = _matmul_operand_demand(out_demand, right_shape, is_left=True, facts=facts)
-        out_edges.append((0, left_arg, demand))
-    if isinstance(right_arg, Ref):
-        demand = _matmul_operand_demand(out_demand, left_shape, is_left=False, facts=facts)
-        out_edges.append((1, right_arg, demand))
-    return out_edges
 
 
 def _matmul_operand_demand(
@@ -903,15 +1856,10 @@ def _matmul_operand_demand(
         return ShapeDemand(PatternKind.TOP, (), None, 1)
 
     # Operand is proven to have rank >= 2.
-    if len(out_slots) >= 2:
-        t_row, t_col = out_slots[-2], out_slots[-1]
-        batch_out = out_slots[:-2]
-    elif is_left:
-        t_row, t_col = out_slots[-1], TOP_SLOT
-        batch_out = ()
-    else:
-        t_row, t_col = TOP_SLOT, out_slots[-1]
-        batch_out = ()
+    # The output's last axis is the right operand's, and the one before it the left operand's.
+    t_col = out_slots[-1]
+    t_row = out_slots[-2] if len(out_slots) >= 2 else TOP_SLOT
+    batch_out = out_slots[:-2]
 
     sib_batch: Shape = sibling[:-2]
     batch_demand = _broadcast_invert(
@@ -926,1238 +1874,198 @@ def _matmul_operand_demand(
     return suffix_demand((*batch_slots, contract_slot, t_col), min_rank=2)
 
 
-def _product_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demands for `dot`, `inner`, `vecdot`, `tensordot`, and `outer`."""
-    rule = step.rule
-    if len(step.args) != 2:
-        return [(loc, ref, TOP_DEMAND) for loc, ref in _operand_refs(step)]
-    left_arg, right_arg = step.args[0], step.args[1]
-    left_shape = _shape_at(left_arg, known)
-    right_shape = _shape_at(right_arg, known)
-    out_edges: list[EdgeDemand] = []
-
-    if rule == "outer":
-        if out_demand.kind is PatternKind.FIXED and len(out_demand.slots) == 2:
-            s0, s1 = out_demand.slots
-            if isinstance(left_arg, Ref):
-                ld = numel_demand(s0.dim, facts=facts) if s0.dim is not None else TOP_DEMAND
-                out_edges.append((0, left_arg, ld))
-            if isinstance(right_arg, Ref):
-                rd = numel_demand(s1.dim, facts=facts) if s1.dim is not None else TOP_DEMAND
-                out_edges.append((1, right_arg, rd))
-            return out_edges
-        return [(loc, ref, TOP_DEMAND) for loc, ref in _operand_refs(step)]
-
-    if rule == "inner":
-        if isinstance(left_arg, Ref):
-            if (
-                right_shape is not None
-                and run_at(right_shape) is None
-                and right_shape
-                and out_demand.kind is PatternKind.FIXED
-                and not demand_accepts(out_demand, right_shape, facts)
-            ):
-                out_edges.append(
-                    (0, left_arg, suffix_demand((exact_slot(cast(Dim, right_shape[-1]), facts),), min_rank=1))
-                )
-            else:
-                out_edges.append((0, left_arg, TOP_DEMAND))
-        if isinstance(right_arg, Ref):
-            if (
-                left_shape is not None
-                and run_at(left_shape) is None
-                and left_shape
-                and out_demand.kind is PatternKind.FIXED
-                and not demand_accepts(out_demand, left_shape, facts)
-            ):
-                out_edges.append(
-                    (1, right_arg, suffix_demand((exact_slot(cast(Dim, left_shape[-1]), facts),), min_rank=1))
-                )
-            else:
-                out_edges.append((1, right_arg, TOP_DEMAND))
-        return out_edges
-
-    if rule == "dot":
-        if isinstance(left_arg, Ref):
-            if (
-                right_shape is not None
-                and run_at(right_shape) is None
-                and right_shape
-                and out_demand.kind is PatternKind.FIXED
-                and not demand_accepts(out_demand, right_shape, facts)
-            ):
-                k_dim = right_shape[-2] if len(right_shape) >= 2 else right_shape[-1]
-                out_edges.append((0, left_arg, suffix_demand((exact_slot(cast(Dim, k_dim), facts),), min_rank=1)))
-            else:
-                out_edges.append((0, left_arg, TOP_DEMAND))
-        if isinstance(right_arg, Ref):
-            if (
-                left_shape is not None
-                and run_at(left_shape) is None
-                and left_shape
-                and out_demand.kind is PatternKind.FIXED
-                and not demand_accepts(out_demand, left_shape, facts)
-            ):
-                k_slot = exact_slot(cast(Dim, left_shape[-1]), facts)
-                if len(out_demand.slots) > len(left_shape) - 1:
-                    out_edges.append((1, right_arg, suffix_demand((k_slot, TOP_SLOT), min_rank=2)))
-                elif len(out_demand.slots) == len(left_shape) - 1:
-                    out_edges.append((1, right_arg, suffix_demand((k_slot,), min_rank=1)))
-                else:
-                    out_edges.append((1, right_arg, TOP_DEMAND))
-            else:
-                out_edges.append((1, right_arg, TOP_DEMAND))
-        return out_edges
-
-    return [(loc, ref, TOP_DEMAND) for loc, ref in _operand_refs(step)]
-
-
-def _reduce_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `reduce`, `reduce_shape`, and `arg_reduce`."""
-    refs = _operand_refs(step)
-    if not refs:
-        return []
-    loc, ref = refs[0]
-    src_shape = known.get(ref.to)
-    axis = _argument(step, "axis")
-    keepdims = bool(_argument(step, "keepdims", False))
-    needs_el = _reduction_needs_elements(step)
-    drop_slot = at_least_slot(1) if needs_el else TOP_SLOT
-
-    if out_demand.kind is PatternKind.FIXED and src_shape is not None and run_at(src_shape) is None:
-        rank = len(src_shape)
-        if axis is None:
-            if keepdims:
-                if len(out_demand.slots) != rank or any(not slot_accepts(s, 1, facts) for s in out_demand.slots):
-                    return [(loc, ref, BOT_DEMAND)]
-            elif len(out_demand.slots) != 0:
-                return [(loc, ref, BOT_DEMAND)]
-            return [(loc, ref, fixed_demand([drop_slot] * rank, facts=facts))]
-        norm = normalize_axes(axis, rank)
-        if isinstance(norm, Refused):
-            return [(loc, ref, TOP_DEMAND)]
-        drop_set = set(norm)
-        if keepdims:
-            if len(out_demand.slots) != rank:
-                return [(loc, ref, BOT_DEMAND)]
-            in_slots: list[SlotDemand] = []
-            for i in range(rank):
-                if i in drop_set:
-                    if not slot_accepts(out_demand.slots[i], 1, facts):
-                        return [(loc, ref, BOT_DEMAND)]
-                    in_slots.append(drop_slot)
-                else:
-                    in_slots.append(out_demand.slots[i])
-            return [(loc, ref, fixed_demand(in_slots, facts=facts))]
-        expected_out = rank - len(drop_set)
-        if len(out_demand.slots) != expected_out:
-            return [(loc, ref, BOT_DEMAND)]
-        in_slots = []
-        oi = 0
-        for i in range(rank):
-            if i in drop_set:
-                in_slots.append(drop_slot)
-            else:
-                in_slots.append(out_demand.slots[oi])
-                oi += 1
-        return [(loc, ref, fixed_demand(in_slots, facts=facts))]
-    return [(loc, ref, TOP_DEMAND)]
-
-
-def _reduction_needs_elements(step: Step) -> bool:
-    """Return True when the reduction step refuses empty reduced axes."""
-    if step.rule == "reduce":
-        return bool(_argument(step, "needs_elements", False))
-    if step.rule == "arg_reduce":
-        return True
-    if step.rule == "reduce_shape" and step.args:
-        return step.args[0] in ("max", "amax", "min", "amin", "argmax", "argmin", "median", "quantile", "percentile")
-    return False
-
-
-def _squeeze_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `squeeze(x, axis)`."""
-    refs = _operand_refs(step)
-    loc, ref = refs[0]
-    src_shape = known.get(ref.to)
-    axis = _argument(step, "axis")
-    if axis is None or out_demand.kind is not PatternKind.FIXED or src_shape is None or run_at(src_shape) is not None:
-        return [(loc, ref, TOP_DEMAND)]
-    rank = len(src_shape)
-    norm = normalize_axes(axis, rank)
-    if isinstance(norm, Refused):
-        return [(loc, ref, TOP_DEMAND)]
-    drop_set = set(norm)
-    if len(out_demand.slots) != rank - len(drop_set):
-        return [(loc, ref, BOT_DEMAND)]
-    in_slots: list[SlotDemand] = []
-    oi = 0
-    for i in range(rank):
-        if i in drop_set:
-            in_slots.append(exact_slot(1, facts))
-        else:
-            in_slots.append(out_demand.slots[oi])
-            oi += 1
-    return [(loc, ref, fixed_demand(in_slots, numel=out_demand.numel, facts=facts))]
-
-
-def _expand_dims_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `expand_dims(x, axis)`."""
-    refs = _operand_refs(step)
-    loc, ref = refs[0]
-    axis = _argument(step, "axis")
-    if out_demand.kind is not PatternKind.FIXED or axis is None:
-        return [(loc, ref, TOP_DEMAND)]
-    out_rank = len(out_demand.slots)
-    norm = normalize_axes(axis, out_rank)
-    if isinstance(norm, Refused):
-        return [(loc, ref, TOP_DEMAND)]
-    ins_set = set(norm)
-    for i in ins_set:
-        if not slot_accepts(out_demand.slots[i], 1, facts):
-            return [(loc, ref, BOT_DEMAND)]
-    in_slots = [out_demand.slots[i] for i in range(out_rank) if i not in ins_set]
-    return [(loc, ref, fixed_demand(in_slots, numel=out_demand.numel, facts=facts))]
-
-
-def _join_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `concatenate` and `stack`."""
-    refs = _operand_refs(step)
-    if not refs or not isinstance(step.args[0], (list, tuple)):
-        return [(loc, ref, TOP_DEMAND) for loc, ref in refs]
-    operands = step.args[0]
-    all_shapes = [_shape_at(op, known) for op in operands]
-    axis = _argument(step, "axis", 0)
-    if axis is None:
-        return [(loc, ref, TOP_DEMAND) for loc, ref in refs]
-    if out_demand.kind is not PatternKind.FIXED:
-        # When out_demand is TOP, still pass off-axis compatibility from known siblings.
-        return _join_sibling_demands(step.rule, axis, refs, all_shapes, facts)
-
-    out_rank = len(out_demand.slots)
-    norm = _normalize_axis(axis, out_rank)
-    if isinstance(norm, Refused):
-        return [(loc, ref, TOP_DEMAND) for loc, ref in refs]
-    if step.rule == "stack":
-        if not slot_accepts(out_demand.slots[norm], len(operands), facts):
-            return [(loc, ref, BOT_DEMAND) for loc, ref in refs]
-        in_slots = [out_demand.slots[i] for i in range(out_rank) if i != norm]
-        demand = fixed_demand(in_slots, facts=facts)
-        return [(loc, ref, demand) for loc, ref in refs]
-
-    # concatenate
-    out_edges: list[EdgeDemand] = []
-    for loc, ref in refs:
-        pos = loc[1] if isinstance(loc, tuple) else loc
-        in_slots = list(out_demand.slots)
-        sib_dims: list[Dim] = []
-        all_sibs_known = True
-        for j, s in enumerate(all_shapes):
-            if j == pos:
-                continue
-            if s is None or run_at(s) is not None or len(s) != out_rank:
-                all_sibs_known = False
-                break
-            sib_dims.append(cast(Dim, s[norm]))
-        if all_sibs_known and in_slots[norm].kind is SlotKind.EXACT and in_slots[norm].dim is not None:
-            rem: Any = in_slots[norm].dim
-            for sd in sib_dims:
-                rem = sub(rem, sd)
-            if isinstance(rem, int) and rem < 0:
-                out_edges.append((loc, ref, BOT_DEMAND))
-                continue
-            if not isinstance(rem, AnyDim):
-                in_slots[norm] = exact_slot(rem, facts) if not (isinstance(rem, int) and rem < 0) else BOT_SLOT
-        else:
-            in_slots[norm] = TOP_SLOT
-        out_edges.append((loc, ref, fixed_demand(in_slots, facts=facts)))
-    return out_edges
-
-
-def _join_sibling_demands(
+def _product_operand_demand(
     rule: str,
-    axis: int,
-    refs: Sequence[tuple[ArgLoc, Ref]],
-    all_shapes: Sequence[Shape | None],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Propagate off-axis sibling demands for a join when `out_demand` is `TOP`."""
-    out_edges: list[EdgeDemand] = []
-    for loc, ref in refs:
-        pos = loc[1] if isinstance(loc, tuple) else loc
-        sib = next((s for j, s in enumerate(all_shapes) if j != pos and s is not None and run_at(s) is None), None)
-        if sib is None:
-            out_edges.append((loc, ref, TOP_DEMAND))
-            continue
-        rank = len(sib)
-        if rule == "stack":
-            slots = [exact_slot(cast(Dim, d), facts) for d in sib]
-            out_edges.append((loc, ref, fixed_demand(slots, facts=facts)))
-        else:
-            norm = _normalize_axis(axis, rank)
-            if isinstance(norm, Refused):
-                out_edges.append((loc, ref, TOP_DEMAND))
-                continue
-            slots = [TOP_SLOT if i == norm else exact_slot(cast(Dim, d), facts) for i, d in enumerate(sib)]
-            out_edges.append((loc, ref, fixed_demand(slots, facts=facts)))
-    return out_edges
-
-
-def _diff_backward(
-    step: Step,
     out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
+    sibling: Shape | None,
+    *,
+    is_left: bool,
     facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `diff(x, n, axis)`."""
-    loc, ref = _operand_refs(step)[0]
-    n = _argument(step, "n", 1)
-    axis = _argument(step, "axis", -1)
-    if out_demand.kind is not PatternKind.FIXED or not isinstance(n, int) or n < 0 or not isinstance(axis, int):
-        return [(loc, ref, TOP_DEMAND)]
-    rank = len(out_demand.slots)
-    norm = _normalize_axis(axis, rank)
-    if isinstance(norm, Refused):
-        return [(loc, ref, TOP_DEMAND)]
-    slots = list(out_demand.slots)
-    slot = slots[norm]
-    if slot.kind is SlotKind.EXACT and slot.dim is not None:
-        if equal(slot.dim, 0, facts):
-            slots[norm] = TOP_SLOT
-        else:
-            slots[norm] = exact_slot(add(slot.dim, n), facts)
+) -> ShapeDemand:
+    """Sound backward demand for one operand of `dot`, `inner` or `outer` given the other's shape."""
+    if out_demand.kind is not PatternKind.FIXED:
+        return TOP_DEMAND
+    if rule == "outer":
+        if len(out_demand.slots) != 2:
+            return TOP_DEMAND
+        slot = out_demand.slots[0 if is_left else 1]
+        if slot.kind is not SlotKind.EXACT or slot.dim is None:
+            return TOP_DEMAND
+        return numel_demand(slot.dim, facts=facts)
+    # An operand with no axes multiplies, and gives the other's shape back.
+    if not sibling or run_at(sibling) is not None or demand_accepts(out_demand, sibling, facts):
+        return TOP_DEMAND
+    if rule == "inner" or not is_left:
+        contracted = exact_slot(cast(Dim, sibling[-1]), facts)
     else:
-        slots[norm] = TOP_SLOT
-    return [(loc, ref, fixed_demand(slots, facts=facts))]
+        contracted = exact_slot(cast(Dim, sibling[-2] if len(sibling) >= 2 else sibling[-1]), facts)
+    if rule == "dot" and not is_left:
+        # The right operand is joined on its last axis but one, or on its only one.
+        if len(out_demand.slots) > len(sibling) - 1:
+            return suffix_demand((contracted, TOP_SLOT), min_rank=2)
+        if len(out_demand.slots) < len(sibling) - 1:
+            return TOP_DEMAND
+    return suffix_demand((contracted,), min_rank=1)
 
 
-def _pad_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `pad(x, pad_width)`."""
-    loc, ref = _operand_refs(step)[0]
-    del known
-    width = _argument(step, "pad_width")
-    if out_demand.kind is not PatternKind.FIXED or width is None:
-        return [(loc, ref, TOP_DEMAND)]
-    rank = len(out_demand.slots)
-    if isinstance(width, int) and width >= 0:
-        pairs = [(width, width)] * rank
-    elif isinstance(width, (tuple, list)) and len(width) == 2 and all(isinstance(w, int) and w >= 0 for w in width):
-        pairs = [(width[0], width[1])] * rank
-    elif isinstance(width, (tuple, list)) and len(width) == rank:
-        pairs = []
-        for item in width:
-            if isinstance(item, int) and item >= 0:
-                pairs.append((item, item))
-            elif (
-                isinstance(item, (tuple, list))
-                and len(item) == 2
-                and all(isinstance(w, int) and w >= 0 for w in item)
+def _drops_empty_vectors(operands: int) -> bool:
+    """Return True when the library's `concatenate` of so many leaves out one of shape `(0,)`, as torch's does.
+
+    It then reads no axis of them, so it takes an axis they do not have.
+    """
+    return isinstance(_SHAPE_RULES["concatenate"]([(0,)] * operands, 1), Known)
+
+
+def _joined_outputs(
+    out_demand: ShapeDemand, siblings: Sequence[ShapeDemand], facts: Facts | None
+) -> list[ShapeDemand]:
+    """What the output of a join must be, of one rank each, given what each of its proven operands asks of it.
+
+    One demand where all of them agree with `out_demand`, or none where the
+    rank stays open. Where they do not agree, no operand asked about fits, and
+    one of them is at fault for another edit to mend: each then stands on its
+    own.
+    """
+    met = functools.reduce(lambda found, sibling: meet_demand(found, sibling, facts), siblings, out_demand)
+    sides = (out_demand, *siblings) if met.is_bot() else (met,)
+    return [side for side in sides if side.kind is PatternKind.FIXED]
+
+
+def _off_axis_demand(shape: Shape, axis: int, inserted: SlotDemand | None, facts: Facts | None) -> ShapeDemand:
+    """What an operand of `shape` asks of the output of a join: its sizes, but any at `axis`.
+
+    With `inserted`, `axis` is a new axis of the output, which that slot is for.
+    """
+    slots = [exact_slot(cast(Dim, d), facts) for d in shape]
+    fixed = _normalize_axis(axis, len(slots) + (inserted is not None))
+    if isinstance(fixed, Refused):
+        return BOT_DEMAND
+    if inserted is None:
+        slots[fixed] = TOP_SLOT
+    else:
+        slots.insert(fixed, inserted)
+    return fixed_demand(slots, facts=facts)
+
+
+def _concatenate_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand | None:
+    """Sound backward demand for one operand of `concatenate`, from the output and the operands proven."""
+    operands = call.get("shapes")
+    axis = call.get("axis", 0)
+    if not isinstance(operands, (list, tuple)) or not any(op is _Unseen.ASKED for op in operands):
+        return TOP_DEMAND
+    siblings = [_as_proven(op) for op in operands if op is not _Unseen.ASKED]
+    proven = [s for s in siblings if s is not None and run_at(s) is None]
+    all_proven = len(proven) == len(siblings)
+    if axis is None:
+        slot = out_demand.slots[0] if out_demand.kind is PatternKind.FIXED and len(out_demand.slots) == 1 else TOP_SLOT
+        if slot.kind is not SlotKind.EXACT or slot.dim is None or not all_proven:
+            return TOP_DEMAND
+        rest = _left_over(slot.dim, [prod(cast(tuple[Dim, ...], s)) for s in proven], facts)
+        if rest.kind is SlotKind.EXACT and rest.dim is not None:
+            return numel_demand(rest.dim, facts=facts)
+        return BOT_DEMAND if rest.kind is SlotKind.BOT else TOP_DEMAND
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        return TOP_DEMAND
+
+    dropped = BOT_DEMAND
+    drops = _drops_empty_vectors(len(operands))
+    if drops:
+        dropped = fixed_demand((exact_slot(0),))
+        if all_proven:
+            left = _SHAPE_RULES["concatenate"]([(0,) if op is _Unseen.ASKED else op for op in operands], axis)
+            if isinstance(left, Refused) or (
+                isinstance(left, Known) and not demand_accepts(out_demand, left.value, facts)
             ):
-                pairs.append((item[0], item[1]))
-            else:
-                return [(loc, ref, TOP_DEMAND)]
-    else:
-        return [(loc, ref, TOP_DEMAND)]
-    slots = list(out_demand.slots)
-    for i, (left_w, right_w) in enumerate(pairs):
-        s = slots[i]
-        if s.kind is SlotKind.EXACT and s.dim is not None:
-            rem = sub(s.dim, left_w + right_w)
-            if isinstance(rem, int) and rem < 0:
-                return [(loc, ref, BOT_DEMAND)]
-            slots[i] = exact_slot(cast(Dim, rem), facts) if not isinstance(rem, AnyDim) else TOP_SLOT
-        else:
-            slots[i] = TOP_SLOT
-    return [(loc, ref, fixed_demand(slots, facts=facts))]
+                dropped = BOT_DEMAND
+    # A sibling that may be left out says nothing about the others.
+    kept = [s for s in proven if not (drops and len(s) == 1 and can_be(cast(Dim, s[0]), 0, facts))]
 
-
-def _tile_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `tile(x, reps)`."""
-    loc, ref = _operand_refs(step)[0]
-    del known
-    reps = _argument(step, "reps")
-    if out_demand.kind is not PatternKind.FIXED or reps is None:
-        return [(loc, ref, TOP_DEMAND)]
-    rep_seq = (reps,) if isinstance(reps, int) else tuple(reps) if isinstance(reps, (tuple, list)) else None
-    if rep_seq is None or any(not isinstance(r, int) or r <= 0 for r in rep_seq):
-        return [(loc, ref, TOP_DEMAND)]
-    if len(rep_seq) > len(out_demand.slots):
-        return [(loc, ref, TOP_DEMAND)]
-    out_slots = out_demand.slots
-    r_out = len(out_slots)
-    r_rep = len(rep_seq)
-    in_slots: list[SlotDemand] = []
-    for i in range(r_out):
-        rep = rep_seq[i - (r_out - r_rep)] if i >= r_out - r_rep else 1
-        s = out_slots[i]
-        if s.kind is SlotKind.EXACT and s.dim is not None:
-            quot = exact_div(s.dim, rep)
-            if quot is not None:
-                in_slots.append(exact_slot(quot, facts))
-            elif isinstance(s.dim, int):
-                in_slots.append(BOT_SLOT)
-            else:
-                in_slots.append(TOP_SLOT)
-        else:
-            in_slots.append(TOP_SLOT)
-    return [(loc, ref, suffix_demand(in_slots))]
-
-
-def _repeat_backward(
-    step: Step,
-    out_demand: ShapeDemand,
-    known: Mapping[str | int, Shape],
-    facts: Facts | None,
-) -> list[EdgeDemand]:
-    """Sound backward demand for `repeat(x, repeats, axis)`."""
-    loc, ref = _operand_refs(step)[0]
-    del known
-    reps = _argument(step, "repeats")
-    axis = _argument(step, "axis")
-    if (
-        out_demand.kind is not PatternKind.FIXED
-        or axis is None
-        or not isinstance(axis, int)
-        or not isinstance(reps, int)
-        or reps <= 0
-    ):
-        return [(loc, ref, TOP_DEMAND)]
-    rank = len(out_demand.slots)
-    norm = _normalize_axis(axis, rank)
-    if isinstance(norm, Refused):
-        return [(loc, ref, TOP_DEMAND)]
-    slots = list(out_demand.slots)
-    s = slots[norm]
-    if s.kind is SlotKind.EXACT and s.dim is not None:
-        quot = exact_div(s.dim, reps)
-        if quot is not None:
-            slots[norm] = exact_slot(quot, facts)
-        elif isinstance(s.dim, int):
-            return [(loc, ref, BOT_DEMAND)]
-        else:
-            slots[norm] = TOP_SLOT
-    else:
-        slots[norm] = TOP_SLOT
-    return [(loc, ref, fixed_demand(slots, facts=facts))]
-
-
-# --- Local algebraic parameter solvers ------------------------------------------------
-
-
-def solve_step_edits(
-    step: Step,
-    out_demand: ShapeDemand,
-    values: Mapping[str | int, Shape],
-    *,
-    facts: Facts | None = None,
-    max_solutions: int = 32,
-) -> list[Step]:
-    """Solve candidate argument edits for `step` directly from input shapes and `out_demand`."""
-    if not step.args:
-        return []
-    rule = step.rule
-    first_shape = _first_operand_shape(step, values)
-    if rule in ("reduce", "reduce_shape", "arg_reduce"):
-        cands = _solve_reduce(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "transpose":
-        cands = _solve_transpose(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "swapaxes":
-        cands = _solve_swapaxes(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "moveaxis":
-        cands = _solve_moveaxis(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "squeeze":
-        cands = _solve_squeeze(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "expand_dims":
-        cands = _solve_expand_dims(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "reshape":
-        cands = _solve_reshape(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "broadcast_to":
-        cands = _solve_broadcast_to(step, out_demand, facts, max_solutions)
-    elif rule == "index":
-        cands = _solve_index(step, first_shape, out_demand, facts, max_solutions)
-    elif rule in ("concatenate", "stack"):
-        cands = _solve_join(step, values, out_demand, facts, max_solutions)
-    elif rule in ("matmul", "dot", "inner"):
-        cands = _solve_exchange(step)
-    elif rule == "tensordot":
-        cands = _solve_tensordot(step, values, out_demand, facts, max_solutions)
-    elif rule == "vecdot":
-        cands = _solve_vecdot(step, values, out_demand, facts, max_solutions)
-    else:
-        return []
-    return _unique_steps(cands)[:max_solutions]
-
-
-def _first_operand_shape(step: Step, values: Mapping[str | int, Shape]) -> Shape | None:
-    """Return the proven shape of `step`'s first array operand, or None."""
-    if not step.args:
-        return None
-    arg = step.args[1] if step.rule == "reduce_shape" and len(step.args) >= 2 else step.args[0]
-    if step.rule in ("concatenate", "stack"):
-        try:
-            listed = _resolve(arg, values)
-        except KeyError:
-            return None
-        if not isinstance(listed, Sequence) or isinstance(listed, (str, bytes)) or not listed:
-            return None
-        arg = listed[0]
-    return _shape_at(arg, values)
-
-
-def _solve_transpose(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `transpose` axes via bipartite matching against `out_demand` (any rank)."""
-    if in_shape is None or run_at(in_shape) is not None:
-        return [_replace_fields(step, ("axes", None))]
-    rank = len(in_shape)
-    edits: list[Step] = [_replace_fields(step, ("axes", None))]
-    if out_demand.kind is PatternKind.FIXED and len(out_demand.slots) == rank:
-        perms = _bipartite_perms(in_shape, out_demand.slots, facts, limit)
-    elif out_demand.kind is PatternKind.SUFFIX and len(out_demand.slots) <= rank:
-        padded = [TOP_SLOT] * (rank - len(out_demand.slots)) + list(out_demand.slots)
-        perms = _bipartite_perms(in_shape, padded, facts, limit)
-    else:
-        perms = _local_perm_neighbors(step, rank, limit)
-    for perm in perms:
-        edits.append(_replace_fields(step, ("axes", perm)))
-    return edits
-
-
-def _bipartite_perms(
-    in_shape: Shape,
-    target_slots: Sequence[SlotDemand],
-    facts: Facts | None,
-    limit: int,
-) -> list[tuple[int, ...]]:
-    """Find permutations `perm` with `in_shape[perm[j]]` accepted by `target_slots[j]`."""
-    rank = len(in_shape)
-    compat: list[list[int]] = []
-    for j in range(rank):
-        proven = [i for i in range(rank) if slot_proven(target_slots[j], in_shape[i], facts)]
-        maybe = [
-            i for i in range(rank)
-            if i not in proven and slot_accepts(target_slots[j], in_shape[i], facts)
-        ]
-        allowed = proven + maybe
-        if not allowed:
-            return []
-        compat.append(allowed)
-    results: list[tuple[int, ...]] = []
-    assignment = [-1] * rank
-    used = [False] * rank
-    # Order positions by proven match count then Minimum Remaining Values (MRV).
-    order = [
-        j for _, _, j in sorted(
-            (
-                0 if any(slot_proven(target_slots[j], in_shape[i], facts) for i in range(rank)) else 1,
-                len(compat[j]),
-                j,
-            )
-            for j in range(rank)
-        )
-    ]
-    _mrv_match(0, order, compat, used, assignment, results, limit)
-    return results
-
-
-def _mrv_match(
-    depth: int,
-    order: Sequence[int],
-    compat: Sequence[Sequence[int]],
-    used: list[bool],
-    assignment: list[int],
-    out: list[tuple[int, ...]],
-    limit: int,
-) -> None:
-    """MRV backtracking for perfect bipartite matchings."""
-    if len(out) >= limit:
-        return
-    if depth == len(order):
-        out.append(tuple(assignment))
-        return
-    pos = order[depth]
-    for src_idx in compat[pos]:
-        if used[src_idx]:
+    outputs = _joined_outputs(out_demand, [_off_axis_demand(s, axis, None, facts) for s in kept], facts)
+    if not outputs:
+        return TOP_DEMAND
+    found: list[ShapeDemand] = []
+    for output in outputs:
+        fixed = _normalize_axis(axis, len(output.slots))
+        if isinstance(fixed, Refused):
             continue
-        used[src_idx] = True
-        assignment[pos] = src_idx
-        _mrv_match(depth + 1, order, compat, used, assignment, out, limit)
-        used[src_idx] = False
-        assignment[pos] = -1
-        if len(out) >= limit:
-            return
+        slots = list(output.slots)
+        ranked = [s for s in proven if len(s) == len(slots)]
+        total = slots[fixed].dim if slots[fixed].kind is SlotKind.EXACT else None
+        slots[fixed] = TOP_SLOT
+        if total is not None and all_proven and all(s in ranked for s in kept):
+            slots[fixed] = _left_over(total, [cast(Dim, s[fixed]) for s in ranked], facts)
+        found.append(fixed_demand(slots, facts=facts))
+    # Where no operand has such an axis, only one that is left out fits.
+    return None if not found and dropped.is_bot() else join_demand(*found, dropped)
 
 
-def _local_perm_neighbors(step: Step, rank: int, limit: int) -> list[tuple[int, ...]]:
-    """Return identity, reverse, swaps, and single moves around a step's written axes."""
-    written = _argument(step, "axes")
-    if isinstance(written, Sequence) and not isinstance(written, (str, bytes)):
-        try:
-            base_list = [int(a) % rank for a in written]
-            if len(base_list) == rank and sorted(base_list) == list(range(rank)):
-                base = base_list
-            else:
-                base = list(range(rank))
-        except (TypeError, ValueError):
-            base = list(range(rank))
-    else:
-        base = list(range(rank))
-    out: list[tuple[int, ...]] = [tuple(range(rank)), tuple(reversed(range(rank))), tuple(reversed(base))]
-    for i in range(rank):
-        for j in range(i + 1, rank):
-            swapped = list(range(rank))
-            swapped[i], swapped[j] = swapped[j], swapped[i]
-            out.append(tuple(swapped))
-            if len(out) >= limit:
-                return out
-    return out
+def _left_over(total: Dim, taken: Sequence[Dim], facts: Facts | None) -> SlotDemand:
+    """The size left of `total` once the sizes in `taken` are taken away."""
+    rest = total
+    for size in taken:
+        rest = sub(rest, size)
+    if isinstance(rest, AnyDim):
+        return TOP_SLOT
+    return BOT_SLOT if at_most(rest, -1, facts) else exact_slot(rest, facts)
 
 
-def _solve_swapaxes(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `swapaxes` pairs matching `out_demand`, falling back to all pairs."""
-    if in_shape is None or run_at(in_shape) is not None:
-        return []
-    rank = len(in_shape)
-    edits: list[Step] = []
-    for i in range(rank):
-        for j in range(i + 1, rank):
-            swapped = list(in_shape)
-            swapped[i], swapped[j] = swapped[j], swapped[i]
-            if demand_accepts(out_demand, tuple(swapped), facts):
-                edits.append(_replace_fields(step, ("axis1", i), ("axis2", j)))
-                if len(edits) >= limit:
-                    return edits
-    return edits
+def _stack_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | None) -> ShapeDemand | None:
+    """Sound backward demand for one operand of `stack`: the output without its new axis, and a sibling's shape."""
+    operands = call.get("shapes")
+    axis = call.get("axis", 0)
+    if not isinstance(operands, (list, tuple)) or not any(op is _Unseen.ASKED for op in operands):
+        return TOP_DEMAND
+    if not isinstance(axis, int) or isinstance(axis, bool):
+        return TOP_DEMAND
+    count = len(operands)
+    siblings = [s for s in map(_as_proven, operands) if s is not None and run_at(s) is None]
+    outputs = _joined_outputs(
+        out_demand, [_off_axis_demand(s, axis, exact_slot(count), facts) for s in siblings], facts
+    )
+    if not outputs:
+        # The new axis is `count` long, and the others are the operand's.
+        volume = None if out_demand.numel is None else exact_div(out_demand.numel, count)
+        return ShapeDemand(PatternKind.TOP, (), volume, max(0, out_demand.min_rank - 1))
+    found: list[ShapeDemand] = []
+    for output in outputs:
+        fixed = _normalize_axis(axis, len(output.slots))
+        if isinstance(fixed, Refused):
+            continue
+        slots = list(output.slots)
+        # However long the operands are, there must be as many as the output asks for.
+        fits = slot_accepts(slots.pop(fixed), count, facts)
+        volume = None if output.numel is None else exact_div(output.numel, count)
+        found.append(fixed_demand(slots, numel=volume, facts=facts) if fits else BOT_DEMAND)
+    return join_demand(*found) if found else None
 
 
-def _solve_moveaxis(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `moveaxis(src, dst)` pairs matching `out_demand`."""
-    if in_shape is None or run_at(in_shape) is not None:
-        return []
-    rank = len(in_shape)
-    edits: list[Step] = []
-    for src in range(rank):
-        for dst in range(rank):
-            perm = _moveaxis_perm(rank, src, dst)
-            moved = tuple(in_shape[k] for k in perm)
-            if demand_accepts(out_demand, moved, facts):
-                edits.append(_replace_fields(step, ("source", src), ("destination", dst)))
-                if len(edits) >= limit:
-                    return edits
-    return edits
+_STEP_EDIT_REEXPORTS = frozenset({
+    "instantiate_targets",
+    "rearranged_targets",
+    "resized_targets",
+    "solve_step_edits",
+})
 
 
-def _solve_reduce(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `(axis, keepdims)` via DP subsequence alignment for any rank."""
-    if step.rule == "reduce_shape" and len(step.args) < 2:
-        return []
-    keepdims = bool(_argument(step, "keepdims", False))
-    edits: list[Step] = []
-    if step.rule != "arg_reduce":
-        edits.append(_replace_fields(step, ("keepdims", not keepdims)))
-    if in_shape is None or run_at(in_shape) is not None:
-        return edits
-    rank = len(in_shape)
-
-    # Always try toggling keepdims with the existing axis first.
-    if out_demand.kind is PatternKind.FIXED:
-        t_slots = out_demand.slots
-        # keepdims=True solutions (exact rank match: dropped axes must accept 1).
-        if step.rule != "arg_reduce" and len(t_slots) == rank:
-            dropped = [
-                i for i in range(rank)
-                if not slot_accepts(t_slots[i], in_shape[i], facts) and slot_accepts(t_slots[i], 1, facts)
-            ]
-            # Also try dropping any single axis where target accepts 1 (e.g. axis=-1 -> keepdims=True).
-            if dropped:
-                axis_val: Any = dropped[0] if len(dropped) == 1 else tuple(dropped)
-                edits.append(_replace_fields(step, ("axis", axis_val), ("keepdims", True)))
-            for i in range(rank):
-                if slot_accepts(t_slots[i], 1, facts):
-                    kept_ok = all(slot_accepts(t_slots[j], in_shape[j], facts) for j in range(rank) if j != i)
-                    if kept_ok:
-                        edits.append(_replace_fields(step, ("axis", i), ("keepdims", True)))
-        # keepdims=False solutions via DP subsequence alignment (skip degenerate axis=()).
-        for drop_axes in _subsequence_drops(in_shape, t_slots, facts, limit):
-            if not drop_axes:
-                continue
-            axis_val = None if len(drop_axes) == rank else (drop_axes[0] if len(drop_axes) == 1 else drop_axes)
-            edits.append(_replace_fields(step, ("axis", axis_val), ("keepdims", False)))
-            if len(edits) >= limit:
-                return edits
-    elif out_demand.kind is PatternKind.SUFFIX:
-        t_slots = out_demand.slots
-        # For suffix demands (like broadcast upstream), check keepdims=True first.
-        if step.rule != "arg_reduce":
-            cur_axis = _argument(step, "axis")
-            if cur_axis is None:
-                edits.append(_replace_fields(step, ("axis", None), ("keepdims", True)))
-            elif isinstance(cur_axis, int):
-                edits.append(_replace_fields(step, ("axis", cur_axis), ("keepdims", True)))
-            for i in range(rank):
-                edits.append(_replace_fields(step, ("axis", i), ("keepdims", True)))
-        if len(t_slots) <= rank:
-            padded = [TOP_SLOT] * (rank - len(t_slots)) + list(t_slots)
-            for i in range(rank):
-                if step.rule != "arg_reduce" and slot_accepts(padded[i], 1, facts):
-                    edits.append(_replace_fields(step, ("axis", i), ("keepdims", True)))
-            for drop_axes in _subsequence_drops(in_shape, t_slots, facts, limit):
-                if not drop_axes:
-                    continue
-                axis_val = None if len(drop_axes) == rank else (drop_axes[0] if len(drop_axes) == 1 else drop_axes)
-                edits.append(_replace_fields(step, ("axis", axis_val), ("keepdims", False)))
-                if len(edits) >= limit:
-                    return edits
-    else:
-        # Unconstrained demand: try None and each single axis.
-        edits.append(_replace_fields(step, ("axis", None)))
-        for i in range(rank):
-            edits.append(_replace_fields(step, ("axis", i)))
-            if i:
-                edits.append(_replace_fields(step, ("axis", i - rank)))
-    return edits
+if TYPE_CHECKING:
+    from ._step_edits import (
+        instantiate_targets as instantiate_targets,
+    )
+    from ._step_edits import (
+        rearranged_targets as rearranged_targets,
+    )
+    from ._step_edits import (
+        resized_targets as resized_targets,
+    )
+    from ._step_edits import (
+        solve_step_edits as solve_step_edits,
+    )
 
 
-def _subsequence_drops(
-    in_shape: Shape,
-    target_slots: Sequence[SlotDemand],
-    facts: Facts | None,
-    limit: int,
-) -> list[tuple[int, ...]]:
-    """Use DP subsequence alignment to find dropped axes turning `in_shape` into `target_slots`."""
-    n = len(in_shape)
-    m = len(target_slots)
-    if m > n:
-        return []
-    # dp[i][j] = True iff target_slots[j:] can match a subsequence of in_shape[i:].
-    dp = [[False] * (m + 1) for _ in range(n + 1)]
-    dp[n][m] = True
-    for i in range(n - 1, -1, -1):
-        dp[i][m] = True
-        for j in range(m - 1, -1, -1):
-            skip = dp[i + 1][j]
-            take = slot_accepts(target_slots[j], in_shape[i], facts) and dp[i + 1][j + 1]
-            dp[i][j] = skip or take
-    if not dp[0][0]:
-        return []
-    out: list[tuple[int, ...]] = []
-    _collect_subseq_drops(0, 0, in_shape, target_slots, dp, facts, [], out, limit)
-    return out
+def __getattr__(name: str) -> Any:
+    """Re-export step-edit solver entry points without importing `_step_edits` eagerly."""
+    if name in _STEP_EDIT_REEXPORTS:
+        from . import _step_edits
 
-
-def _collect_subseq_drops(
-    i: int,
-    j: int,
-    in_shape: Shape,
-    target_slots: Sequence[SlotDemand],
-    dp: Sequence[Sequence[bool]],
-    facts: Facts | None,
-    dropped: list[int],
-    out: list[tuple[int, ...]],
-    limit: int,
-) -> None:
-    """Reconstruct dropped-axis tuples from the DP reachability table."""
-    if len(out) >= limit:
-        return
-    if j == len(target_slots):
-        out.append(tuple(dropped) + tuple(range(i, len(in_shape))))
-        return
-    if i == len(in_shape):
-        return
-    # Prefer keeping matching axes before dropping them.
-    if slot_accepts(target_slots[j], in_shape[i], facts) and dp[i + 1][j + 1]:
-        _collect_subseq_drops(i + 1, j + 1, in_shape, target_slots, dp, facts, dropped, out, limit)
-    if dp[i + 1][j]:
-        dropped.append(i)
-        _collect_subseq_drops(i + 1, j, in_shape, target_slots, dp, facts, dropped, out, limit)
-        dropped.pop()
-
-
-def _solve_squeeze(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `squeeze` axes using unit-axis subsequence alignment (any rank)."""
-    edits: list[Step] = [_replace_fields(step, ("axis", None))]
-    if in_shape is None or run_at(in_shape) is not None:
-        return edits
-    rank = len(in_shape)
-    unit_axes = [i for i in range(rank) if not isinstance(in_shape[i], Run) and equal(cast(Dim, in_shape[i]), 1, facts)]
-    if out_demand.kind is PatternKind.FIXED:
-        for dropped in _subsequence_drops(in_shape, out_demand.slots, facts, limit):
-            if all(i in unit_axes for i in dropped):
-                axis_val: Any = None if not dropped else (dropped[0] if len(dropped) == 1 else dropped)
-                if axis_val is not None:
-                    edits.append(_replace_fields(step, ("axis", axis_val)))
-    for i in unit_axes:
-        edits.append(_replace_fields(step, ("axis", i)))
-    return edits
-
-
-def _solve_expand_dims(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `expand_dims` insertion axes using subsequence alignment (any rank)."""
-    if in_shape is None or run_at(in_shape) is not None:
-        return []
-    rank = len(in_shape)
-    edits: list[Step] = []
-    if out_demand.kind is PatternKind.FIXED and len(out_demand.slots) > rank:
-        m = len(out_demand.slots)
-        # Align in_shape as a subsequence of out_demand.slots; gaps must accept 1.
-        dp = [[False] * (rank + 1) for _ in range(m + 1)]
-        dp[m][rank] = True
-        for i in range(m - 1, -1, -1):
-            dp[i][rank] = slot_accepts(out_demand.slots[i], 1, facts) and dp[i + 1][rank]
-            for j in range(rank - 1, -1, -1):
-                skip = slot_accepts(out_demand.slots[i], 1, facts) and dp[i + 1][j]
-                take = slot_accepts(out_demand.slots[i], in_shape[j], facts) and dp[i + 1][j + 1]
-                dp[i][j] = skip or take
-        if dp[0][0]:
-            inserted_list: list[tuple[int, ...]] = []
-            _collect_expand_positions(0, 0, in_shape, out_demand.slots, dp, facts, [], inserted_list, limit)
-            for ins in inserted_list:
-                axis_val: Any = ins[0] if len(ins) == 1 else ins
-                edits.append(_replace_fields(step, ("axis", axis_val)))
-    if not edits:
-        new_rank = rank + 1
-        for i in range(-new_rank, new_rank):
-            edits.append(_replace_fields(step, ("axis", i)))
-            if len(edits) >= limit:
-                break
-    return edits
-
-
-def _collect_expand_positions(
-    i: int,
-    j: int,
-    in_shape: Shape,
-    target_slots: Sequence[SlotDemand],
-    dp: Sequence[Sequence[bool]],
-    facts: Facts | None,
-    inserted: list[int],
-    out: list[tuple[int, ...]],
-    limit: int,
-) -> None:
-    """Reconstruct inserted axis tuples for `expand_dims` from the DP table."""
-    if len(out) >= limit:
-        return
-    if j == len(in_shape):
-        rest = tuple(range(i, len(target_slots)))
-        if all(slot_accepts(target_slots[k], 1, facts) for k in rest):
-            out.append(tuple(inserted) + rest)
-        return
-    if i == len(target_slots):
-        return
-    if slot_accepts(target_slots[i], in_shape[j], facts) and dp[i + 1][j + 1]:
-        _collect_expand_positions(i + 1, j + 1, in_shape, target_slots, dp, facts, inserted, out, limit)
-    if slot_accepts(target_slots[i], 1, facts) and dp[i + 1][j]:
-        inserted.append(i)
-        _collect_expand_positions(i + 1, j, in_shape, target_slots, dp, facts, inserted, out, limit)
-        inserted.pop()
-
-
-def _solve_reshape(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `reshape` `newshape` directly from `out_demand` at any DAG depth."""
-    if not _has_field(step, "newshape"):
-        return []
-    edits: list[Step] = []
-
-    # Instantiate concrete target shapes directly from out_demand.
-    for target in instantiate_targets(out_demand, in_shape, facts=facts, limit=limit):
-        edits.append(_replace_fields(step, ("newshape", target)))
-
-    # Also try replacing one open dim with -1 if the demand has an open slot.
-    if out_demand.kind is PatternKind.FIXED:
-        open_idx = [i for i, s in enumerate(out_demand.slots) if s.kind is not SlotKind.EXACT]
-        if len(open_idx) == 1:
-            idx = open_idx[0]
-            spec: list[Any] = [s.dim if s.kind is SlotKind.EXACT else -1 for s in out_demand.slots]
-            if all(d is not None for d in spec):
-                edits.append(_replace_fields(step, ("newshape", tuple(spec))))
-            if in_shape is not None and run_at(in_shape) is None:
-                in_vol = prod(cast(tuple[Dim, ...], in_shape))
-                others = prod(tuple(spec[i] for i in range(len(spec)) if i != idx))
-                quot = exact_div(in_vol, others)
-                if quot is not None:
-                    exact_spec = list(spec)
-                    exact_spec[idx] = quot
-                    edits.append(_replace_fields(step, ("newshape", tuple(exact_spec))))
-
-    # Standard -1 rewrites of the written newshape.
-    newshape = _argument(step, "newshape")
-    if isinstance(newshape, Sequence) and not isinstance(newshape, (str, bytes)):
-        dims = list(newshape)
-        if -1 not in dims and "-1" not in dims:
-            for i in range(len(dims)):
-                changed = list(dims)
-                changed[i] = -1
-                edits.append(_replace_fields(step, ("newshape", tuple(changed))))
-    edits.append(_replace_fields(step, ("newshape", (-1,))))
-    return edits
-
-
-def _solve_broadcast_to(
-    step: Step,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `broadcast_to` target directly from `out_demand` at any DAG depth."""
-    if not _has_field(step, "target"):
-        return []
-    edits: list[Step] = []
-    for target in instantiate_targets(out_demand, None, facts=facts, limit=limit):
-        edits.append(_replace_fields(step, ("target", target)))
-    return edits
-
-
-def _solve_index(
-    step: Step,
-    in_shape: Shape | None,
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve basic `index` key edits: add/remove/move `None` and int <-> unit-slice."""
-    del in_shape, out_demand, facts
-    if not _has_field(step, "key"):
-        return []
-    key = _argument(step, "key")
-    items: list[Any] = list(key) if isinstance(key, tuple) else [key]
-    variants: list[object] = []
-    seen: set[str] = set()
-
-    # Toggle integer indices to length-1 slices to preserve axes.
-    for i, item in enumerate(items):
-        if isinstance(item, int) and not isinstance(item, bool):
-            stop = None if item == -1 else item + 1
-            changed = list(items)
-            changed[i] = slice(item, stop)
-            _append_key(variants, seen, changed[0] if len(changed) == 1 else tuple(changed))
-
-    # Remove each existing None.
-    for i, item in enumerate(items):
-        if item is None:
-            rest = [x for j, x in enumerate(items) if j != i]
-            _append_key(variants, seen, rest[0] if len(rest) == 1 else tuple(rest))
-
-    # Insert a None at every position.
-    for pos in range(len(items) + 1):
-        _append_key(variants, seen, tuple([*items[:pos], None, *items[pos:]]))
-
-    # Move an existing None or strip all Nones.
-    for i, item in enumerate(items):
-        if item is not None:
-            rest = [x for j, x in enumerate(items) if j != i]
-            for pos in range(len(rest) + 1):
-                _append_key(variants, seen, tuple([*rest[:pos], item, None, *rest[pos:]]))
-                _append_key(variants, seen, tuple([*rest[:pos], None, item, *rest[pos:]]))
-    _append_key(variants, seen, tuple(x for x in items if x is not None))
-
-    return [_replace_fields(step, ("key", variant)) for variant in variants[:limit]]
-
-
-def _append_key(out: list[object], seen: set[str], variant: object) -> None:
-    """Append an index key variant unless its repr was already seen."""
-    text = repr(variant)
-    if text not in seen:
-        seen.add(text)
-        out.append(variant)
-
-
-def _solve_join(
-    step: Step,
-    values: Mapping[str | int, Shape],
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `concatenate` and `stack` axis by checking off-axis compatibility."""
-    del out_demand, facts
-    first = _first_operand_shape(step, values)
-    if first is None or run_at(first) is not None:
-        return []
-    rank = len(first) + (1 if step.rule == "stack" else 0)
-    edits: list[Step] = []
-    for axis in range(-rank, rank):
-        edits.append(_replace_fields(step, ("axis", axis)))
-        if len(edits) >= limit:
-            break
-    return edits
-
-
-def _solve_exchange(step: Step) -> list[Step]:
-    """Exchange the two operands of a binary contraction."""
-    if len(step.args) != 2:
-        return []
-    return [Step(step.rule, step.args[1], step.args[0], **dict(step.kwargs))]
-
-
-def _solve_tensordot(
-    step: Step,
-    values: Mapping[str | int, Shape],
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `tensordot` operand exchange or contraction `axes`."""
-    del out_demand
-    edits = _solve_exchange(step)
-    if len(step.args) != 2:
-        return edits
-    a = _shape_at(step.args[0], values)
-    b = _shape_at(step.args[1], values)
-    if a is None or b is None or run_at(a) is not None or run_at(b) is not None:
-        return edits
-    max_n = min(len(a), len(b))
-    for count in range(max_n + 1):
-        edits.append(_replace_fields(step, ("axes", count)))
-        if len(edits) >= limit:
-            return edits
-    for i in range(len(a)):
-        for j in range(len(b)):
-            if equal(cast(Dim, a[i]), cast(Dim, b[j]), facts):
-                edits.append(_replace_fields(step, ("axes", ([i], [j]))))
-                if len(edits) >= limit:
-                    return edits
-    return edits
-
-
-def _solve_vecdot(
-    step: Step,
-    values: Mapping[str | int, Shape],
-    out_demand: ShapeDemand,
-    facts: Facts | None,
-    limit: int,
-) -> list[Step]:
-    """Solve `vecdot` contraction axis."""
-    del out_demand, facts
-    if len(step.args) < 2:
-        return []
-    a = _shape_at(step.args[0], values)
-    b = _shape_at(step.args[1], values)
-    if a is None or b is None or run_at(a) is not None or run_at(b) is not None:
-        return []
-    rank = max(len(a), len(b))
-    edits: list[Step] = []
-    for axis in range(-rank, rank):
-        edits.append(_replace_fields(step, ("axis", axis)))
-        if len(edits) >= limit:
-            break
-    return edits
-
-
-def instantiate_targets(
-    demand: ShapeDemand,
-    source_shape: Shape | None,
-    *,
-    facts: Facts | None = None,
-    limit: int = 16,
-) -> list[Shape]:
-    """Instantiate concrete candidate target shapes satisfying `demand`."""
-    if demand.is_bot() or demand.kind is PatternKind.TOP:
-        if demand.numel is not None:
-            return [(demand.numel,)]
-        return []
-
-    if demand.kind is PatternKind.FIXED:
-        choices: list[list[Dim]] = []
-        for idx, slot in enumerate(demand.slots):
-            opts = _slot_options(slot, source_shape, idx, len(demand.slots), facts)
-            if not opts:
-                return []
-            choices.append(opts)
-        out: list[Shape] = []
-        for combo in itertools.product(*choices):
-            cand = tuple(combo)
-            if demand.numel is not None and unequal(prod(cand), demand.numel, facts):
-                continue
-            if cand not in out:
-                out.append(cand)
-            if len(out) >= limit:
-                break
-        return out
-
-    # SUFFIX demand: align against source_shape if available.
-    k = len(demand.slots)
-    if source_shape is None or run_at(source_shape) is not None:
-        if all(s.kind is SlotKind.EXACT and s.dim is not None for s in demand.slots):
-            return [tuple(s.dim for s in demand.slots if s.dim is not None)]
-        return []
-
-    r = len(source_shape)
-    rank = max(r, k)
-    choices = []
-    for pos in range(rank):
-        si = pos - (rank - r)
-        di = pos - (rank - k)
-        src_d = cast(Dim, source_shape[si]) if si >= 0 else None
-        if di >= 0:
-            slot = demand.slots[di]
-            if slot.kind is SlotKind.EXACT and slot.dim is not None:
-                choices.append([slot.dim])
-            elif slot.kind is SlotKind.BCAST and slot.dim is not None:
-                opts = [slot.dim]
-                if src_d is not None and equal(src_d, 1, facts):
-                    opts = [1, slot.dim]
-                choices.append(opts)
-            elif src_d is not None:
-                choices.append([src_d])
-            else:
-                choices.append([1])
-        else:
-            choices.append([src_d if src_d is not None else 1])
-
-    out = []
-    for combo in itertools.product(*choices):
-        cand = tuple(combo)
-        if cand not in out:
-            out.append(cand)
-        if len(out) >= limit:
-            break
-
-    # Also offer direct permutations of source_shape that satisfy the suffix demand.
-    if r <= 6:
-        for i in range(r):
-            for j in range(i + 1, r):
-                swapped = list(source_shape)
-                swapped[i], swapped[j] = swapped[j], swapped[i]
-                cand_swap = cast(Shape, tuple(swapped))
-                if demand_accepts(demand, cand_swap, facts) and cand_swap not in out:
-                    out.append(cand_swap)
-                    if len(out) >= limit:
-                        return out
-    return out
-
-
-def _slot_options(
-    slot: SlotDemand,
-    source_shape: Shape | None,
-    idx: int,
-    target_rank: int,
-    facts: Facts | None,
-) -> list[Dim]:
-    """Return candidate concrete dimensions for one slot in `FIXED` instantiation."""
-    if slot.kind is SlotKind.EXACT and slot.dim is not None:
-        return [slot.dim]
-    if slot.kind is SlotKind.BCAST and slot.dim is not None:
-        if source_shape is not None and run_at(source_shape) is None and idx < len(source_shape):
-            d = cast(Dim, source_shape[idx])
-            if equal(d, 1, facts):
-                return [1, slot.dim]
-        return [slot.dim, 1]
-    if source_shape is not None and run_at(source_shape) is None:
-        # Try matching position from front or back if rank matches.
-        if len(source_shape) == target_rank:
-            return [cast(Dim, source_shape[idx])]
-        back = target_rank - idx
-        if back <= len(source_shape):
-            return [cast(Dim, source_shape[-back])]
-    return []
-
-
-def _unique_steps(steps: Sequence[Step]) -> list[Step]:
-    """Deduplicate steps preserving first occurrence order."""
-    out: list[Step] = []
-    seen: set[tuple[str, str, str]] = set()
-    for step in steps:
-        key = (step.rule, repr(step.args), repr(sorted(step.kwargs.items())))
-        if key not in seen:
-            seen.add(key)
-            out.append(step)
-    return out
-
-
-_FIELD_ORDER: dict[str, tuple[str, ...]] = {
-    "reduce": ("shape", "axis", "keepdims"),
-    "reduce_shape": ("name", "shape", "axis", "keepdims"),
-    "arg_reduce": ("shape", "axis", "keepdims"),
-    "transpose": ("shape", "axes"),
-    "swapaxes": ("shape", "axis1", "axis2"),
-    "moveaxis": ("shape", "source", "destination"),
-    "squeeze": ("shape", "axis"),
-    "expand_dims": ("shape", "axis"),
-    "reshape": ("shape", "newshape"),
-    "index": ("shape", "key"),
-    "concatenate": ("arrays", "axis"),
-    "stack": ("arrays", "axis"),
-    "broadcast_to": ("shape", "target"),
-    "diff": ("shape", "n", "axis"),
-    "pad": ("shape", "pad_width"),
-    "tile": ("shape", "reps"),
-    "repeat": ("shape", "repeats", "axis"),
-    "tensordot": ("a", "b", "axes"),
-    "vecdot": ("a", "b", "axis"),
-}
+        return getattr(_step_edits, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

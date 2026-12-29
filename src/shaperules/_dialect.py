@@ -21,11 +21,12 @@ from __future__ import annotations
 import functools
 import inspect
 import operator
+import threading
 from collections.abc import Callable, Iterable, Mapping
 from types import MappingProxyType
 from typing import Any, ParamSpec, TypeVar, cast
 
-from . import axes, elementwise, functions, indexing, products, reshaping
+from . import _slices, axes, elementwise, functions, indexing, products, reshaping
 from . import dtypes as _dtypes
 from ._context import ACTIVE, LIBRARY
 from ._gate import gate_of
@@ -36,19 +37,31 @@ from ._libraries.jax import JAX32, JAX64
 from ._libraries.mlx import MLX
 from ._libraries.torch import TORCH
 from ._raises import relabel
-from ._read import is_bool
-from .adapters import Adapter
+from ._read import INTP, default_int_bound, is_bool, is_numpy_scalar, is_scalar_int, outside_int32
 from .adapters import _synthesize_adapter_bound as _synthesize_adapter_bound
 from .adapters import synthesize_adapter as _synthesize_adapter
-from .chains import Precondition
 from .chains import _requires_bound as _requires_bound
 from .chains import requires as _requires
-from .dims import AnyDim, Dim, Run, as_shape, at_least, bounds, fmt, fmt_shape, never_negative
+from .dims import (
+    AnyDim,
+    Dim,
+    Run,
+    Shape,
+    as_shape,
+    at_least,
+    at_most,
+    bounds,
+    equal,
+    fmt,
+    fmt_shape,
+    never_negative,
+    normalize,
+)
 from .facts import Facts
-from .graph import GraphRepair
+from .forms import PolyForm
 from .graph import _repair_graph_bound as _repair_graph_bound
 from .graph import repair_graph as _repair_graph
-from .indexing import Mask
+from .indexing import IntArray, Mask
 from .outcome import Known, Outcome, Refusal, Refused, Unknown, refused
 from .repairs import Repair
 from .repairs import _rule_name as _repaired_rule
@@ -78,6 +91,19 @@ than asking the rule again.
 """
 
 
+_DTYPE_ATTRS = (
+    "DTYPE_INFO",
+    "DTYPES",
+    "NAME_OF_KIND_SIZE",
+    "WEAK_DEFAULT",
+    "canonical",
+    "kind_bits_name",
+    "promote",
+    "promote_all",
+    "promote_weak",
+)
+
+
 class LibraryDtypes:
     """One library's element types under the names `shaperules.dtypes` gives NumPy's, read-only.
 
@@ -89,17 +115,7 @@ class LibraryDtypes:
     the rules read the same tables.
     """
 
-    __slots__ = (
-        "DTYPE_INFO",
-        "DTYPES",
-        "NAME_OF_KIND_SIZE",
-        "WEAK_DEFAULT",
-        "canonical",
-        "kind_bits_name",
-        "promote",
-        "promote_all",
-        "promote_weak",
-    )
+    __slots__ = (*_DTYPE_ATTRS, "_dtypes", "_key")
 
     DTYPE_INFO: Mapping[str, tuple[str, int]]
     DTYPES: tuple[str, ...]
@@ -110,16 +126,40 @@ class LibraryDtypes:
     promote: Callable[[str, str], str | None]
     promote_all: Callable[[Iterable[str]], str | None]
     promote_weak: Callable[[type, str], str | None]
+    _dtypes: Dtypes
+    _key: str | None
 
     def __init__(self, dtypes: Dtypes) -> None:
-        for name in self.__slots__:
+        for name in _DTYPE_ATTRS:
             object.__setattr__(self, name, getattr(dtypes, name))
+        object.__setattr__(self, "_dtypes", dtypes)
+        key = next((name for name, profile in _NAMED_PROFILES.items() if profile.dtypes is dtypes), None)
+        object.__setattr__(self, "_key", key)
 
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError(f"the element types of a library cannot be changed: {name}")
 
     def __delattr__(self, name: str) -> None:
         raise AttributeError(f"the element types of a library cannot be changed: {name}")
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, LibraryDtypes):
+            return NotImplemented
+        return self._dtypes == other._dtypes
+
+    def __hash__(self) -> int:
+        return hash(self._dtypes)
+
+    def __copy__(self) -> LibraryDtypes:
+        return self
+
+    def __deepcopy__(self, memo: object) -> LibraryDtypes:
+        return self
+
+    def __reduce__(self) -> tuple[Callable[[str], LibraryDtypes], tuple[str]]:
+        if self._key is None:
+            raise TypeError("cannot pickle LibraryDtypes for an unnamed library")
+        return (_library_dtypes, (self._key,))
 
     def __repr__(self) -> str:
         return f"<element types: {len(self.DTYPES)}>"
@@ -283,18 +323,18 @@ class Dialect:
         self.max_axes, self.max_size = _limit("max_axes", max_axes), _limit("max_size", max_size)
         limits = {"max_axes": self.max_axes, "max_size": self.max_size}
         self._settings = dict(settings or {}) | {key: value for key, value in limits.items() if value is not None}
+        self._limited: Limited | None = (
+            None if self.max_axes is None and self.max_size is None
+            else functools.partial(_limited, profile, self.max_axes, self.max_size)
+        )
         why_not = dict(why_not or {})
         self.dtypes = LibraryDtypes(profile.dtypes)
         # An object's own attributes come before the class's static methods.
         self.__dict__.update(
             {
-                rule: _dialect_requires(self, profile)
-                if rule == "requires"
-                else _dialect_repair_graph(self, profile)
-                if rule == "repair_graph"
-                else _dialect_synthesize_adapter(self, profile)
-                if rule == "synthesize_adapter"
-                else _answering(rule, _RULE_FUNCTIONS[rule], profile, bugs.get(rule), (self.max_axes, self.max_size))
+                rule: _dialect_bound(self, profile, *_BOUND_RULES[rule])
+                if rule in _BOUND_RULES
+                else _answering(rule, _RULE_FUNCTIONS[rule], profile, bugs.get(rule), self._limited)
                 if rule in kept
                 else _not_held(rule, _RULE_FUNCTIONS[rule], profile, why_not.get(rule))
                 for rule in RULES
@@ -361,6 +401,14 @@ def _relabel(answer: R, profile: Library, rule: str, args: tuple[Any, ...], kwar
             return answer
         # A value with no axes beside matmul or vecdot: the library raises what the product itself raises for it.
         rule = _SCALAR_PRODUCTS[outcome.refusal.kind]
+    elif (
+        isinstance(outcome, Refused)
+        and outcome.refusal.kind == "too-many-axes"
+        and rule in profile.operand_axes
+        and outcome.refusal.raises == "RuntimeError"
+    ):
+        # `_operands_within` already names the `RuntimeError` past `Library.operand_axes`; `raises.py` has no entry.
+        return answer
     return cast(R, _RELABEL(outcome, profile, rule))
 
 
@@ -368,54 +416,28 @@ _SCALAR_PRODUCTS = {"matmul-scalar": "matmul", "vecdot-scalar": "vecdot"}
 """The refusals of `product_dtype` named by the product's own entry in a library's map: a value with no axes."""
 
 
-def _dialect_requires(dialect: Dialect, profile: Library) -> Callable[..., Precondition]:
-    """`requires`, asking each step through `dialect`'s own rules (with its held set, bug guards and limits)."""
-    gate = gate_of(_requires)
+_BOUND_RULES: dict[str, tuple[Callable[..., Any], Callable[..., Any]]] = {
+    "requires": (_requires, _requires_bound),
+    "repair_graph": (_repair_graph, _repair_graph_bound),
+    "synthesize_adapter": (_synthesize_adapter, _synthesize_adapter_bound),
+}
+"""Rules whose `Dialect` wrapper delegates to a dialect-aware bound implementation."""
+
+
+def _dialect_bound(
+    dialect: Dialect, profile: Library, public: Callable[..., R], bound: Callable[..., R]
+) -> Callable[..., R]:
+    """`public`, calling `bound` with `dialect` and `profile` active for the call."""
+    gate = gate_of(public)
     set_library, reset = LIBRARY.set, LIBRARY.reset
 
-    @functools.wraps(_requires)
-    def answer(*args: Any, **kwargs: Any) -> Precondition:
+    @functools.wraps(public)
+    def answer(*args: Any, **kwargs: Any) -> R:
         if gate is not None:
             gate(args, kwargs, profile)
         token = set_library(profile)
         try:
-            return _requires_bound(dialect, *args, **kwargs)
-        finally:
-            reset(token)
-
-    return answer
-
-
-def _dialect_repair_graph(dialect: Dialect, profile: Library) -> Callable[..., tuple[GraphRepair, ...]]:
-    """`repair_graph`, verifying every step through `dialect`'s own rules."""
-    gate = gate_of(_repair_graph)
-    set_library, reset = LIBRARY.set, LIBRARY.reset
-
-    @functools.wraps(_repair_graph)
-    def answer(*args: Any, **kwargs: Any) -> tuple[GraphRepair, ...]:
-        if gate is not None:
-            gate(args, kwargs, profile)
-        token = set_library(profile)
-        try:
-            return _repair_graph_bound(dialect, *args, **kwargs)
-        finally:
-            reset(token)
-
-    return answer
-
-
-def _dialect_synthesize_adapter(dialect: Dialect, profile: Library) -> Callable[..., tuple[Adapter, ...]]:
-    """`synthesize_adapter`, verifying every shape step through `dialect`'s own rules."""
-    gate = gate_of(_synthesize_adapter)
-    set_library, reset = LIBRARY.set, LIBRARY.reset
-
-    @functools.wraps(_synthesize_adapter)
-    def answer(*args: Any, **kwargs: Any) -> tuple[Adapter, ...]:
-        if gate is not None:
-            gate(args, kwargs, profile)
-        token = set_library(profile)
-        try:
-            return _synthesize_adapter_bound(dialect, *args, **kwargs)
+            return bound(dialect, *args, **kwargs)
         finally:
             reset(token)
 
@@ -427,7 +449,7 @@ def _answering(
     rule: Callable[P, R],
     profile: Library,
     bug: Bug | None = None,
-    limits: tuple[int | None, int | None] = (None, None),
+    limited: Limited | None = None,
 ) -> Callable[P, R]:
     """`rule`, answering for `profile`'s library: the library is set for the call alone.
 
@@ -435,12 +457,11 @@ def _answering(
     library no longer set; each rule binds what it needs into them. A call
     `bug` finds answers `Unknown`, with the reason it gives, in place of
     the rule's answer: `bug` is asked after the rule, with the library
-    set, as the rule is (`Bug`). `limits` are the most axes and the
-    largest size a `Known` result may have (`_within`), None for no limit.
+    set, as the rule is (`Bug`). `limited` holds the answer to the limits of
+    the `Dialect` (`_limited`), None for no limit.
     """
     set_library, reset = LIBRARY.set, LIBRARY.reset
-    if limits != (None, None) and name == "repairs":
-        max_axes, max_size = limits
+    if limited is not None and name == "repairs":
 
         @functools.wraps(rule)
         def repaired(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -450,16 +471,10 @@ def _answering(
                 # A repair is a call this `Dialect` proves: its result is held to the limits, as the rule's is,
                 # and its operands to the library's limit on them.
                 asked = _repaired_rule(cast(Any, args[0] if args else kwargs["rule"]))
-                most = profile.operand_axes.get(asked) if max_axes is not None else None
-                facts = kwargs.get("facts")
-                stated = facts if isinstance(facts, Facts) else None
+                facts = {"facts": kwargs.get("facts")}
                 kept = tuple(
                     repair for repair in found
-                    if isinstance(_within(Known(repair.result), asked, max_axes, max_size, stated), Known)
-                    and (
-                        most is None
-                        or _operands_within(asked, Known(repair.result), repair.operands, {}, most, max_axes) is None
-                    )
+                    if isinstance(limited(asked, Known(repair.result), repair.operands, facts), Known)
                 )
             finally:
                 reset(token)
@@ -467,10 +482,7 @@ def _answering(
 
         return repaired
 
-    held = limits != (None, None) and (name in SHAPED or name in SIZED)
-    max_axes, max_size = limits
-    # The library's limit on the axes of an operand of this rule, held with the limit on a result's.
-    most = profile.operand_axes.get(name) if held and max_axes is not None else None
+    held = limited if name in SHAPED or name in SIZED else None
     asked = None if bug is None else _bug_asker(rule, bug)
 
     @functools.wraps(rule)
@@ -482,18 +494,10 @@ def _answering(
                 reason = asked(args, kwargs, got)
                 if reason is not None:
                     return cast(R, Unknown(f"{profile.name} {reason}"))
-            past = None if most is None else _operands_within(name, got, args, kwargs, most, max_axes)
+            if held is not None:
+                got = cast(R, held(name, got, args, kwargs))
         finally:
             reset(token)
-        if held:
-            if isinstance(got, Known):
-                facts = kwargs.get("facts")
-                got = cast(R, _within(got, name, max_axes, max_size, facts if isinstance(facts, Facts) else None))
-                # A result past the limits is refused first, as NumPy makes the result before it iterates.
-                if isinstance(got, Known) and past is not None:
-                    got = cast(R, past)
-            elif past is not None:
-                got = cast(R, past)
         return _relabel(got, profile, name, args, kwargs)
 
     return answer
@@ -543,6 +547,31 @@ _INDEXING_AXES = frozenset({"index", "stack"})
 """The rules for which NumPy raises `IndexError` for too many axes, as indexing does; the rest raise `ValueError`."""
 
 
+Limited = Callable[[str, Any, tuple[Any, ...], dict[str, Any]], Any]
+"""`_limited` for one library and its limits: given a rule's name, its answer and the call, the answer held to them."""
+
+
+def _limited(
+    profile: Library, max_axes: int | None, max_size: int | None,
+    rule: str, answer: Any, args: tuple[Any, ...], kwargs: dict[str, Any],
+) -> Any:
+    """`answer`, or the refusal of a call whose result or operands are past the limits, None for no limit.
+
+    `_walk` in `shaperules.chains` holds each case of an `Unknown` to the
+    limits by this too. Asked with the library set.
+    """
+    if isinstance(answer, Known):
+        facts = kwargs.get("facts")
+        answer = _within(answer, rule, max_axes, max_size, facts if isinstance(facts, Facts) else None)
+        if isinstance(answer, Refused):
+            # A result past the limits is refused first, as NumPy makes the result before it iterates.
+            return answer
+    # The library's limit on the axes of an operand of this rule, held with the limit on a result's.
+    most = None if max_axes is None else profile.operand_axes.get(rule)
+    past = None if most is None else _operands_within(rule, answer, args, kwargs, most, max_axes)
+    return answer if past is None else past
+
+
 def _operands_within(
     rule: str, answer: object, args: tuple[Any, ...], kwargs: dict[str, Any], most: int, max_axes: int | None
 ) -> Refused | None:
@@ -550,13 +579,21 @@ def _operands_within(
 
     NumPy's `dot`, `inner`, `broadcast_shapes` and `broadcast_arrays` take
     32 axes an operand (`Library.operand_axes`), and raise `RuntimeError`
+    past them; `array-api-strict`'s `broadcast_shapes`, `broadcast_arrays`
+    and `vecdot` delegate to `np.broadcast_arrays` and share that limit;
+    torch's `vecdot` takes 64 axes an operand and raises `RuntimeError`
     past them. `dot` and `inner` compare the sizes they sum first, and
     multiply by an operand with no axes, so only a `Known` answer of
-    operands that each have an axis is refused. `broadcast` counts the
-    axes before it compares the sizes, so its `Known`, `Unknown` and
-    `broadcast` refusal are all refused. A run of axes counts as none, and
-    an operand with more axes than `max_axes`, which the library cannot
-    make, is left to the rule. Asked with the library set.
+    operands that each have an axis is refused. `vecdot` under
+    `array-api-strict` checks `axis` and the contracted sizes before
+    calling `np.broadcast_arrays`, so a `Known` answer or a `vecdot-batch`
+    refusal is refused, while other refusals and `Unknown` answers stay;
+    under torch, `vecdot` broadcasts first so `vecdot-batch` stays as it
+    is. `broadcast` counts the axes before it compares the sizes, so its
+    `Known`, `Unknown` and `broadcast` refusal are all refused. A run of
+    axes counts as none, and when `most < max_axes`, an operand with more
+    axes than `max_axes` (which the library cannot make) is left to the
+    rule. Asked with the library set.
     """
     if rule in ("dot", "inner"):
         if not isinstance(answer, Known):
@@ -565,13 +602,22 @@ def _operands_within(
         operands = [as_shape(shape) for shape in written]
         if any(not shape for shape in operands):
             return None
+    elif rule == "vecdot":
+        if not isinstance(answer, Known) and not (
+            isinstance(answer, Refused)
+            and answer.refusal.kind == "vecdot-batch"
+            and not LIBRARY.get().products.vecdot_broadcasts_first
+        ):
+            return None
+        written = [*args[:2], *(kwargs[key] for key in ("a", "b") if key in kwargs)]
+        operands = [as_shape(shape) for shape in written]
     else:
         if isinstance(answer, Refused) and answer.refusal.kind != "broadcast":
             return None
         operands = [as_shape(elementwise._one_axis(shape)) for shape in args]  # type: ignore[arg-type]
     counts = [sum(1 for size in shape if not isinstance(size, Run)) for shape in operands]
     over = next((count for count in counts if count > most), None)
-    if over is None or max_axes is not None and max(counts) > max_axes:
+    if over is None or (max_axes is not None and most < max_axes and max(counts) > max_axes):
         return None
     message = f"{rule}: this function supports up to {most} dimensions an operand, but an operand has {over}"
     return refused("too-many-axes", message, "RuntimeError")
@@ -695,7 +741,7 @@ def _boolean_scalar_key(call: Call, answer: Outcome[Any]) -> str | None:
     # By identity: an item may be a NumPy array, whose == is elementwise.
     if not isinstance(key, tuple) or not any(item is None for item in key):
         return None
-    if not any(type(item) is bool or (type(item) is Mask and item.shape == ()) or is_bool(item) for item in key):
+    if not any(type(item) is bool or (isinstance(item, Mask) and item.shape == ()) or is_bool(item) for item in key):
         return None
     if isinstance(answer, Refused) and answer.refusal.kind in _KEY_REFUSALS:
         # Refused for the key alone, wherever the boolean's axis goes.
@@ -856,8 +902,7 @@ def _int_past_the_default(call: Call, answer: Outcome[Any]) -> str | None:
     name, operands = call["name"], call["operands"]
     if name not in _CACHED or len(operands) != 1 or type(operands[0]) is not int:
         return None
-    dtypes = LIBRARY.get().dtypes
-    bound = 1 << (8 * dtypes.DTYPE_INFO[dtypes.WEAK_DEFAULT[int]][1] - 1)
+    bound = default_int_bound()
     if -bound <= operands[0] < bound:
         return None
     return (f"answers {name} of a Python int outside its default integer by what ran before: "
@@ -893,11 +938,280 @@ def _ufunc_bugs(call: Call, answer: Outcome[Any]) -> str | None:
     return _int_past_the_default(call, answer) or _integer_exponent_with_no_axes(call, answer)
 
 
+def _sequence_axis_count(item: list[Any] | tuple[Any, ...]) -> int | None:
+    """Axes consumed by a list/tuple in a raw key: rank if all leaves are bools, else 1; None if ragged."""
+    shape: list[int] = []
+    level: Any = item
+    while isinstance(level, (list, tuple)):
+        shape.append(len(level))
+        level = level[0] if level else None
+    all_bool = bool(shape) and shape[-1] > 0
+
+    def walk(value: Any, depth: int) -> bool:
+        nonlocal all_bool
+        if depth == len(shape):
+            if not is_bool(value):
+                all_bool = False
+            return True
+        if not isinstance(value, (list, tuple)) or len(value) != shape[depth]:
+            return False
+        return all(walk(one, depth + 1) for one in value)
+
+    if not walk(item, 0):
+        return None
+    return len(shape) if all_bool else 1
+
+
+def _key_axis_count(item: object) -> int | None:
+    """How many operand axes a raw key item consumes: `bool`, `None`, and `...` consume none; `Mask` its rank."""
+    if type(item) is bool or item is None or item is Ellipsis:
+        return 0
+    if isinstance(item, Mask):
+        return len(item.shape)
+    if isinstance(item, (list, tuple)):
+        return _sequence_axis_count(item)
+    return 1
+
+
+def _align_items(items: tuple[Any, ...], operand: Shape) -> list[tuple[Any, Dim | None]] | None:
+    """Pair each item in `items` with the operand axis size it indexes, or None when ambiguous under a `Run`.
+
+    Returns `None` when the key has multiple ellipses, a ragged nested
+    sequence, or consumes more axes than a run-free operand has.
+    """
+    if sum(1 for item in items if item is Ellipsis) > 1:
+        return None
+    counts: list[int] = []
+    for item in items:
+        count = _key_axis_count(item)
+        if count is None:
+            return None
+        counts.append(count)
+    if not any(isinstance(size, Run) for size in operand):
+        walk = _slices.placed(items, len(operand), _raw_count_from(items, counts))
+        if walk is None:
+            return None
+        return [
+            (item, cast(Dim, operand[axis]) if count == 1 and axis < len(operand) else None)
+            for item, axis, count in walk
+        ]
+    aligned: list[tuple[Any, Dim | None]] = []
+    ellipsis_at: int | None = None
+    left = 0
+    for idx, (item, count) in enumerate(zip(items, counts, strict=True)):
+        if item is Ellipsis:
+            ellipsis_at = idx
+            break
+        if left >= 0 and left + count <= len(operand) and not any(
+            isinstance(operand[axis], Run) for axis in range(left, left + count)
+        ):
+            axis_size: Dim | None = cast(Dim, operand[left]) if count == 1 else None
+            left += count
+        else:
+            left = -1
+            axis_size = None
+        aligned.append((item, axis_size))
+    if ellipsis_at is not None:
+        right = len(operand) - 1
+        for idx in range(len(items) - 1, ellipsis_at, -1):
+            item, count = items[idx], counts[idx]
+            if right >= 0 and right - count + 1 >= 0 and not any(
+                isinstance(operand[axis], Run) for axis in range(right - count + 1, right + 1)
+            ):
+                axis_size = cast(Dim, operand[right]) if count == 1 else None
+                right -= count
+            else:
+                right = -1
+                axis_size = None
+            aligned.append((item, axis_size))
+    return aligned
+
+
+def _raw_count_from(items: tuple[Any, ...], counts: list[int]) -> Callable[[Any], int]:
+    """Lookup axis counts by identity for `_slices.placed`."""
+    by_id = {id(item): count for item, count in zip(items, counts, strict=True)}
+    return lambda item: by_id[id(item)]
+
+
+def _align_slices(items: tuple[Any, ...], operand: Shape) -> list[tuple[slice, Dim | None]]:
+    """Pair each `slice` in `items` with the operand axis size it indexes, or None when ambiguous under a `Run`."""
+    aligned = _align_items(items, operand)
+    if aligned is None:
+        return []
+    return [(item, axis_size) for item, axis_size in aligned if type(item) is slice]
+
+
+def _pinned_int(value: object, facts: Facts | None) -> int | None:
+    """An integer value directly, a NumPy integer scalar, or a size pinned to one integer by `facts`."""
+    if type(value) is int:
+        return value
+    if is_scalar_int(value):
+        return int(cast(Any, value))
+    if isinstance(value, PolyForm):
+        d = normalize(value)
+        if isinstance(d, int):
+            return d
+        if facts is not None:
+            low, high = bounds(d, facts)
+            if low is not None and low == high:
+                return low
+    return None
+
+
+def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: bool) -> str | None:
+    """Signed `int64` slice-step overflow bug shared by JAX and torch in `index`.
+
+    With a positive step whose `(stop - start) + step - 1` reaches `2**63`,
+    torch returns `(0,)` or raises `RuntimeError` and JAX raises
+    `RuntimeError` eagerly while `eval_shape` returns `(1,)`. With
+    `negative_intp=True`, JAX also raises `TypeError` eagerly on step
+    `-2**63` even on axes of size 0 or 1 while tracing succeeds.
+    """
+    if isinstance(answer, Refused):
+        return None
+    key = call["key"]
+    items = key if isinstance(key, tuple) else (key,)
+    if not any(type(item) is slice and item.step is not None for item in items):
+        return None
+    facts: Facts | None = call["facts"]
+    operand = as_shape(call["shape"])
+    for item, axis_size in _align_slices(items, operand):
+        step = _pinned_int(item.step, facts)
+        if step is None or step == 0:
+            continue
+        if step < 0:
+            if negative_intp and step == -INTP:
+                return f"fails eagerly on a slice with step {-INTP} while tracing succeeds"
+            continue
+        if step == 1:
+            continue
+        start = None if item.start is None else _pinned_int(item.start, facts)
+        stop = None if item.stop is None else _pinned_int(item.stop, facts)
+        size = None if axis_size is None else _pinned_int(axis_size, facts)
+        start_known = item.start is None or start is not None
+        stop_known = item.stop is None or stop is not None
+        if size is not None and start_known and stop_known:
+            s_start, s_stop, s_step = slice(start, stop, step).indices(size)
+            if s_stop > s_start and (s_stop - s_start) + s_step - 1 >= INTP:
+                return (
+                    f"overflows signed 64-bit arithmetic in slice length for step {step} "
+                    f"over {s_stop - s_start} elements"
+                )
+        elif step >= INTP // 2:
+            if size is not None and size <= 1:
+                continue
+            if axis_size is not None and not isinstance(axis_size, AnyDim) and at_most(axis_size, INTP - step, facts):
+                continue
+            if start_known and stop_known and start is not None and stop is not None:
+                if start >= 0 and stop >= 0 and stop <= start:
+                    continue
+                if start < 0 and stop < 0 and stop <= start:
+                    continue
+            return (
+                f"may overflow signed 64-bit arithmetic in slice length for step {step} "
+                f"on an axis whose size is not proven at most {INTP - step}"
+            )
+    return None
+
+
+def _has_overflowing_sequence_int(value: object, bound: int) -> bool:
+    """Whether a nested list or tuple contains a non-bool Python int outside `[-bound, bound - 1]`."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return not (-bound <= value < bound)
+    if isinstance(value, (list, tuple)):
+        return any(_has_overflowing_sequence_int(item, bound) for item in value)
+    return False
+
+
+def _triggers_jax_gather(item: object) -> bool:
+    """Whether `item` puts JAX indexing on the gather or mask path that adds `axis_size` before int conversion."""
+    if is_bool(item) or isinstance(item, (Mask, list, tuple)):
+        return True
+    return isinstance(item, IntArray) and len(item.shape) > 0
+
+
+def _negative_int_beside_advanced(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's bug in `index`: a negative Python int below `-bound` beside an index array or mask.
+
+    On its gather and boolean-mask paths, JAX adds `axis_size` to a bare
+    negative Python `int` before converting it to the mode's default signed
+    integer (`int32` in `jax32`, `int64` in `jax64`). Thus `v < -bound`
+    succeeds whenever `v + axis_size >= -bound` (for example `(1, 2)` with
+    `(IntArray((1,)), -2**31 - 1)` in 32-bit mode), whereas basic indexing,
+    values with `v + axis_size < -bound`, positive values `>= bound`, and
+    overflowing ints inside a list or tuple still raise `OverflowError`.
+    """
+    if not isinstance(answer, Refused) or answer.refusal.kind != "argument-overflow":
+        return None
+    key = call["key"]
+    if not isinstance(key, tuple) or not any(_triggers_jax_gather(item) for item in key):
+        return None
+    bound = default_int_bound()
+    if any(_has_overflowing_sequence_int(item, bound) for item in key if isinstance(item, (list, tuple))):
+        return None
+    has_neg_overflow = False
+    for item in key:
+        if isinstance(item, int) and not isinstance(item, bool):
+            if item >= bound:
+                return None
+            if item < -bound:
+                has_neg_overflow = True
+    if not has_neg_overflow:
+        return None
+    aligned = _align_items(key, as_shape(call["shape"]))
+    if aligned is None:
+        return None
+    facts: Facts | None = call["facts"]
+    has_none_bool_scalar = any(item is None for item in key) and any(
+        is_bool(item) or (isinstance(item, Mask) and not item.shape) for item in key
+    )
+    for item, axis_size in aligned:
+        if isinstance(item, int) and not isinstance(item, bool) and item < -bound:
+            # With both `None` and a boolean scalar, JAX's axis misplacement can align `-bound - 1`
+            # against an inserted axis of size 1 so `-bound - 1 + 1 == -bound` succeeds even on size 0.
+            if has_none_bool_scalar and item == -bound - 1:
+                continue
+            if axis_size is not None and not isinstance(axis_size, AnyDim):
+                if at_most(axis_size, -bound - item - 1, facts):
+                    return None
+    return (
+        "adds axis size to a negative int beside an index array or mask before converting to the default integer, "
+        f"so a value below {-bound} may succeed instead of raising OverflowError"
+    )
+
+
+def _jax_index_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's `index` bugs: boolean scalar with `None`, negative int beside advanced index, and slice-step overflow."""
+    return (
+        _boolean_scalar_key(call, answer)
+        or _negative_int_beside_advanced(call, answer)
+        or _slice_step_overflow(call, answer, negative_intp=True)
+    )
+
+
+def _jax_tile_intp_neg(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's bug in `tile`: repetition `-2**63` triggers an internal `AssertionError` instead of `MLIRError`.
+
+    In JAX 0.12.1 (both 32-bit and 64-bit modes), `jnp.tile(x, -2**63)` and
+    `jnp.tile(x, (-2**63,))` hit an internal `AssertionError`, whereas
+    `-2**63 + 1` and `-1` raise `MLIRError`.
+    """
+    if not isinstance(answer, Refused) or answer.refusal.kind != "negative-size":
+        return None
+    facts: Facts | None = call["facts"]
+    for raw in functions._leaves(call["reps"])[0]:
+        count = functions._count(raw)
+        if not isinstance(count, AnyDim) and equal(count, -INTP, facts):
+            return f"hits an internal AssertionError in tile for repetition {-INTP} instead of MLIRError"
+    return None
+
+
 JAX_BUGS: dict[str, Bug] = {
-    "index": _boolean_scalar_key,
+    "index": _jax_index_bugs,
     "moveaxis": _repeated_destination,
     "pad": _statistic_of_nothing,
     "repeat": _negative_counts,
+    "tile": _jax_tile_intp_neg,
     "ufunc_dtype": _ufunc_bugs,
     "ufunc_dtypes": _ufunc_bugs,
 }
@@ -921,7 +1235,138 @@ no property test checks against JAX: `broadcast_pair`, `match_pair`,
 `slice_length` and `function_shape`.
 """
 
-TORCH_BUGS: dict[str, Bug] = {}
+def _is_bf16(operand: object, dtypes: Dtypes) -> bool:
+    """Whether `operand` is a `bfloat16` array type or `ZeroD('bfloat16')`."""
+    inner = operand.dtype if isinstance(operand, _dtypes.ZeroD) else operand
+    return dtypes.canonical(inner) == "bfloat16"
+
+
+def _torch_ufunc_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """torch's bug in `power`: `bfloat16 ** 0j` works on one element only.
+
+    torch gives `bcomplex32` for `()` and `(1,)`, and raises
+    `NotImplementedError: "fill_cpu" not implemented for 'BComplex32'`
+    for `(3,)` and `(0,)`. The table asks a Python number at `(1,)` only,
+    so the answer here is `Unknown`.
+    """
+    name, operands = call["name"], call["operands"]
+    if name not in _dtypes._POWER_OPERATOR or len(operands) != 2 or not isinstance(answer, Known):
+        return None
+    dtypes = LIBRARY.get().dtypes
+    a, b = operands
+    if (
+        (_is_bf16(a, dtypes) and isinstance(b, complex) and b == 0)
+        or (isinstance(a, complex) and a == 0 and _is_bf16(b, dtypes))
+    ):
+        return (
+            f"answers {name} of bfloat16 and 0j on one element only, "
+            "and raises NotImplementedError for 0 or 3 elements"
+        )
+    return None
+
+
+_SYMINT_MIN = -(INTP // 2)
+"""The smallest concrete integer stored inline in torch's `SymIntArrayRef` (`-2**62`)."""
+
+
+def _torch_index_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """torch's bug in `index`: signed `int64` slice-step overflow."""
+    return _slice_step_overflow(call, answer, negative_intp=False)
+
+
+def _torch_repeat_stride_overflow(call: Call, answer: Outcome[Any]) -> str | None:
+    """torch's bug in `repeat`: large count on an empty tensor overflows internal stride/numel arithmetic.
+
+    With `axis` given on an empty tensor, torch can raise `RuntimeError`
+    (`Stride calculation overflowed`, `numel: integer multiplication
+    overflow`, or `SymIntArrayRef` heap-allocated `SymInt`) even when the
+    output shape is empty: e.g. `repeat((0, 2), 2**62, axis=0)` overflows
+    `2**62 * 2 >= 2**63`, while `repeat((0, 2), 2**62 - 1, axis=0)` and
+    `repeat((0, 1), 2**63 - 1, axis=0)` succeed. It also overflows on
+    non-zero repeated axes of empty tensors such as
+    `repeat((0, 2), 2**62, axis=1)` and `repeat((2, 3, 0), 2**62 - 1, axis=2)`.
+    """
+    if not isinstance(answer, Known) or call["axis"] is None:
+        return None
+    facts: Facts | None = call["facts"]
+    counts = functions._counts(call["repeats"])
+    if len(counts) != 1:
+        return None
+    count = counts[0]
+    count_int = _pinned_int(count, facts)
+    if count_int is None:
+        if isinstance(count, AnyDim):
+            return None
+        low, high = bounds(count, facts)
+        if low is not None and (low == high or low >= 1):
+            count_int = low
+        else:
+            return None
+    if count_int <= 0:
+        return None
+    operand = as_shape(call["shape"])
+    if not operand:
+        return None
+    has_zero = False
+    has_unbounded = False
+    known_prod = 1
+    for d in operand:
+        if isinstance(d, Run):
+            has_zero = True
+            has_unbounded = True
+            continue
+        size_int = _pinned_int(d, facts)
+        if size_int is not None:
+            if size_int == 0:
+                has_zero = True
+            else:
+                known_prod *= size_int
+        elif isinstance(d, AnyDim):
+            has_zero = True
+            has_unbounded = True
+        else:
+            low, high = bounds(d, facts)
+            if low is None or low == 0:
+                has_zero = True
+            if high is None:
+                has_unbounded = True
+            elif high >= 1:
+                known_prod *= high
+    if has_zero and (count_int * known_prod >= INTP or (has_unbounded and count_int >= INTP // 2)):
+        return "overflows internal stride calculation when repeating an empty axis by a large count"
+    return None
+
+
+def _torch_tile_symint_overflow(call: Call, answer: Outcome[Any]) -> str | None:
+    """torch's bug in `tile`: a repetition below `-2**62` fails `SymIntArrayRef` even on an empty array.
+
+    `torch.tile(torch.empty((0,)), (-2**62,))` returns `(0,)`, while
+    `(-2**62 - 1,)` and `(-2**63,)` raise `RuntimeError` because the
+    non-owning `IntArrayRef` conversion rejects heap-allocated `SymInt`
+    values outside the inline range.
+    """
+    if not isinstance(answer, Known):
+        return None
+    facts: Facts | None = call["facts"]
+    for count in functions._counts(call["reps"]):
+        value = _pinned_int(count, facts)
+        if value is not None:
+            if value < _SYMINT_MIN:
+                return f"refuses a negative repetition below {_SYMINT_MIN} in SymIntArrayRef even on an empty array"
+        elif not isinstance(count, AnyDim):
+            low, high = bounds(count, facts)
+            if (low is not None and low < _SYMINT_MIN) or (high is not None and high < _SYMINT_MIN):
+                return f"refuses a negative repetition below {_SYMINT_MIN} in SymIntArrayRef even on an empty array"
+    return None
+
+
+TORCH_BUGS: dict[str, Bug] = {
+    "index": _torch_index_bugs,
+    "repeat": _torch_repeat_stride_overflow,
+    "tile": _torch_tile_symint_overflow,
+    "ufunc_dtype": _torch_ufunc_bugs,
+    "ufunc_dtypes": _torch_ufunc_bugs,
+}
 """The calls where torch has a bug: they answer `Unknown` under torch."""
 
 TORCH_HELD: frozenset[str] = PLAIN | frozenset({
@@ -1013,8 +1458,45 @@ def _median_of_no_axes(call: Call, answer: Outcome[Any]) -> str | None:
     return "refuses median over no axes, axis=(), of an array with axes"
 
 
+def _broadcast_int32_overflow(call: Call, answer: Outcome[Any]) -> str | None:
+    """MLX's bug in `broadcast_shapes`: an axis size outside signed 32-bit int aborts the process.
+
+    `mx.broadcast_shapes((0,), (2**31,))` terminates with `SIGABRT` in MLX
+    0.32.5; single-operand `(2**31,)` raises `OverflowError`.
+    """
+    facts = call["facts"]
+    token = ACTIVE.set(facts)
+    try:
+        sizes = [
+            size
+            for shape in call["shapes"]
+            for size in as_shape(elementwise._one_axis(shape))  # type: ignore[arg-type]
+            if not isinstance(size, Run)
+        ]
+        if outside_int32(sizes) is not None:
+            return "aborts on broadcast_shapes with a dimension outside signed 32-bit int"
+    finally:
+        ACTIVE.reset(token)
+    return None
+
+
+def _mlx_like_numpy_scalar(call: Call, answer: Outcome[Any]) -> str | None:
+    """MLX's bug in `like`: a bare NumPy integer scalar as `shape` raises `RuntimeError: std::bad_cast`.
+
+    `mx.zeros(2, dtype=mx.float32)` and `mx.zeros((np.int64(2),), ...)`
+    succeed, while `mx.zeros(np.int64(2), ...)` (and `int32`, `int8`,
+    `uint8`, including negative or out-of-range values) raises
+    `RuntimeError: std::bad_cast` before shape checks.
+    """
+    if is_numpy_scalar(call["new_shape"]):
+        return "raises RuntimeError (std::bad_cast) in mx.zeros when shape is a bare NumPy integer scalar"
+    return None
+
+
 MLX_BUGS: dict[str, Bug] = {
+    "broadcast": _broadcast_int32_overflow,
     "concatenate": _lone_operand,
+    "like": _mlx_like_numpy_scalar,
     "pad": _edge_of_nothing,
     "reduce_shape": _median_of_no_axes,
     "vecdot": _ranks_apart,
@@ -1094,6 +1576,30 @@ MEASURED: dict[str, tuple[Library, Mapping[str, Bug], frozenset[str]]] = {
 }
 """Each profile, its bugs and its rules held, by the name the measurement gives the library (`tools/libraries.py`)."""
 
+_NAMED_PROFILES: dict[str, Library] = {
+    "numpy": NUMPY,
+    **{name: profile for name, (profile, _, _) in MEASURED.items()},
+}
+"""Each built-in library profile by the key `LibraryDtypes` pickles under."""
+
+
+def _library_dtypes(key: str) -> LibraryDtypes:
+    """`LibraryDtypes` for a built-in library profile key, as a pickle reads it back."""
+    if key == "jax32":
+        return library("jax").dtypes
+    if key == "jax64":
+        return library("jax", x64=True).dtypes
+    return library(key).dtypes
+
+
+_LIBRARY_LOCK = threading.Lock()
+
+
+def _cached(build: Callable[..., Dialect], *args: Any) -> Dialect:
+    """Look up or build a cached `Dialect` under `_LIBRARY_LOCK`."""
+    with _LIBRARY_LOCK:
+        return build(*args)
+
 
 @functools.cache
 def _numpy_limited(max_axes: int | None, max_size: int | None) -> Dialect:
@@ -1102,7 +1608,7 @@ def _numpy_limited(max_axes: int | None, max_size: int | None) -> Dialect:
 
 def _numpy(*, max_axes: int | None = None, max_size: int | None = None) -> Dialect:
     """NumPy's rules, with the limits a result is held to: none by default."""
-    return _numpy_limited(_limit("max_axes", max_axes), _limit("max_size", max_size))
+    return _cached(_numpy_limited, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
 JAX_NOT_HELD: dict[str, str] = {
@@ -1130,7 +1636,7 @@ def _jax(*, x64: bool = False, max_axes: int | None = None, max_size: int | None
     """JAX's rules: its 32-bit mode, JAX's default, or with `x64=True` its 64-bit mode (`jax_enable_x64`)."""
     if type(x64) is not bool:
         raise TypeError(f"library('jax') takes x64=True or x64=False, not {x64!r}")
-    return _jax_mode(x64, _limit("max_axes", max_axes), _limit("max_size", max_size))
+    return _cached(_jax_mode, x64, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
 @functools.cache
@@ -1140,7 +1646,7 @@ def _torch_limited(max_axes: int | None, max_size: int | None) -> Dialect:
 
 def _torch(*, max_axes: int | None = None, max_size: int | None = None) -> Dialect:
     """torch's rules. torch takes no setting of its own the rules read, only the limits."""
-    return _torch_limited(_limit("max_axes", max_axes), _limit("max_size", max_size))
+    return _cached(_torch_limited, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
 @functools.cache
@@ -1150,7 +1656,7 @@ def _mlx_limited(max_axes: int | None, max_size: int | None) -> Dialect:
 
 def _mlx(*, max_axes: int | None = None, max_size: int | None = None) -> Dialect:
     """MLX's rules, on its CPU device, where it was measured: no setting of its own, only the limits."""
-    return _mlx_limited(_limit("max_axes", max_axes), _limit("max_size", max_size))
+    return _cached(_mlx_limited, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
 @functools.cache
@@ -1167,7 +1673,7 @@ def _array_api_strict_limited(max_axes: int | None, max_size: int | None) -> Dia
 
 def _array_api_strict(*, max_axes: int | None = None, max_size: int | None = None) -> Dialect:
     """array-api-strict's rules, at the standard's version it was measured on, 2025.12: only the limits."""
-    return _array_api_strict_limited(_limit("max_axes", max_axes), _limit("max_size", max_size))
+    return _cached(_array_api_strict_limited, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
 _PROFILES: dict[str, Callable[..., Dialect]] = {

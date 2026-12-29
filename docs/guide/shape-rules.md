@@ -395,7 +395,7 @@ Known(value=())
 
 ```
 
-`np.median` and the four quantile reductions over several axes, or over none, raise `ValueError` in NumPy 2.1 to 2.4 when an axis that stays has size 0, and returns the empty result in NumPy 2.5. The answer is `Unknown`, and the likely reading is the newer one:
+`np.median`, `np.quantile` and `np.percentile` over several axes, or over none, raise `ValueError` in NumPy 2.1 to 2.4 when an axis that stays has size 0, and return the empty result in NumPy 2.5. The answer is `Unknown`, and the likely reading is the newer one:
 
 ```python
 >>> sr.reduce_shape("median", (0, 3), axis=())
@@ -736,7 +736,7 @@ The stacks give each array enough axes and then concatenate it. `vstack` makes `
 
 As `broadcast` does, an `Unknown` names each axis in doubt with a `Doubt` of the array's size and the target's, and gives the result with a `Doubt` at that axis in `partial`. Its likely reading is the target, or the refusal where the array's size fits only as a 1, the two sizes never being equal, or only where a name is 0 or 1, as `n` against 0 does.
 
-A negative size in the target is refused, and a size that may be negative, such as `n - 1`, answers `Unknown`, likely the answer where it is not, as `like` does:
+A negative size in the target is refused, and a size that may be negative, such as `n - 1`, answers `Unknown`, likely the answer where it is not, or refused where it is negative wherever no name is 0 or 1 (such as `1 - n`), as `like` does:
 
 ```python
 >>> sr.broadcast_to((1,), ("n-1",)).reason
@@ -760,7 +760,7 @@ A negative size in the target is refused, and a size that may be negative, such 
 
 ### like
 
-[`like(shape, new_shape=None)`][shaperules.functions.like] is the shape of `np.zeros_like` and the other three: the operand's, or `shape=` when it is given. The element type is the operand's, or `dtype=`. A negative size in `shape=` is refused, and a size that may be negative, such as `n - 1`, answers `Unknown`, likely the shape where it is not.
+[`like(shape, new_shape=None)`][shaperules.functions.like] is the shape of `np.zeros_like` and the other three: the operand's, or `shape=` when it is given. The element type is the operand's, or `dtype=`. A negative size in `shape=` is refused, and a size that may be negative, such as `n - 1`, answers `Unknown`, likely the shape where it is not, or refused where it is negative wherever no name is 0 or 1 (such as `1 - n`).
 
 ```python
 >>> text(sr.like(("n", 3)))
@@ -840,7 +840,7 @@ A repetition or a count may be a size, as code passes one:
 
 ```
 
-A negative repetition or count is refused, except for an array, or an axis, that holds no element: NumPy reads no count there. A size that may be negative, such as `k - 1`, answers `Unknown`, likely the shape where it is not. torch and JAX refuse a negative count given alone even on an empty axis, so there such a count answers `Unknown` on an empty axis too.
+A negative repetition or count is refused, except for an array, or an axis, that holds no element: NumPy reads no count there. A size that may be negative, such as `k - 1`, answers `Unknown`, likely the shape where it is not, or refused where it is negative wherever no name is 0 or 1 (such as `1 - n`) and the array or axis is not empty when large. torch and JAX refuse a negative count given alone even on an empty axis, so there such a count answers `Unknown` on an empty axis too.
 
 ### searchsorted
 
@@ -1035,7 +1035,7 @@ Where a mask meets an axis of another name, or index arrays meet sizes that may 
 
 ```
 
-A key that holds a string, a float, or a NumPy array with axes raises `TypeError`: an array is written `IntArray(shape)` or `Mask(shape)`, or as a list. A NumPy integer and an array of no axes are integers, as NumPy reads them.
+A key that holds a string, a float, or a NumPy array with axes raises `TypeError`: an array is written `IntArray(shape)` or `Mask(shape)`, or as a list. A NumPy integer in a key is an integer, and an array with no axes is refused.
 
 ### nonzero, flatnonzero, argwhere
 

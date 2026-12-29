@@ -29,12 +29,13 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from math import gcd, lcm
-from typing import ParamSpec, TypeVar, cast
+from typing import Any, ParamSpec, TypeVar, cast
 
-from . import forms
+from . import _points, _smt, _witness, forms
 from ._context import ACTIVE
-from ._read import as_integer
+from ._read import _AxisInt, as_integer
 from .dims import (
+    ANY,
     AnyDim,
     Dim,
     DimLike,
@@ -52,9 +53,9 @@ from .dims import (
 from .forms import Floor, PolyForm
 from .outcome import Unknown
 
-# How many times the derived bounds are tightened before the facts are
-# judged to contradict each other. A consistent set settles in about as
-# many rounds as it has names.
+# How many times the derived bounds are tightened, beside one round for each
+# bound: a chain of `n` facts settles in at most `n` rounds. Each round gives
+# bounds that are true, so facts that need more keep the bounds they have.
 _ROUNDS = 200
 _OPERATORS = frozenset("+-*/() ")
 
@@ -115,10 +116,12 @@ class Facts:
         "_within",
         "_rank",
         "_fixed",
+        "_others",
         "_excluded",
         "_neq",
         "_divisors",
         "_complex_names",
+        "_seen",
     )
 
     _stated: tuple[tuple[str, str, Dim], ...]
@@ -127,18 +130,22 @@ class Facts:
     _within: tuple[tuple[str, Dim], ...]
     _rank: dict[str, int]
     _fixed: dict[str, int | PolyForm]
+    _others: tuple[tuple[dict[str, int | PolyForm], tuple[tuple[str, Dim], ...]], ...]
     _excluded: dict[str, frozenset[int]]
     _neq: frozenset[tuple[str, str]]
     _divisors: dict[str, int]
     _complex_names: frozenset[str]
+    _seen: _points.Seen
 
     def __init__(self) -> None:
         self._set(())
 
-    def _set(self, stated: tuple[tuple[str, str, Dim], ...]) -> None:
-        sizes = tuple(fact for fact in stated if fact[1] != _RANK)
-        low, high, within, excluded, divisors, equations, neq_pairs = _derive(sizes)
-        fixed = _fixed(low, high, within, equations, excluded, divisors)
+    def _set(self, stated: tuple[tuple[str, str, Dim], ...], seen: _points.Seen = None) -> None:
+        # Sorted, each once: equal facts imply the same, whatever the order they were stated in.
+        sizes = _smt._canonical(stated)
+        low, high, within, excluded, divisors, equations, neq_pairs = _derive(sizes, seen)
+        dropped: set[tuple[str, PolyForm]] = set()
+        fixed = _fixed(low, high, within, equations, excluded, divisors, dropped=dropped)
         if equations or neq_pairs:
             # Two equations can pin a name that neither pinned alone, e.g. `a == b + 1` and `a == 2*b`.
             # Re-derive with any newly pinned integer bounds so bounds, exclusions, pairs and divisors stay in sync.
@@ -148,10 +155,14 @@ class Facts:
                     extra.append((who, ">=", val))
                     extra.append((who, "<=", val))
             if extra:
-                low, high, within, excluded, divisors, equations, neq_pairs = _derive((*sizes, *extra))
-                fixed = _fixed(low, high, within, equations, excluded, divisors)
+                low, high, within, excluded, divisors, equations, neq_pairs = _derive((*sizes, *extra), seen)
+                dropped = set()
+                fixed = _fixed(low, high, within, equations, excluded, divisors, dropped=dropped)
+        others: list[tuple[dict[str, int | PolyForm], tuple[tuple[str, Dim], ...]]] = []
         if fixed:
             _check_fixed(within, fixed, low, high, excluded, divisors, neq_pairs)
+            for other in _other_values(fixed, _equations(sizes), low, high, within, excluded, divisors, dropped):
+                others.append((other, _rewritten(within, other)))
             within = _rewritten(within, fixed)
         pruned_neq: set[tuple[str, str]] = set()
         for a, b in neq_pairs:
@@ -192,14 +203,17 @@ class Facts:
         object.__setattr__(self, "_within", within)
         object.__setattr__(self, "_rank", rank)
         object.__setattr__(self, "_fixed", fixed)
+        object.__setattr__(self, "_others", tuple(others))
         object.__setattr__(self, "_excluded", pruned_excluded)
         object.__setattr__(self, "_neq", frozenset(pruned_neq))
         object.__setattr__(self, "_divisors", pruned_divisors)
         object.__setattr__(self, "_complex_names", complex_names)
+        object.__setattr__(self, "_seen", seen)
         for who in dict.fromkeys(who for who, _ in within) if fixed else ():
             # `_derive` found each name's bounds as the rules read them, but over the facts as stated:
             # once the fixed names are written as their values, a bound may cancel further.
-            least, most = self.bounds(who)
+            # Asked as a size, not as its text, which `parse` refuses for `k#1`.
+            least, most = self.bounds(forms.atom(who))
             if least is not None and most is not None and most < least:
                 raise Contradiction(
                     f"the facts contradict each other: {who} would be at least {least} and at most {most}"
@@ -208,9 +222,9 @@ class Facts:
     def __setattr__(self, name: str, value: object) -> None:
         raise AttributeError("Facts are immutable: at_least and at_most return a new object")
 
-    def __reduce__(self) -> tuple[Callable[[tuple[tuple[str, str, Dim], ...]], Facts], tuple[object, ...]]:
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         # Pickled as the facts stated; what they imply is worked out again.
-        return (_stated, (self._stated,))
+        return forms.pickled(_stated, (self._stated,), again=_restated)
 
     def __copy__(self) -> Facts:
         return self
@@ -220,10 +234,10 @@ class Facts:
 
     def _with(self, fact: tuple[str, str, Dim]) -> Facts:
         out = object.__new__(Facts)
-        out._set((*self._stated, fact))
+        out._set((*self._stated, fact), _points.narrowed(self._seen, (fact,)))
         return out
 
-    def at_least(self, name: DimLike, bound: int) -> Facts:
+    def at_least(self, name: DimLike, bound: _AxisInt) -> Facts:
         """These facts and `name >= bound`.
 
         Args:
@@ -359,7 +373,7 @@ class Facts:
         a, b = (who, other) if who < other else (other, who)
         return self._with((a, "!=", forms.atom(b)))
 
-    def multiple_of(self, name: DimLike, divisor: int) -> Facts:
+    def multiple_of(self, name: DimLike, divisor: _AxisInt) -> Facts:
         """These facts and "`divisor` divides `name`", `name % divisor == 0`.
 
         Args:
@@ -405,11 +419,27 @@ class Facts:
             The size, an integer once no name is left.
         """
         value = dim(size) if not isinstance(size, int) or isinstance(size, bool) else size
-        if not self._fixed or not isinstance(value, PolyForm):
-            return value
-        return normalize(forms.substitute(value, self._fixed))
+        return self._written((value,), self._fixed)[0]
 
-    def rank_at_least(self, run: str | Run, bound: int) -> Facts:
+    def _written(self, sizes: tuple[Dim, ...], values: Mapping[str, int | PolyForm]) -> tuple[Dim, ...]:
+        """The sizes with each name written as its value."""
+        if not values:
+            return sizes
+        return tuple(
+            (ANY if (out := forms.substitute_bounded(d, values)) is None else normalize(out))
+            if isinstance(d, PolyForm)
+            else d
+            for d in sizes
+        )
+
+    def _ways(self, *sizes: Dim) -> tuple[tuple[Dim, ...], ...]:
+        """The sizes as `simplify` writes them, and as each other value of a name two equations fix writes them."""
+        if not self._fixed:
+            return (sizes,)
+        ways = [self._written(sizes, values) for values in (self._fixed, *(other for other, _ in self._others))]
+        return tuple(dict.fromkeys(ways))
+
+    def rank_at_least(self, run: str | Run, bound: _AxisInt) -> Facts:
         """These facts and "the run has at least `bound` axes".
 
         A run can be empty, as a name can be 0, so `broadcast(("*B",),
@@ -486,11 +516,27 @@ class Facts:
             value: Dim | int = size
         else:
             value = dim(size)
+        low, high = self._bounds(value, self._fixed, self._within)
+        for fixed, within in self._others:
+            # With `d == 64*g` and `d == h*w`, only `h*w` in place of `d` shows that `b*d - b*h*w` is 0.
+            other_low, other_high = self._bounds(value, fixed, within)
+            if other_low is not None and (low is None or other_low > low):
+                low = other_low
+            if other_high is not None and (high is None or other_high < high):
+                high = other_high
+        return low, high
+
+    def _bounds(
+        self, value: Dim, fixed: Mapping[str, int | PolyForm], within: tuple[tuple[str, Dim], ...]
+    ) -> tuple[int | None, int | None]:
+        """`bounds`, with the names written as `fixed` has them and `within` the facts `name <= size` over the rest."""
         original = value
-        if self._fixed and isinstance(value, PolyForm):
+        if fixed and isinstance(value, PolyForm):
             # The names the facts fix are written as their values first:
             # with n == 1 an interval cannot see that n*m - m is 0.
-            value = forms.substitute(value, self._fixed)
+            sub = forms.substitute_bounded(value, fixed, max_terms=max(forms.MAX_TERMS, len(value.terms)))
+            if sub is not None:
+                value = sub
         low, high, divided = _interval(value, self._low, self._high)
         if original is not value:
             # A formula substitution such as `n == m - 1` can bring in negative terms
@@ -503,26 +549,26 @@ class Facts:
                 low = orig_low
             if orig_high is not None and (high is None or orig_high < high):
                 high = orig_high
-        if isinstance(value, PolyForm) and self._within:
-            for swapped in _swaps(value, self._within, lower=True):
+        if isinstance(value, PolyForm) and within:
+            for swapped in _swaps(value, within, lower=True):
                 found, _, _ = _interval(swapped, self._low, self._high)
                 if found is not None and (low is None or found > low):
                     low = found
-            for swapped in _swaps(value, self._within, lower=False):
+            for swapped in _swaps(value, within, lower=False):
                 _, found, _ = _interval(swapped, self._low, self._high)
                 if found is not None and (high is None or found < high):
                     high = found
-        if divided and (low is None or high is None) and isinstance(value, PolyForm) and _mixed(value, self._within):
+        if divided and (low is None or high is None) and isinstance(value, PolyForm) and _mixed(value, within):
             # The interval bounds a division by itself, and finds no bound
             # for `n - n//2`, where `n` and `n//2` each grow: with the
             # division relaxed to its range it is at least `(2*n - n)/2`.
             if low is None and (relaxed := forms.relaxed(value, upper=False)) is not None:
                 looser, times = relaxed
-                least = self.bounds(looser)[0]
+                least = self._bounds(looser, fixed, within)[0]
                 low = None if least is None else -(-least // times)
             if high is None and (relaxed := forms.relaxed(value, upper=True)) is not None:
                 looser, times = relaxed
-                most = self.bounds(looser)[1]
+                most = self._bounds(looser, fixed, within)[1]
                 high = None if most is None else most // times
         return low, high
 
@@ -545,9 +591,11 @@ class Facts:
             True when no fact is broken.
 
         Raises:
-            TypeError: When `sizes` or `runs` is not a mapping, or a size
-                is not an integer, a bool among them.
-            ValueError: When a size is negative.
+            TypeError: When `sizes` or `runs` is not a mapping, a run's
+                sizes are not a sequence (a text or bytes among them), or a
+                size is not an integer, a bool among them.
+            ValueError: When a size is negative, or two spellings of one
+                run name are given two sizes.
         """
         sizes = _integers(sizes)
         if runs is not None and not isinstance(runs, Mapping):
@@ -603,11 +651,7 @@ class Facts:
                 continue
             else:
                 value = forms.evaluate(bound, sizes)
-            if (
-                (relation == ">=" and sizes[who] < value)
-                or (relation == "<=" and sizes[who] > value)
-                or (relation == "==" and sizes[who] != value)
-            ):
+            if not _witness.compared(sizes[who], relation, value):
                 return False
         return True
 
@@ -633,10 +677,29 @@ class Facts:
         return f"Facts({listing})"
 
 
-def _stated(stated: tuple[tuple[str, str, Dim], ...]) -> Facts:
-    """The facts that state these, as a pickled `Facts` is read back."""
+def _stated(stated: tuple[tuple[str, str, Dim], ...], seen: _points.Seen = None) -> Facts:
+    """The facts that state these, as a pickled `Facts` is read back. `seen` are points at which they hold."""
     out = object.__new__(Facts)
-    out._set(stated)
+    out._set(stated, seen)
+    return out
+
+
+def _restated(stated: tuple[tuple[str, str, Dim], ...]) -> Facts:
+    """`_stated`, for names that may sort in another order than when the facts were stated: see `not_equal`."""
+    return _stated(tuple(
+        (other, relation, forms.atom(who))
+        if relation == "!=" and (other := forms.as_name(bound)) is not None and other < who
+        else (who, relation, bound)
+        for who, relation, bound in stated
+    ))
+
+
+def _with_points(facts: Facts, seen: _points.Seen) -> Facts:
+    """The same facts with points at which they hold: the checks try these before Z3."""
+    out = object.__new__(Facts)
+    for slot in Facts.__slots__:
+        object.__setattr__(out, slot, getattr(facts, slot))
+    object.__setattr__(out, "_seen", seen)
     return out
 
 
@@ -710,7 +773,7 @@ def _run_name(value: str | Run) -> str:
 
 
 def _size(value: DimLike) -> Dim:
-    """A size as a fact reads it: as `dim` does, and a fresh name's text `k#1` as that name."""
+    """A size as a fact reads it: as `dim` does, and the text of a fresh name, `k#1` or `k#1.<tag>`, as that name."""
     if type(value) is str:
         try:
             return dim(value)
@@ -718,8 +781,8 @@ def _size(value: DimLike) -> Dim:
             text = value.strip()
             if "#" in text:
                 prefix, suffix = text.split("#", 1)
-                if suffix.isdigit() and sym(prefix):
-                    return forms.atom(f"{forms.as_name(sym(prefix))}#{suffix}")
+                if (suffix.isdigit() or forms.FRESH.fullmatch(text)) and sym(prefix):
+                    return forms.atom(forms.imported(f"{forms.as_name(sym(prefix))}#{suffix}"))
             raise
     return dim(value)
 
@@ -735,6 +798,7 @@ def _name(value: DimLike) -> str:
 
 def _derive(
     stated: tuple[tuple[str, str, Dim], ...],
+    seen: _points.Seen,
 ) -> tuple[
     dict[str, int],
     dict[str, int],
@@ -742,16 +806,19 @@ def _derive(
     dict[str, set[int]],
     dict[str, int],
     tuple[tuple[str, PolyForm], ...],
-    set[tuple[str, str]],
+    list[tuple[str, str]],
 ]:
-    """The least and greatest size of each name, `name <= size`, exclusions, divisors, equations and `!=` pairs."""
+    """The least and greatest size of each name, `name <= size`, exclusions, divisors, equations and `!=` pairs.
+
+    `seen` are points at which the facts hold, if any are known: they may show that Z3 would find nothing.
+    """
     low: dict[str, int] = {}
     high: dict[str, int] = {}
     within: list[tuple[str, Dim]] = []
     excluded: dict[str, set[int]] = {}
-    neq_pairs: set[tuple[str, str]] = set()
+    neq_pairs: list[tuple[str, str]] = []
     divisors: dict[str, int] = {}
-    raw_equations: list[tuple[str, PolyForm]] = []
+    raw_equations = _equations(stated)
     max_bits = 64
     for who, relation, bound in stated:
         if isinstance(bound, int):
@@ -768,13 +835,12 @@ def _derive(
                 assert other is not None
                 if who == other:
                     raise Contradiction(f"the facts contradict each other: {who} cannot differ from itself")
-                neq_pairs.add((who, other) if who < other else (other, who))
+                neq_pairs.append((who, other) if who < other else (other, who))
         elif relation == _DIVIDES:
             assert isinstance(bound, int)
             divisors[who] = lcm(divisors.get(who, 1), bound)
         elif relation == "==":
-            assert isinstance(bound, PolyForm)
-            raw_equations.append((who, bound))
+            continue  # In `raw_equations`.
         elif isinstance(bound, int):
             high[who] = min(high.get(who, bound), bound)
         else:
@@ -819,7 +885,11 @@ def _derive(
     # The bounds made of each bound with a name replaced by a size it is at most, made once.
     falling = {who for who, bound in within if _falls(bound)}
     tried = [(who, bound, _tried(bound, tuple(within), falling) if falling else ()) for who, bound in within]
-    for _ in range(_ROUNDS):
+    # An equation reduced away still bounds its names: `b == a + c` gives `a <= b` where `a` is written as `b*b`.
+    as_stated = [equation for equation in raw_equations if equation not in equations]
+    equations += as_stated
+    tried += [(who, expr, ()) for who, expr in as_stated]
+    for _ in range(_ROUNDS + len(tried)):
         changed = False
         for who, bound, forms_tried in tried:
             most = _most(who, bound, forms_tried, low, high) if forms_tried else _interval(bound, low, high)[1]
@@ -852,8 +922,6 @@ def _derive(
         _check(low, high)
         if not changed:
             break
-    else:
-        raise Contradiction("the facts contradict each other: the bounds they imply never settle")
     for diff in unsolved:
         _check_zero(diff, low, high, divisors)
     has_non_int_within = any(isinstance(b, PolyForm) for _, b in within)
@@ -874,25 +942,20 @@ def _derive(
                 len(within) >= 3
                 or bool(excluded)
                 or bool(divisors)
-                or any(_has_floor(b) for _, b in within if isinstance(b, PolyForm))
+                or any(forms.has_floor(b) for _, b in within if isinstance(b, PolyForm))
             )
         )
         or (
             bool(raw_equations)
-            and any(_has_floor(b) or any(len(m) > 1 for m, _ in b.terms) for _, b in raw_equations)
+            and any(forms.has_floor(b) or any(len(m) > 1 for m, _ in b.terms) for _, b in raw_equations)
         )
-        or (bool(neq_pairs) and (bool(high) or bool(equations) or bool(raw_equations) or bool(within)))
+        or (bool(neq_pairs) and (bool(high) or bool(equations) or bool(within)))
     )
     if needs_smt_check:
-        from . import _smt
-
         candidates: set[str] = set()
         for diff in unsolved:
             candidates.update(forms.names(diff))
         for who, expr in equations:
-            candidates.add(who)
-            candidates.update(forms.names(expr))
-        for who, expr in raw_equations:
             candidates.add(who)
             candidates.update(forms.names(expr))
         if has_non_int_within and (len(within) >= 3 or bool(excluded) or bool(divisors)):
@@ -905,7 +968,9 @@ def _derive(
                 candidates.add(left_name)
                 candidates.add(right_name)
         open_candidates = [n for n in candidates if low.get(n, 0) != high.get(n)]
-        if open_candidates:
+        if _points.pins_none(seen, open_candidates):
+            pass  # The facts hold at some sizes, and at two or more of each candidate.
+        elif open_candidates:
             verdict, pinned = _smt.unique_from_stated(stated, open_candidates)
             if verdict == "unsat":
                 raise Contradiction("the facts contradict each other")
@@ -923,8 +988,13 @@ def _derive(
     return low, high, tuple(within), excluded, divisors, tuple(equations), neq_pairs
 
 
+def _equations(stated: tuple[tuple[str, str, Dim], ...]) -> list[tuple[str, PolyForm]]:
+    """The facts `name == formula`."""
+    return [(who, bound) for who, relation, bound in stated if relation == "==" and isinstance(bound, PolyForm)]
+
+
 def _propagate_neq(
-    neq_pairs: set[tuple[str, str]],
+    neq_pairs: Sequence[tuple[str, str]],
     plain: set[tuple[str, str]],
     low: dict[str, int],
     high: dict[str, int],
@@ -1042,8 +1112,10 @@ def _reduce_equations(
             sub[who] = forms.atom(first)
     unsolved: list[PolyForm] = []
     for who, expr in raw_equations:
-        left = forms.substitute(forms.atom(who), sub)
-        right = forms.substitute(expr, sub)
+        left = forms.substitute_bounded(forms.atom(who), sub)
+        right = forms.substitute_bounded(expr, sub)
+        if left is None or right is None:
+            continue
         diff = forms.sub(left, right)
         if not diff.terms:
             continue
@@ -1080,7 +1152,7 @@ def _check_zero(
         if step > 1 and forms.constant(diff) % step != 0:
             raise Contradiction(f"the facts contradict each other: {fmt(diff)} cannot be 0")
     shifts = {x: least for x in forms.names(diff) if (least := low.get(x, 0)) > 0}
-    if shifts and not _has_floor(diff):
+    if shifts and not forms.has_floor(diff):
         moved = forms.shifted(diff, shifts)
         if moved is not None:
             m_low, m_high = forms.lower_bound(moved), forms.upper_bound(moved)
@@ -1171,7 +1243,7 @@ def _propagate_equations(
             who in high
             and len(expr.terms) > 1
             and all(c > 0 for m, c in expr.terms if m)
-            and not _has_floor(expr)
+            and not forms.has_floor(expr)
         ):
             expr_low = _interval(expr, low, high)[0]
             if expr_low is not None:
@@ -1266,10 +1338,6 @@ def _form_divisor(form: PolyForm, divisors: Mapping[str, int], *, include_consta
     return step
 
 
-def _has_floor(form: PolyForm) -> bool:
-    return any(isinstance(a, Floor) for mono, _ in form.terms for a in mono)
-
-
 def _tried(bound: Dim, within: tuple[tuple[str, Dim], ...], falling: set[str]) -> tuple[PolyForm, ...]:
     """The bounds made of a bound with a name replaced by a size it is at most, as `bounds` tries them.
 
@@ -1353,6 +1421,8 @@ def _fixed(
     equations: tuple[tuple[str, PolyForm], ...],
     excluded: Mapping[str, set[int]],
     divisors: Mapping[str, int],
+    *,
+    dropped: set[tuple[str, PolyForm]] | None = None,
 ) -> dict[str, int | PolyForm]:
     """The value of each name the facts fix: an integer, another name, or a formula over other names.
 
@@ -1383,8 +1453,12 @@ def _fixed(
         if first != who:
             fixed[who] = forms.atom(first)
     for who, expr in equations:
-        left = forms.substitute(forms.atom(who), fixed)
-        right = forms.substitute(expr, fixed)
+        left = forms.substitute_bounded(forms.atom(who), fixed)
+        right = forms.substitute_bounded(expr, fixed)
+        if left is None or right is None:
+            if dropped is not None:
+                dropped.add((who, expr))
+            continue
         diff = forms.sub(left, right)
         if not diff.terms:
             continue
@@ -1413,39 +1487,101 @@ def _fixed(
                 or val % divisors.get(name, 1) != 0
             ):
                 raise Contradiction(f"the facts contradict each other: {who} cannot equal {fmt(expr)}")
-            _add_fixed(fixed, name, val)
+            if not _add_fixed(fixed, name, val) and dropped is not None:
+                dropped.add((who, expr))
             continue
         left_name = forms.as_name(left)
         if left_name is not None and left_name not in fixed and left_name not in forms.names(right):
-            _add_fixed(fixed, left_name, right)
+            if not _add_fixed(fixed, left_name, right) and dropped is not None:
+                dropped.add((who, expr))
             continue
         solved = _solve_unit(diff)
         if solved is not None:
-            _add_fixed(fixed, solved[0], solved[1])
+            if not _add_fixed(fixed, solved[0], solved[1]) and dropped is not None:
+                dropped.add((who, expr))
     return fixed
 
 
-def _add_fixed(fixed: dict[str, int | PolyForm], name: str, value: int | PolyForm) -> None:
-    """Record `name -> value` in `fixed` and substitute it into existing values, keeping the map idempotent."""
+def _other_values(
+    fixed: Mapping[str, int | PolyForm],
+    stated: Sequence[tuple[str, PolyForm]],
+    low: Mapping[str, int],
+    high: Mapping[str, int],
+    within: tuple[tuple[str, Dim], ...],
+    excluded: Mapping[str, set[int]],
+    divisors: Mapping[str, int],
+    dropped: set[tuple[str, PolyForm]] | None = None,
+) -> list[dict[str, int | PolyForm]]:
+    """What `_fixed` gives when an equation it left open goes first, until each equation holds by one of the maps.
+
+    `d == 64*g` and `d == h*w` give `d` two values, and a map holds one:
+    `h*w - 64*g` is 0, and gives no name a value. Equations dropped by
+    `_add_fixed` for exceeding `MAX_TERMS` or `MAX_ATOMS` are skipped so
+    they do not rebuild oversized maps.
+
+    Args:
+        fixed: The value of each name.
+        stated: The equations as stated.
+        low: The least size of each name.
+        high: The greatest size of each name.
+        within: The facts `name <= size`.
+        excluded: The sizes a name never has.
+        divisors: What divides each name.
+        dropped: Equations skipped by `_add_fixed` due to size limits.
+
+    Returns:
+        The other maps, none where `fixed` shows every equation.
+    """
+    skip = dropped or set()
+
+    def left_open(
+        values: Mapping[str, int | PolyForm], among: Sequence[tuple[str, PolyForm]]
+    ) -> list[tuple[str, PolyForm]]:
+        out: list[tuple[str, PolyForm]] = []
+        for who, expr in among:
+            if (who, expr) in skip:
+                continue
+            left = forms.substitute_bounded(forms.atom(who), values)
+            right = forms.substitute_bounded(expr, values)
+            if left is not None and right is not None and left != right:
+                out.append((who, expr))
+        return out
+
+    out: list[dict[str, int | PolyForm]] = []
+    waiting = left_open(fixed, stated)
+    while waiting:
+        first = tuple(dict.fromkeys((*waiting, *stated)))
+        other = _fixed(low, high, within, first, excluded, divisors)
+        out.append(other)
+        # The first is not tried again, also where no name could take its value.
+        waiting = left_open(other, waiting[1:])
+    return out
+
+
+def _add_fixed(fixed: dict[str, int | PolyForm], name: str, value: int | PolyForm) -> bool:
+    """Record `name -> value` in `fixed` and substitute it into existing values, keeping the map idempotent.
+
+    Returns:
+        True when recorded, False when dropped because the value or an
+        updated entry would exceed `MAX_TERMS` or `MAX_ATOMS`.
+    """
     if isinstance(value, PolyForm):
         const = forms.as_constant(value)
         if const is not None:
             value = const
         elif len(value.terms) > forms.MAX_TERMS or not forms.within(value):
-            return
+            return False
     updates: dict[str, int | PolyForm] = {}
     for k, existing in fixed.items():
         if isinstance(existing, PolyForm) and name in forms.names(existing):
-            updated = forms.substitute(existing, {name: value})
+            updated = forms.substitute_bounded(existing, {name: value})
+            if updated is None:
+                return False
             const = forms.as_constant(updated)
-            if const is not None:
-                updates[k] = const
-            elif len(updated.terms) > forms.MAX_TERMS or not forms.within(updated):
-                return
-            else:
-                updates[k] = updated
+            updates[k] = updated if const is None else const
     fixed.update(updates)
     fixed[name] = value
+    return True
 
 
 def _solve_unit(diff: PolyForm) -> tuple[str, PolyForm] | None:
@@ -1474,7 +1610,7 @@ def _check_fixed(
     high: Mapping[str, int],
     excluded: Mapping[str, set[int]],
     divisors: Mapping[str, int],
-    neq_pairs: set[tuple[str, str]],
+    neq_pairs: Sequence[tuple[str, str]],
 ) -> None:
     """Check inequalities, exclusions, `!=` pairs and divisors once fixed names are written as their values."""
     for a, b in neq_pairs:
@@ -1485,8 +1621,10 @@ def _check_fixed(
     for who, bound in within:
         if isinstance(bound, AnyDim):
             continue
-        sub_who = forms.substitute(forms.atom(who), fixed)
-        sub_bound = forms.const(bound) if isinstance(bound, int) else forms.substitute(bound, fixed)
+        sub_who = forms.substitute_bounded(forms.atom(who), fixed)
+        sub_bound = forms.const(bound) if isinstance(bound, int) else forms.substitute_bounded(bound, fixed)
+        if sub_who is None or sub_bound is None:
+            continue
         diff = forms.sub(sub_bound, sub_who)
         _, top, _ = _interval(diff, low, high)
         if top is not None and top < 0:
@@ -1521,7 +1659,10 @@ def _rewritten(
         if isinstance(value, int):
             continue
         if isinstance(bound, PolyForm):
-            bound = forms.substitute(bound, fixed)
+            sub_bound = forms.substitute_bounded(bound, fixed)
+            if sub_bound is None:
+                continue
+            bound = sub_bound
         if value is not None:
             single = forms.as_name(value)
             if single is not None:
@@ -1634,7 +1775,9 @@ def _swaps(value: PolyForm, within: tuple[tuple[str, Dim], ...], lower: bool, de
         signs = {c < 0 for mono, c in value.terms if who in mono}
         if signs != {lower} or _inside_floor(value, who):
             continue
-        swapped = forms.substitute(value, {who: bound})
+        swapped = forms.substitute_bounded(value, {who: bound})
+        if swapped is None:
+            continue
         yield swapped
         yield from _swaps(swapped, within, lower, depth - 1)
 

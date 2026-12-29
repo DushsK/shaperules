@@ -178,6 +178,7 @@ VALUE_CALLS: tuple[tuple[str, tuple[Any, ...], bool], ...] = (
     ("power", ("uint8", ZeroD("int8")), False),
     ("power", ("uint8", ZeroD("int8")), True),
     ("power", ("uint8", ZeroD("float32")), False),
+    ("power", ("bfloat16", 0j), False),
 )
 """The calls asked of `ufunc_dtype` and `ufunc_dtypes`: a ufunc, its operands, and whether its operator is asked.
 
@@ -253,6 +254,73 @@ def check_one(name: str, shard: tuple[int, int] | None = None) -> dict[str, Any]
     if shard is None or shard[0] == 0:
         by_value, wrong_values = check_values(name, library, rules)
         counts.update(by_value)
+        if name in ("jax32", "jax64"):
+            # `-2**63` triggers an internal AssertionError in JAX's tile instead of MLIRError.
+            tile_rep = -(2**63)
+            asked_tile = rules.tile((), tile_rep)
+            tile_fn = library.call("tile")
+            answer_tile = library.answer(lambda a: tile_fn(a, tile_rep), [((), "float32")])
+            got_tile = verdict(asked_tile, answer_tile)
+            counts.setdefault("tile", Counter())[got_tile] += 1
+            if got_tile.startswith("wrong"):
+                wrong["tile|tile|" + got_tile] = [
+                    1, [0, f"tile((), {tile_rep})", str(asked_tile), compare.answer_text(answer_tile, library)]
+                ]
+        if name == "torch":
+            # Signed int64 slice-step overflow is outside the standard grid; hold TORCH_BUGS["index"] against torch.
+            step = 2**63 - 1
+            asked = rules.index((5,), slice(None, None, step))
+            answer = library.answer(lambda a: a[::step], [((5,), "float32")])
+            got = verdict(asked, answer)
+            counts.setdefault("index", Counter())[got] += 1
+            if got.startswith("wrong"):
+                wrong["index|index|" + got] = [
+                    1, [0, f"index((5,), slice(None, None, {step}))", str(asked), compare.answer_text(answer, library)]
+                ]
+            # Empty-tensor repeat stride overflow and SymIntArrayRef lower bound are outside the standard grid.
+            repeat_count = 2**62
+            asked_repeat = rules.repeat((0, 2), repeat_count, axis=0)
+            repeat_fn = library.call("repeat")
+            answer_repeat = library.answer(lambda a: repeat_fn(a, repeat_count, axis=0), [((0, 2), "float32")])
+            got_repeat = verdict(asked_repeat, answer_repeat)
+            counts.setdefault("repeat", Counter())[got_repeat] += 1
+            if got_repeat.startswith("wrong"):
+                wrong["repeat|repeat|" + got_repeat] = [
+                    1, [0, f"repeat((0, 2), {repeat_count}, axis=0)", str(asked_repeat),
+                        compare.answer_text(answer_repeat, library)]
+                ]
+            tile_rep = -(2**62) - 1
+            asked_tile = rules.tile((0,), (tile_rep,))
+            tile_fn = library.call("tile")
+            answer_tile = library.answer(lambda a: tile_fn(a, (tile_rep,)), [((0,), "float32")])
+            got_tile = verdict(asked_tile, answer_tile)
+            counts.setdefault("tile", Counter())[got_tile] += 1
+            if got_tile.startswith("wrong"):
+                wrong["tile|tile|" + got_tile] = [
+                    1, [0, f"tile((0,), ({tile_rep},))", str(asked_tile), compare.answer_text(answer_tile, library)]
+                ]
+        if name == "mlx":
+            # Single-operand (2**31,) safely raises OverflowError in MLX, unlike two-operand calls which SIGABRT.
+            asked = rules.broadcast((2**31,))
+            answer = library.answer(library.call("broadcast_shapes"), ((2**31,),))
+            got = verdict(asked, answer)
+            counts.setdefault("broadcast", Counter())[got] += 1
+            if got.startswith("wrong"):
+                wrong["broadcast|broadcast_shapes|" + got] = [
+                    1, [0, "broadcast_shapes((2**31,))", str(asked), compare.answer_text(answer, library)]
+                ]
+            # Bare NumPy integer scalar as shape raises RuntimeError (std::bad_cast) in mx.zeros.
+            import numpy as np
+
+            asked_like = rules.like((), np.int64(2))
+            like_fn = library.call("zeros_like")
+            answer_like = library.answer(lambda a: like_fn(a, shape=np.int64(2)), [((), "float32")])
+            got_like = verdict(asked_like, answer_like)
+            counts.setdefault("like", Counter())[got_like] += 1
+            if got_like.startswith("wrong"):
+                wrong["like|zeros_like|" + got_like] = [
+                    1, [0, "like((), np.int64(2))", str(asked_like), compare.answer_text(answer_like, library)]
+                ]
     return {"title": library.title, "version": library.version, "counts": {r: dict(c) for r, c in counts.items()},
             "guarded": {rule: GUARDED[rule] for rule in _dialect.MEASURED[name][1]},
             "wrong": {**{key: [count, example[1:]] for key, (count, example) in sorted(wrong.items())},

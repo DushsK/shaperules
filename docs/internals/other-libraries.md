@@ -17,7 +17,7 @@ The page is long, and most readers want one part of it:
 
 `tools/libraries.py` has one adapter per library. For each NumPy function the comparison calls, the adapter gives the library calls that stand for it, each taking NumPy's arguments: `concatenate(arrays, axis=1)` is `torch.cat(arrays, dim=1)`. That table is what "torch's `concatenate`" means on this page, and [the calls](#the-calls) prints it.
 
-Usually one call stands for a NumPy call. torch's `max` is two, `torch.max` and `torch.amax`, which take different arguments, and both are measured. Some NumPy functions have no counterpart, such as `nanmax` in torch, and some arguments have none, such as `axis=None` for `torch.cat`, `keepdims` for `torch.count_nonzero`, `shape=` for array-api-strict's `zeros_like`, or a list of counts for `mx.repeat`, which takes one int. A `squeeze` with no axis is asked of array-api-strict, which refuses it. Such a call is counted as "no counterpart", apart from the calls that differ.
+Usually one call stands for a NumPy call. torch's `max` is two, `torch.max` and `torch.amax`, which take different arguments, and both are measured. torch's `F.pad` takes a flat list of widths, which has a pair for every axis in mode `"constant"`; in `reflect`, `replicate` and `circular`, which take pairs for the last one to three axes only, the adapter leaves out the pairs of 0 of the first axes ([#354](https://github.com/sofeikov/shaperules/issues/354)). Some NumPy functions have no counterpart, such as `nanmax` in torch, and some arguments have none, such as `axis=None` for `torch.cat`, `keepdims` for `torch.count_nonzero`, `shape=` for array-api-strict's `zeros_like`, or a list of counts for `mx.repeat`, which takes one int. A `squeeze` with no axis is asked of array-api-strict, which refuses it. Such a call is counted as "no counterpart", apart from the calls that differ.
 
 ### Element types
 
@@ -108,7 +108,7 @@ Eight rows were measured while writing JAX's profile ([#55](https://github.com/s
 
 ### JAX's bugs
 
-A library's bug gets no decision. The facade answers `Unknown` for the calls a bug breaks, in place of the rule's answer (`shaperules._dialect.JAX_BUGS`), so that `index`, `moveaxis`, `pad` and `repeat` can answer for JAX everywhere else. These are the four bugs in shapes; the two in element types, `isfinite` and `isinf` of a Python int outside the mode's default integer and `power` with an integer 0-d exponent, are under [Element types](#element-types) above. Each guard (`_dialect.Bug`) is asked after the rule, with the call bound once to the rule's signature and the rule's answer: a call the rule raises for raises under every library, and a guard reads what the rule refuses from the answer rather than asking it again. torch's profile has no such guard (`TORCH_BUGS` is empty):
+A library's bug gets no decision. The facade answers `Unknown` for the calls a bug breaks, in place of the rule's answer (`shaperules._dialect.JAX_BUGS`), so that `index`, `moveaxis`, `pad` and `repeat` can answer for JAX everywhere else. These are the four bugs in shapes; the two in element types, `isfinite` and `isinf` of a Python int outside the mode's default integer and `power` with an integer 0-d exponent, are under [Element types](#element-types) above. Each guard (`_dialect.Bug`) is asked after the rule, with the call bound once to the rule's signature and the rule's answer: a call the rule raises for raises under every library, and a guard reads what the rule refuses from the answer rather than asking it again. torch's profile holds `TORCH_BUGS` for `ufunc_dtype` and `ufunc_dtypes` on `power`/`pow` of `bfloat16` and `0j`, which torch answers on one element only and refuses on 0 or 3 elements:
 
 - **A boolean scalar beside `None`.** `a(2,)[None, False]` is `(1, 0, 1)` in JAX, where NumPy gives `(1, 0, 2)`: the boolean's axis of size 0 or 1 takes the place of the array's own first axis. On an array with no axes `a()[None, True]` raises `ValueError`, where NumPy gives `(1, 1)`, and with two `None` the axes come out in another order: `a(2, 3)[None, None, False]` is `(1, 1, 0, 3, 1)`, not `(1, 1, 0, 2, 3)`.
 
@@ -126,9 +126,10 @@ MLX's profile (`shaperules._libraries.mlx.MLX`, part of [#244](https://github.co
 - **An integer or index array alone is a take.** As the whole key it is not checked, unless the axis is empty: `a(1,)[2]` is `()` (367), and the values of such a result are undefined. In a tuple MLX checks an integer as NumPy does, and an int or a 0-d array beside an index array is gathered like the arrays' positions, unchecked. `Indexing.lone_key_taken` and `IntRole.GATHERED`. A gather from an empty axis is refused unless the slice it gathers holds no element, and MLX reads some slices of the key before the gather and others after, `a(2, 0)[:0, array([0, 0])]` is `(0, 2)` and `a(2, 0, 3)[:, array([0, 0]), :0]` refused, so such a key answers `Unknown` (`empty_axis_positions` is `Decision.DEPENDS`).
 - **A slice of step 0** has no answer that holds on every CPU ([#249](https://github.com/sofeikov/shaperules/issues/249)). MLX computes the slice's length by an integer division by the step: on Apple silicon that gives 0, and `a(3,)[::0]` is `(0,)`, while on x86-64 Linux the division traps and the process ends with SIGFPE. The adapter never asks MLX such a key, and the rules answer `Unknown` for a step that is or may be 0 (`Indexing.zero_step_unknown`).
 - **A negative integer of a tuple is brought into range twice** ([#249](https://github.com/sofeikov/shaperules/issues/249)). With no index array in the key, MLX makes an integer `i` of an axis of size `n` the slice `i + n : i + n + 1`, and the slice adds `n` again to a bound still negative, so `i` with `-2n <= i <= -n - 2` is taken as `i + 2n`: `a(2, 3)[-4,]` is `(3,)` and `a(3, 2)[-5,]` is `(2,)`, where NumPy refuses, while `-n - 1` gives an empty slice and is refused. `Indexing.negative_doubled`; an axis whose size may fall in that stretch is `Unknown`. The grid asks no such key: the swapped property tests found it.
+- **A `...` that stands for no axis is nothing** ([#352](https://github.com/sofeikov/shaperules/issues/352)), as in torch: it does not keep index arrays, or one and an integer, apart. `a(5, 3, 4)[:, i, ..., 0]` is `(5, 2)` for `i` of 2 positions, as `[:, i, 0]` is, where NumPy gives `(2, 5)`. `Indexing.empty_ellipsis_separates`. The grid asks no such key.
 - **`squeeze` brings every axis into range first**: `squeeze` of `(0, 0, 1, 0)` by `(2, 2, 4)` raises `IndexError` for axis 4, where NumPy raises `ValueError` for axis 2 named twice (`Axes.squeeze_repeated_axis`).
 - **A 0-d array with an axis** is refused, `IndexError`, by every reduction, `cumsum`, `squeeze`, `repeat` and `diff` where NumPy takes axis 0 or -1: `sum(a(), axis=0)`, `repeat(a(), 0, axis=0)` (172). `Axes.zero_d` and `Functions.repeat_scalar_axis`; `diff` checks the axis even with `n=0`, `diff(a(), n=0, axis=0)`, `Functions.diff_axis_first`.
-- **An empty array.** `median` refuses an empty axis (634), and `argmax` and `argmin` any empty array, over an axis that is not empty too: `argmax(a(2, 0), axis=0)` is refused where NumPy gives `(0,)`, `Empty.REFUSE_ANY_EMPTY`. `pad` in mode `"edge"` extends an empty axis, `(0,)` padded by 1 is `(2,)` where NumPy refuses (135), and a 0-d array takes a negative width (2), `Functions.pad_negative`. `tile` and `repeat` refuse a negative count on an empty array too, `tile(a(0,), -1)` (42).
+- **An empty array.** `median` refuses an empty axis (634), and `argmax` and `argmin` any empty array, over an axis that is not empty too: `argmax(a(2, 0), axis=0)` is refused where NumPy gives `(0,)`, `Empty.REFUSE_ANY_EMPTY`. `pad` in mode `"edge"` extends an empty axis, `(0,)` padded by 1 is `(2,)` where NumPy refuses (139), and a 0-d array takes a negative width (2), `Functions.pad_negative`. `tile` and `repeat` refuse a negative count on an empty array too, `tile(a(0,), -1)` (42).
 - **`clip` with neither bound** is refused, `ValueError`: `clip(a(), None, None)` (85), `Functions.clip_needs_a_bound`.
 - **One axis in `moveaxis` and one count in `repeat`**: a sequence is refused, `TypeError` (`Axes.moveaxis_one_axis`, `Functions.repeat_one_count`). `pad` takes modes `"constant"` and `"edge"` only (`Functions.pad_modes`), and widths in pairs; another mode answers `Unknown`. `tile` takes one int as its count, `reshape` and `broadcast_to` take no int as a shape (`Functions.int_as_shape`), and `broadcast_shapes` takes neither no shape nor an int, `ValueError` and `RuntimeError` (`Functions.broadcast_needs_shapes`).
 - **`tensordot`'s `axes`**: any integer is a count, a NumPy integer read as it is, a negative count is refused, `ValueError`, and a pair must be of two sequences, `(1, 0)` refused, `TypeError` (`AxesSpelling.ANY_INTEGERS_TWO_SEQUENCES`, `Products.negative_count_refused`).
@@ -160,6 +161,7 @@ array-api-strict's profile (`shaperules._libraries.array_api_strict.ARRAY_API_ST
 - **`vecdot`** takes a negative axis only, `vecdot(a(0,), a(0,), axis=0)` refused (924), and pads the shorter operand with 1s in front before it reads the axis, so it answers where NumPy refuses an operand with no axes or one too short for the axis, `vecdot(a(), a(1,), axis=-1)` (42): the two padded sizes at the axis must be equal, and the rest broadcast; two operands with no axes are refused, `IndexError` (`Products.vecdot_pads`).
 - **`outer`** takes two operands of one axis each (7,209, `outer(a(), a())`), as torch's does (`Products.outer_vectors_only`).
 - **`squeeze`** needs its axes named: `axis=None` is refused, `ValueError` (85) (`Axes.squeeze_needs_an_axis`).
+- **`reshape`** takes a tuple only: one integer, `reshape(a(2, 3), -1)`, and a list, `[2, -1]`, are refused, `TypeError`, where `broadcast_to` takes both (`Functions.int_as_shape`, `reshape_takes_list`), and **`repeat`** takes a Python int as its one count, a NumPy integer refused, `TypeError` (`Functions.repeat_python_count`). The grid asks neither ([#353](https://github.com/sofeikov/shaperules/issues/353)).
 - **`zeros_like`** takes no `shape=` (425, no counterpart): `like` with a shape answers `Unknown` (`Functions.like_shape`).
 - **No counterpart** for `dot`, `inner`, `swapaxes`, `pad`, `hstack`, `vstack`, `dstack`, `column_stack`, `partition`, `argpartition`, `argwhere` and `flatnonzero`, which `_dialect.ARRAY_API_STRICT_NOT_HELD` names, nor for `amax`, `amin`, `median`, `average`, `ptp`, `percentile`, `quantile` and the reductions that skip NaNs, which answer `Unknown`. A function the standard does not have answers `Unknown` rather than a refusal of its own kind, as under every library: a refusal says the call raises for its shapes or types, and there is no such call.
 
@@ -332,7 +334,7 @@ The call that stands for each NumPy call in each library. A note says how NumPy'
 | `np.nanvar` | none | `jnp.nanvar` | `jnp.nanvar` | none | none |
 | `np.nextafter` | `torch.nextafter` | `jnp.nextafter` | `jnp.nextafter` | `xp.nextafter` | none |
 | `np.outer` | `torch.outer` | `jnp.outer` | `jnp.outer` | `xp.linalg.outer` | `mx.outer` |
-| `np.pad` | `torch.nn.functional.pad` (pad_width as a flat list, last axis first; edge: replicate, wrap: circular) | `jnp.pad` | `jnp.pad` | none | `mx.pad` (constant and edge only) |
+| `np.pad` | `torch.nn.functional.pad` (pad_width as a flat list, last axis first; edge: replicate, wrap: circular; but in constant, no widths of 0 for the first axes) | `jnp.pad` | `jnp.pad` | none | `mx.pad` (constant and edge only) |
 | `np.percentile` | `torch.quantile` (q/100, dim=axis, keepdim=keepdims) | `jnp.percentile` | `jnp.percentile` | none | none |
 | `np.power` | `torch.pow` | `jnp.power` | `jnp.power` | `xp.pow` | `mx.power` |
 | `np.prod` | `torch.prod` (dim=axis, keepdim=keepdims) | `jnp.prod` | `jnp.prod` | `xp.prod` | `mx.prod` |
@@ -446,7 +448,7 @@ The calls of each rule's grid, and how many differ from NumPy in each library.
 | `index` | 4420 | 456 differ | 957 differ | 957 differ | 2119 differ | 1359 differ |
 | `tile` | 935 | 276 differ | 42 differ | 42 differ | agrees | 42 differ |
 | `repeat` | 2720 | 93 differ | 138 differ | 138 differ | agrees | 529 differ |
-| `pad` | 3570 | 777 differ, 1466 none | 478 differ | 478 differ | no counterpart | 262 differ, 2380 none |
+| `pad` | 4080 | 623 differ, 1912 none | 485 differ | 485 differ | no counterpart | 266 differ, 2720 none |
 | `diff` | 1700 | 4 differ | agrees | agrees | agrees | 172 differ |
 | `searchsorted` | 340 | 4 differ | agrees | agrees | agrees | agrees |
 | `like` | 510 | agrees | agrees | agrees | 0 differ, 425 none | agrees |
@@ -506,9 +508,9 @@ The calls of each rule's grid, and how many differ from NumPy in each library.
 | `index` | `a[key]` | answers where NumPy refuses | 147 | `a()[..., ...]` | IndexError | () |
 | `tile` | `torch.tile` | refused where NumPy answers | 276 | `tile(a(), 0)` | (0,) | TypeError |
 | `repeat` | `torch.repeat_interleave` | refused where NumPy answers | 93 | `repeat(a(), 0, axis=0)` | (0,) | IndexError |
-| `pad` | `torch.nn.functional.pad` | refused where NumPy answers | 762 | `pad(a(), 0, mode='edge')` | () | NotImplementedError |
+| `pad` | `torch.nn.functional.pad` | refused where NumPy answers | 608 | `pad(a(), 0, mode='edge')` | () | NotImplementedError |
 | `pad` | `torch.nn.functional.pad` | answers where NumPy refuses | 15 | `pad(a(), -1, mode='constant')` | ValueError | () |
-| `pad` | `torch.nn.functional.pad` | no counterpart | 1466 | `pad(a(), 0, mode='mean')` | () | no counterpart |
+| `pad` | `torch.nn.functional.pad` | no counterpart | 1912 | `pad(a(), 0, mode='mean')` | () | no counterpart |
 | `diff` | `torch.diff` | refused where NumPy answers | 4 | `diff(a(), n=0, axis=0)` | () | RuntimeError |
 | `searchsorted` | `torch.searchsorted` | answers where NumPy refuses | 4 | `searchsorted(a(2, 0), a(2, 3))` | ValueError | (2, 3) |
 | `reduce_shape:all` | `torch.all` | answers where NumPy refuses | 2 | `all(a(), axis=(0,), keepdims=True)` | AxisError | () |
@@ -569,8 +571,8 @@ The calls of each rule's grid, and how many differ from NumPy in each library.
 | `tile` | `jnp.tile` | refused where NumPy answers | 42 | `tile(a(0,), -1)` | (0,) | MLIRError |
 | `repeat` | `jnp.repeat` | refused where NumPy answers | 87 | `repeat(a(0,), -1, axis=0)` | (0,) | TypeError |
 | `repeat` | `jnp.repeat` | answers where NumPy refuses | 51 | `repeat(a(), 0, axis=3)` | AxisError | (0,) |
-| `pad` | `jnp.pad` | refused where NumPy answers | 330 | `pad(a(), [(1,)], mode='edge')` | () | ValueError |
-| `pad` | `jnp.pad` | answers where NumPy refuses | 148 | `pad(a(), -1, mode='edge')` | ValueError | () |
+| `pad` | `jnp.pad` | refused where NumPy answers | 333 | `pad(a(), [(1,)], mode='edge')` | () | ValueError |
+| `pad` | `jnp.pad` | answers where NumPy refuses | 152 | `pad(a(), -1, mode='edge')` | ValueError | () |
 | `reduce_shape:all` | `jnp.all` | refused where NumPy answers | 4 | `all(a(), axis=0, keepdims=True)` | () | ValueError |
 | `reduce_shape:amax` | `jnp.amax` | refused where NumPy answers | 4 | `amax(a(), axis=0, keepdims=True)` | () | ValueError |
 | `reduce_shape:amin` | `jnp.amin` | refused where NumPy answers | 4 | `amin(a(), axis=0, keepdims=True)` | () | ValueError |
@@ -614,8 +616,8 @@ The calls of each rule's grid, and how many differ from NumPy in each library.
 | `tile` | `jnp.tile` | refused where NumPy answers | 42 | `tile(a(0,), -1)` | (0,) | MLIRError |
 | `repeat` | `jnp.repeat` | refused where NumPy answers | 87 | `repeat(a(0,), -1, axis=0)` | (0,) | TypeError |
 | `repeat` | `jnp.repeat` | answers where NumPy refuses | 51 | `repeat(a(), 0, axis=3)` | AxisError | (0,) |
-| `pad` | `jnp.pad` | refused where NumPy answers | 330 | `pad(a(), [(1,)], mode='edge')` | () | ValueError |
-| `pad` | `jnp.pad` | answers where NumPy refuses | 148 | `pad(a(), -1, mode='edge')` | ValueError | () |
+| `pad` | `jnp.pad` | refused where NumPy answers | 333 | `pad(a(), [(1,)], mode='edge')` | () | ValueError |
+| `pad` | `jnp.pad` | answers where NumPy refuses | 152 | `pad(a(), -1, mode='edge')` | ValueError | () |
 | `reduce_shape:all` | `jnp.all` | refused where NumPy answers | 4 | `all(a(), axis=0, keepdims=True)` | () | ValueError |
 | `reduce_shape:amax` | `jnp.amax` | refused where NumPy answers | 4 | `amax(a(), axis=0, keepdims=True)` | () | ValueError |
 | `reduce_shape:amin` | `jnp.amin` | refused where NumPy answers | 4 | `amin(a(), axis=0, keepdims=True)` | () | ValueError |
@@ -673,8 +675,8 @@ The calls of each rule's grid, and how many differ from NumPy in each library.
 | `tile` | `mx.tile` | refused where NumPy answers | 42 | `tile(a(0,), -1)` | (0,) | ValueError |
 | `repeat` | `mx.repeat` | refused where NumPy answers | 529 | `repeat(a(), 0, axis=0)` | (0,) | IndexError |
 | `pad` | `mx.pad` | refused where NumPy answers | 125 | `pad(a(), [(1,)], mode='edge')` | () | TypeError |
-| `pad` | `mx.pad` | answers where NumPy refuses | 137 | `pad(a(), -1, mode='edge')` | ValueError | () |
-| `pad` | `mx.pad` | no counterpart | 2380 | `pad(a(), 0, mode='wrap')` | () | no counterpart |
+| `pad` | `mx.pad` | answers where NumPy refuses | 141 | `pad(a(), -1, mode='edge')` | ValueError | () |
+| `pad` | `mx.pad` | no counterpart | 2720 | `pad(a(), 0, mode='wrap')` | () | no counterpart |
 | `diff` | `mx.diff` | refused where NumPy answers | 172 | `diff(a(), n=0, axis=0)` | () | IndexError |
 | `reduce_shape:all` | `mx.all` | refused where NumPy answers | 4 | `all(a(), axis=0, keepdims=True)` | () | IndexError |
 | `reduce_shape:amax` | `mx.max` | refused where NumPy answers | 4 | `amax(a(), axis=0, keepdims=True)` | () | IndexError |
@@ -750,7 +752,7 @@ The exception classes raised where NumPy refuses, by rule and by the kind shaper
 | `moveaxis` | `moveaxis-count` | `ValueError` | `RuntimeError` | `ValueError` | `ValueError` | `ValueError` | none |
 | `moveaxis` | `moveaxis-one-axis` | none | none | none | none | none | `TypeError` |
 | `outer` | `outer-vectors` | none | `RuntimeError` | none | none | `ValueError` | none |
-| `pad` | `pad-empty-axis` | `ValueError` | none | `ValueError` | `ValueError` | no counterpart | `ValueError` |
+| `pad` | `pad-empty-axis` | `ValueError` | `RuntimeError` | `ValueError` | `ValueError` | no counterpart | `ValueError` |
 | `pad` | `pad-mode` | none | `NotImplementedError` | none | none | no counterpart | none |
 | `pad` | `pad-width` | `ValueError` | `RuntimeError` | `ValueError` | `ValueError` | no counterpart | `TypeError`, `ValueError` |
 | `reduce_shape:all` | `axis-out-of-range` | `AxisError` | `IndexError` | `ValueError` | `ValueError` | `AxisError` | `IndexError` |
@@ -1131,11 +1133,11 @@ MLX, `result_type` of an array of the type with an array of another:
 
 ### Every public name
 
-The 118 names of `shaperules.__all__`:
+The 119 names of `shaperules.__all__`:
 
 - **Measured** (43): `arg_reduce` (through the grid of `reduce_shape` (`argmax`, `argmin`)), `broadcast`, `broadcast_arrays`, `broadcast_pair` (through the grid of `broadcast`), `broadcast_to`, `can_cast` (through element types), `clip`, `column_stack`, `concatenate`, `cumulative`, `diff`, `dot`, `dstack`, `DTYPES` (through element types), `dtypes` (through element types), `expand_dims`, `hstack`, `index`, `inner`, `like`, `matmul`, `moveaxis`, `outer`, `pad`, `product_dtype` (through element types), `reduce` (through the grid of `reduce_shape` (`sum`, `max`, `mean`)), `reduce_dtype` (through element types), `reduce_shape`, `repeat`, `reshape`, `result_type` (through element types), `searchsorted`, `squeeze`, `stack`, `swapaxes`, `tensordot`, `tile`, `transpose`, `ufunc_dtype` (through element types), `ufunc_dtypes` (through element types), `vecdot`, `vstack`, `where`.
 - **Neutral, with no library behaviour** (46): `ANY`, `ANY_RUN`, `AnyDim`, `as_shape`, `Case`, `Cases`, `cases`, `Condition`, `Dim`, `dim`, `DimLike`, `dims`, `Doubt`, `Edit`, `Facts`, `facts`, `Floor`, `fmt`, `fmt_shape`, `Form`, `forms`, `fresh`, `IntArray`, `is_known`, `Known`, `Mask`, `Outcome`, `parse`, `PolyForm`, `Refusal`, `Refused`, `Repair`, `RuleError`, `Run`, `Shape`, `shape`, `ShapeLike`, `ShapeRefused`, `ShapeUnknown`, `Sizes`, `Split`, `substitute`, `substitute_shape`, `sym`, `Unknown`, `UnsupportedArgument`.
-- **Not measured** (29): `Adapter`, `AdapterOp`, `AdapterStep`, `argpartition`, `argwhere`, `Bindings`, `Dialect`, `EdgeEdit`, `flatnonzero`, `FoundRule`, `function_shape`, `functions`, `GraphRepair`, `Layout`, `layout`, `library`, `match_pair`, `match_shapes`, `nonzero`, `normalize_axes`, `normalize_axis`, `partition`, `reduce_shape_names`, `repair_graph`, `repairs`, `requires`, `slice_length`, `StepEdit`, `synthesize_adapter`.
+- **Not measured** (30): `Adapter`, `AdapterOp`, `Adapters`, `AdapterStep`, `argpartition`, `argwhere`, `Bindings`, `Dialect`, `EdgeEdit`, `flatnonzero`, `FoundRule`, `function_shape`, `functions`, `GraphRepair`, `Layout`, `layout`, `library`, `match_pair`, `match_shapes`, `nonzero`, `normalize_axes`, `normalize_axis`, `partition`, `reduce_shape_names`, `repair_graph`, `repairs`, `requires`, `slice_length`, `StepEdit`, `synthesize_adapter`.
 
 <!-- End of the generated part. -->
 

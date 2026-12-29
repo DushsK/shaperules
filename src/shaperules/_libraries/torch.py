@@ -152,7 +152,7 @@ AXES = Axes(
     squeeze_needs_an_axis=None,
 )
 
-JOINS = Joins(empty_1d_operand=EmptyOperand.DROPPED, scalars_first=True, flat_axis=False)
+JOINS = Joins(empty_1d_operand=EmptyOperand.DROPPED, scalars_first=True, flat_axis=False, stack_none_is_zero=False)
 
 PRODUCTS = Products(
     contracted_one_broadcasts=True,
@@ -170,12 +170,13 @@ FUNCTIONS = Functions(
     expand_dims_one_axis=True,
     repeat_scalar_axis=ScalarRepeat.REFUSED,
     repeat_one_count=False,
+    repeat_python_count=False,
     repeat_negative_refused=True,
     tile_negative_refused=False,
     diff_needs_an_axis=True,
     diff_axis_first=False,
     searchsorted_batched=True,
-    pad_constant_only=True,
+    pad_last_axes=frozenset({"edge", "reflect", "wrap"}),
     pad_modes=None,
     pad_negative=PadNegative.CROPS,
     pad_single_widths=True,
@@ -184,6 +185,8 @@ FUNCTIONS = Functions(
     broadcast_needs_shapes=False,
     like_shape=True,
     int_as_shape=frozenset(),
+    reshape_takes_list=True,
+    reshape_negative_unknown=None,
 )
 
 VERSIONS = Versions(oldest=(2, 15), newest=(2, 15))
@@ -206,8 +209,10 @@ ARGUMENTS = Arguments(
     keepdims_after_repeated=frozenset(),
     empty_in_c=frozenset(),
     ravel_axis=frozenset(),
+    ravel_axis_by_dtype=frozenset(),
     numpy_casts=False,
     declared_types=True,
+    int32_arguments=MappingProxyType({}),
 )
 
 TORCH = Library(
@@ -235,7 +240,7 @@ TORCH = Library(
     python_int_words=None,
     ints_in_object_arrays=False,
     methods_refused=frozenset(),
-    operand_axes={},
+    operand_axes={"vecdot": 64},
     arguments=ARGUMENTS,
     raises=raises.TORCH,
 )

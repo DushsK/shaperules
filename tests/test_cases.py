@@ -480,8 +480,6 @@ def test_vecdot_through_the_cases(a: tuple[str, ...], b: tuple[str, ...], axis: 
 @given(shapes(max_rank=3), shapes(max_rank=3), tensordot_axes, facts())
 def test_tensordot_through_the_cases(a: tuple[str, ...], b: tuple[str, ...], axes: object, f: sr.Facts) -> None:
     plain = sr.tensordot(seen(a), seen(b), axes)  # type: ignore[arg-type]
-    if isinstance(plain, Unknown) and "depends on the NumPy version" in plain.reason:
-        return
     answer = _through_cases(plain, f)
     check(
         answer,
@@ -1408,3 +1406,146 @@ def test_advanced_index_cases() -> None:
     written_pair = sr.index((2, 3), ([5], sr.IntArray(("k",))))
     assert isinstance(written_pair, Unknown) and written_pair.cases is not None
     assert str(written_pair.cases.valid) == "k == 0"
+
+
+def test_expanded_bounded_matches_and_stops_at_limit() -> None:
+    # Small cases match expanded() exactly, with exact boundary behavior at limit.
+    ans = sr.index(("n", "m"), (slice(-5, -1), slice(-5, -1)))
+    assert isinstance(ans, Unknown) and ans.cases is not None
+    full = ans.cases.expanded()
+    assert ans.cases._expanded_bounded(len(full)) == full
+    assert ans.cases._expanded_bounded(len(full) - 1) is None
+
+    # Refusals count against the limit too.
+    ref_ans = sr.broadcast(("n", "m"), (3, 4))
+    assert isinstance(ref_ans, Unknown) and ref_ans.cases is not None
+    ref_full = ref_ans.cases.expanded()
+    assert ref_ans.cases._expanded_bounded(len(ref_full)) == ref_full
+    assert ref_ans.cases._expanded_bounded(len(ref_full) - 1) is None
+
+    # 20 distinct axes stop immediately rather than expanding 3**20 combinations.
+    many = sr.index(tuple(f"x{i}" for i in range(20)), (slice(-5, -1),) * 20)
+    assert isinstance(many, Unknown) and many.cases is not None
+    assert many.cases._expanded_bounded(256) is None
+
+    # 6 equal axes collapse at each step to 3 cases within limit.
+    same = sr.index(("n",) * 6, (slice(-5, -1),) * 6)
+    assert isinstance(same, Unknown) and same.cases is not None
+    bounded = same.cases._expanded_bounded(256)
+    assert bounded is not None and len(bounded) == 3
+
+
+@pytest.mark.parametrize(
+    "sl",
+    [slice(1, None), slice(0, 1), slice(4, 5), slice(None, -1)],
+)
+@pytest.mark.parametrize("given", [None, sr.Facts(), sr.Facts().at_least("a", 0)])
+def test_index_always_negative_formula_never_produces_empty_split(
+    sl: slice, given: sr.Facts | None
+) -> None:
+    # Issue #316: `a - 5 - a*a` is negative for every `a`, so `_tidy` drops all slice cases.
+    answer = sr.index(("a - 5 - a*a",), sl, facts=given)
+    if isinstance(answer, Unknown) and answer.cases is not None:
+        assert all(part.cases for part in answer.cases.splits)
+
+
+def test_split_and_cases_under_reject_or_guard_empty_splits() -> None:
+    from shaperules._cases import split
+    from shaperules.cases import Case, Cases, Split
+
+    with pytest.raises(ValueError):
+        split(())
+    # A manually constructed empty Split does not raise IndexError in Cases.under.
+    empty = Cases((Split(()),))
+    assert empty.under(sr.Facts()) == empty
+    # Non-empty case list whose entries all fail `_tidy` falls back to the first answer.
+    impossible = Case(compare("a - 5 - a*a", ">=", 0), Known((sr.dim("a"),)))
+    assert split((impossible,)) == Known((sr.dim("a"),))
+
+
+def test_deeply_nested_condition_operations_at_depth_5000() -> None:
+    # Issue #319: holds, names, under, substitute, Cases.under, and ~ work at depth 5000.
+    from shaperules.cases import Case, Cases, Split
+
+    depth = 5000
+    c = compare("n", ">=", 1)
+    for i in range(depth):
+        part = compare("m", "==", i)
+        c = (c & part) if i % 2 else (c | part)
+
+    def expected_holds(n: int, m: int) -> bool:
+        val = n >= 1
+        for i in range(depth):
+            part_val = m == i
+            val = (val and part_val) if i % 2 else (val or part_val)
+        return val
+
+    for sizes in (
+        {"n": 0, "m": 0},
+        {"n": 1, "m": 1},
+        {"n": 0, "m": depth - 1},
+        {"n": 1, "m": depth - 1},
+        {"n": 1, "m": depth},
+    ):
+        assert c.holds(sizes) is expected_holds(sizes["n"], sizes["m"])
+
+    assert c.names() == ("m", "n")
+    assert str(c).count("(") == str(c).count(")")
+    assert hash(c) == hash(type(c)(c.parts))
+    assert ~c != c
+
+    sub = c.substitute({"n": 1})
+    assert sub.names() == ("m",)
+    assert sub.holds({"m": depth - 1}) is expected_holds(1, depth - 1)
+    assert sub.holds({"m": 1}) is expected_holds(1, 1)
+
+    assert c.under() in (None, True, False)
+
+    cases = Cases((Split((Case(c, Known((1,))), Case(~c, Known((2,))))),))
+    reduced = cases.under(sr.Facts())
+    assert isinstance(reduced, (Known, Cases))
+
+    # Also check substitution when every level changes (fresh nodes not in `_negated`'s cache).
+    fresh = compare("n", ">=", "a")
+    for i in range(depth):
+        part = compare("m", "==", i)
+        fresh = (fresh & part) if i % 2 else (fresh | part)
+    changed = fresh.substitute({"a": 1})
+    assert changed.names() == ("m", "n")
+    assert changed.holds({"n": 1, "m": depth - 1}) is expected_holds(1, depth - 1)
+    assert changed.holds({"n": 1, "m": 1}) is expected_holds(1, 1)
+
+
+def test_deeply_nested_points_facts_and_pins_at_depth_1200() -> None:
+    from shaperules import _points
+    from shaperules.cases import AllOf, AnyOf
+
+    a, b = sr.dims.sym("a"), sr.dims.sym("b")
+    depth = 1200
+    cond = compare(a, ">=", 1)
+    for i in range(depth):
+        leaf = compare(a, "!=", i + 2) if i % 2 == 0 else compare(b, "!=", i + 2)
+        cond = (cond & leaf) if i % 2 == 0 else (cond | leaf)
+
+    f = _points.seeing(sr.Facts().at_least("a", 0), ["a", "b"])
+    assert cond.under(f) in (None, True, False)
+    seen = f._seen
+    assert seen is not None
+    points, _ = seen
+    bits = points.where(cond)
+    assert isinstance(bits, int)
+    assert points.where(cond) == bits
+
+    all_c = compare(a, ">=", 1)
+    for i in range(depth):
+        all_c = AllOf((all_c, compare(a, "!=", i + 2)))
+    assert all_c.as_facts() is not None
+    assert all_c.facts_part() is not None
+    assert all_c.pins() == {}
+
+    wrapped = compare(a, "==", 7)
+    for _ in range(depth):
+        wrapped = AnyOf((wrapped,))
+    assert wrapped.as_facts() is not None
+    assert wrapped.facts_part() is not None
+    assert wrapped.pins() == {"a": 7}

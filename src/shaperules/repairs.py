@@ -19,11 +19,12 @@ from __future__ import annotations
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 from . import forms
 from ._gate import gated
-from .dims import AnyDim, Run, Shape, ShapeLike, as_shape, equal, names, run_at, run_names
+from ._read import _AxisInt
+from .dims import AnyDim, Dim, Run, Shape, ShapeLike, as_shape, equal, names, run_at, run_names
 from .elementwise import broadcast, matmul
 from .facts import Facts
 from .outcome import Known, Outcome
@@ -118,7 +119,7 @@ def repairs(
     operands: Sequence[ShapeLike | str],
     expect: ShapeLike | str | None = None,
     *,
-    axis: int | None = 0,
+    axis: _AxisInt | None = 0,
     facts: Facts | None = None,
 ) -> tuple[Repair, ...]:
     """The small edits of a call's operands after which the rule answers `Known`.
@@ -135,6 +136,7 @@ def repairs(
     with `result` for every assignment of the names the facts allow. A
     repair none of whose edits is needed for its result is left out: when
     fewer of its edits give the same `result`, only those are returned.
+    Shapes are compared under `facts`: `(n,)` is `(m,)` where `n == m`.
 
     Several repairs can be valid and mean different things: `a[..., None]`
     and `b.swapaxes(-1, -2)` both make `(n,)` and `(n, k)` broadcast, to
@@ -191,7 +193,8 @@ def repairs(
         raise ValueError(f"{name} takes no axis")
     if name == "stack" and axis is None:
         raise ValueError("stack takes an integer axis, not None")
-    wanted = None if expect is None else as_shape(expect)
+    same = _one_spelling(facts)
+    wanted = None if expect is None else same(as_shape(expect))
 
     bound = _bound_names(facts)
 
@@ -220,16 +223,19 @@ def repairs(
         result = asked[shapes]
         if result is None:
             continue
-        key = frozenset(edits)
-        proven[key] = result
-        if not first or (wanted is not None and not _matches(result, wanted)):
+        gives = proven[frozenset(edits)] = same(result)
+        if not first or (wanted is not None and not _matches(gives, wanted, facts, open_run=False)):
             continue
         # An edit that is not needed: fewer of these edits give the same result.
         fewer = (frozenset(part) for n in range(len(edits)) for part in itertools.combinations(edits, n))
-        if any(proven.get(part) == result for part in fewer):
+        if any(proven.get(part) == gives for part in fewer):
             continue
         found.append(Repair(edits, shapes, result))
-    return tuple(sorted(found, key=lambda r: _order(r, original)))
+    # Operands the facts make equal are given once, by the first of the repairs that leave them so.
+    once: dict[tuple[Shape, ...], Repair] = {}
+    for repair in sorted(found, key=lambda r: _order(r, original)):
+        once.setdefault(tuple(map(same, repair.operands)), repair)
+    return tuple(once.values())
 
 
 def _bound_names(facts: Facts | None) -> frozenset[str]:
@@ -367,17 +373,66 @@ def _axis(shape: Shape, index: int) -> int:
     return index if at is not None and index < at else index - len(shape)
 
 
-def _matches(result: Shape, wanted: Shape) -> bool:
-    """Whether a result is the shape expected; `ANY` expected is any size, `ANY_RUN` any run."""
+def _one_spelling(facts: Facts | None) -> Callable[[Shape], Shape]:
+    """A function that writes two shapes alike where they are proven equal: each size as the first one equal to it.
+
+    A run and an `ANY` stay as they are.
+    """
+    spelled: dict[Dim, Dim] = {}
+
+    def first(size: Dim | Run) -> Dim | Run:
+        if isinstance(size, Run):
+            return size
+        if size not in spelled:
+            spelled[size] = next((one for one in dict.fromkeys(spelled.values()) if equal(size, one, facts)), size)
+        return spelled[size]
+
+    return lambda shape: tuple(map(first, shape))
+
+
+def _open_run(wanted: Shape) -> int | None:
+    """Where `wanted` holds a run of any length: one with a name is an axis like the others."""
+    at = run_at(wanted)
+    return at if at is not None and cast(Run, wanted[at]).name is None else None
+
+
+def _fits(
+    result: Shape, wanted: Shape, alike: Callable[[Dim, Dim], bool], *, open_run: bool = True
+) -> bool:
+    """Compare two shapes axis by axis.
+
+    With `open_run=True`, an unnamed run in `wanted` takes any stretch of
+    `result`, an empty one too. With `open_run=False`, it matches any single
+    `Run` axis.
+    """
+    if open_run:
+        at = _open_run(wanted)
+        if at is not None:
+            before, after = wanted[:at], wanted[at + 1:]
+            rest = len(result) - len(after)
+            return (
+                at <= rest
+                and _fits(result[:at], before, alike, open_run=True)
+                and _fits(result[rest:], after, alike, open_run=True)
+            )
     if len(result) != len(wanted):
         return False
     for got, want in zip(result, wanted, strict=True):
         if isinstance(want, Run):
             if not isinstance(got, Run) or (want.name is not None and got != want):
                 return False
-        elif isinstance(got, Run) or (not isinstance(want, AnyDim) and (isinstance(got, AnyDim) or got != want)):
+        elif isinstance(got, Run) or (
+            not isinstance(want, AnyDim) and (isinstance(got, AnyDim) or not alike(got, want))
+        ):
             return False
     return True
+
+
+def _matches(
+    result: Shape, wanted: Shape, facts: Facts | None = None, *, open_run: bool = True
+) -> bool:
+    """Return True when `result` is proven to match `wanted`, allowing `ANY` and `ANY_RUN`."""
+    return _fits(result, wanted, lambda got, want: equal(got, want, facts), open_run=open_run)
 
 
 def _order(repair: Repair, original: tuple[Shape, ...]) -> tuple[int, bool, bool]:
@@ -389,5 +444,6 @@ def _order(repair: Repair, original: tuple[Shape, ...]) -> tuple[int, bool, bool
 
 
 def _ones(shape: Shape) -> int:
+    """Count literal size-1 axes in `shape`."""
     return sum(1 for d in shape if isinstance(d, int) and d == 1)
 

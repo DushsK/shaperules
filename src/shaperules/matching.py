@@ -21,19 +21,20 @@ the names then? `match_shapes` answers it, as a rule does:
   every axis holds under the bindings.
 - `Refused(refusal)`: no sizes of the names make the shapes fit. The
   refusal's `kind` starts with `match-`.
-- `Unknown(reason)`: the shapes fit for some sizes, and they do not fix
-  every name, as an axis of size 5 written `a + b` does not.
+- `Unknown(reason)`: the shapes fit for some sizes and do not fix every
+  name (as an axis of size 5 written `a + b` does not), or the solver
+  did not decide the system.
 
 It is pure arithmetic over the shapes: no NumPy, no other library.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from . import forms
+from . import _smt, forms
 from ._read import is_scalar_int
 from .dims import AnyDim, Dim, Run, Shape, ShapeLike, _integers, _run_sizes, as_shape, fmt, fmt_shape, normalize, run_at
 from .facts import Facts
@@ -86,9 +87,9 @@ class Bindings:
     def __hash__(self) -> int:
         return hash((tuple(self.dims.items()), tuple(self.runs.items())))
 
-    def __reduce__(self) -> tuple[type[Bindings], tuple[dict[str, int], dict[str, tuple[int, ...]]]]:
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         # A read-only mapping is not pickled: the bindings are rebuilt from plain ones.
-        return (Bindings, (dict(self.dims), dict(self.runs)))
+        return forms.pickled(Bindings, (dict(self.dims), dict(self.runs)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,7 +106,7 @@ class _Axis:
         return f"{self.operand} axis {self.axis}"
 
 
-_DONE, _BOUND, _WAIT = "done", "bound", "wait"
+_DONE, _BOUND, _WAIT, _OPEN, _UNDECIDED = "done", "bound", "wait", "open", "undecided"
 
 
 def match_shapes(
@@ -139,8 +140,9 @@ def match_shapes(
     The operands are read in order, each axis from the first, and every
     formula left waiting is tried again once a name is bound, until no
     name is. Any waiting axes that remain are solved jointly with Z3:
-    a system with no solution is refused, and names forced to one
-    unique integer are bound and propagation resumes. If `facts` are
+    a system proven to have no solution is refused, names forced to one
+    unique integer are bound and propagation resumes, and a system the
+    solver did not decide answers `Unknown`. If `facts` are
     given and axes still wait, Z3 solves the remaining axes together
     with the facts, binding only names that appear in the patterns.
 
@@ -162,7 +164,8 @@ def match_shapes(
         `Known(Bindings)` when every name is bound and every axis holds;
         `Refused` when the shapes cannot fit, with a refusal whose `kind`
         starts with `match-`; `Unknown` when they fit for some sizes and
-        do not fix every name. Its `reason` names the names left, the
+        do not fix every name, or when the solver did not decide the
+        system. Its `reason` names the names left, the
         axes that hold them and the names bound; it has no likely reading.
 
     Raises:
@@ -255,6 +258,7 @@ def match_shapes(
     if drained is not None:
         return drained
 
+    undecided = False
     if waiting:
         clash = _clash(waiting, sizes, origin)
         if clash is not None:
@@ -262,7 +266,8 @@ def match_shapes(
         solved = _smt_solve(waiting, sizes, origin)
         if isinstance(solved, Refused):
             return solved
-        if solved:
+        undecided = solved == _UNDECIDED
+        if solved == _BOUND:
             drained = _drain()
             if drained is not None:
                 return drained
@@ -274,7 +279,8 @@ def match_shapes(
             solved = _smt_solve(waiting, sizes, origin, facts=facts)
             if isinstance(solved, Refused):
                 return solved
-            if solved:
+            undecided = solved == _UNDECIDED
+            if solved == _BOUND:
                 drained = _drain()
                 if drained is not None:
                     return drained
@@ -282,7 +288,7 @@ def match_shapes(
                 if broken is not None:
                     return broken
     if waiting:
-        return Unknown(_open(waiting, sizes))
+        return Unknown(_open(waiting, sizes, undecided=undecided))
     return Known(Bindings(sizes, runs))
 
 
@@ -292,17 +298,16 @@ def _smt_solve(
     origin: dict[str, str],
     *,
     facts: Facts | None = None,
-) -> Refused | bool:
+) -> Refused | str:
     """Solve waiting axes (optionally with `facts`) via Z3; bind uniquely pinned pattern names."""
-    from . import _smt
-
     eqs: list[tuple[Dim | int, Dim | int]] = []
     free_names: set[str] = set()
     by_name: dict[str, list[str]] = {}
     for item in waiting:
         rest = forms.substitute(item.size, sizes)
         eqs.append((rest, item.actual))
-        for n in forms.names(rest):
+        # A name may leave the formula with the sizes in it, as `m` leaves `n*m` where `n` is 0, and the facts fix it.
+        for n in forms.names(item.size):
             if n not in sizes:
                 free_names.add(n)
                 by_name.setdefault(n, []).append(item.where)
@@ -319,13 +324,15 @@ def _smt_solve(
         if facts is not None:
             return refused("match-facts", f"no sizes satisfy {axes} and {facts!r}")
         return refused("match-size", f"no sizes satisfy {axes}")
+    if verdict == "unknown":
+        return _UNDECIDED
     if not pinned:
-        return False
+        return _OPEN
     for name, value in pinned.items():
         sizes[name] = value
         where = ", ".join(dict.fromkeys(by_name[name]))
         origin[name] = where if facts is None else f"{where} and facts"
-    return True
+    return _BOUND
 
 
 def _step(item: _Axis, sizes: dict[str, int], origin: dict[str, str]) -> Refused | str:
@@ -438,14 +445,15 @@ def _broken(
     return refused("match-facts", f"{why} breaks {facts!r}")
 
 
-def _open(waiting: list[_Axis], sizes: Mapping[str, int]) -> str:
+def _open(waiting: list[_Axis], sizes: Mapping[str, int], *, undecided: bool = False) -> str:
     """The reason of an `Unknown`: the names left, the axes that hold them, and the names bound."""
     left = sorted({n for item in waiting for n in forms.names(item.size) if n not in sizes})
     axes = "; ".join(
         f"{item.where} is {item.actual} = {fmt(normalize(forms.substitute(item.size, sizes)))}" for item in waiting
     )
     bound = ", ".join(f"{name} = {value}" for name, value in sorted(sizes.items()))
-    return f"the shapes do not fix {', '.join(left)}: {axes}" + (f"; bound: {bound}" if bound else "")
+    lead = "could not decide whether the shapes fix" if undecided else "the shapes do not fix"
+    return f"{lead} {', '.join(left)}: {axes}" + (f"; bound: {bound}" if bound else "")
 
 
 def _given(named: Sequence[str], sizes: Mapping[str, int], origin: Mapping[str, str], lead: str = "") -> str:

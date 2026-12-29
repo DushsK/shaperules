@@ -29,13 +29,16 @@ condition: wherever `necessary` fails, the chain certainly raises.
 """
 from __future__ import annotations
 
+import functools
+import inspect
+import itertools
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeAlias, cast
 
 from . import axes, elementwise, forms, functions, indexing, layout, products, reshaping
-from ._gate import gated, is_scalar_int
+from ._gate import _allow_wide_shapes, gated, is_scalar_int
 from .cases import (
     FALSE,
     TRUE,
@@ -44,6 +47,7 @@ from .cases import (
     Compare,
     Condition,
     Divides,
+    _is_small,
     all_of,
     any_of,
     compare,
@@ -55,10 +59,17 @@ from .dims import (
     Run,
     Shape,
     ShapeLike,
+    Sizes,
     _difference,
     as_shape,
+    at_least,
+    equal,
+    mul,
     names,
+    never_negative,
+    sub,
     substitute_shape,
+    unequal,
 )
 from .facts import Contradiction, Facts
 from .forms import PolyForm
@@ -81,8 +92,17 @@ _SCALAR_RULES: frozenset[str] = frozenset({
 })
 """Rules whose NumPy call gives a NumPy scalar, not an array, where the result has no axes: `x @ x` of 1-d `x`."""
 
-_SCALAR_KEEPING: frozenset[str] = frozenset({"moveaxis", "squeeze", "swapaxes", "transpose"})
-"""View rules that give a NumPy scalar back for a NumPy scalar: `numpy.transpose(x @ x)`."""
+_SCALAR_KEEPING: frozenset[str] = frozenset({"diff", "moveaxis", "squeeze", "swapaxes", "transpose"})
+"""Rules that give their operand back where it has no axes, a NumPy scalar for a NumPy scalar: `numpy.transpose(x @ x)`.
+
+`numpy.diff` takes an operand with no axes for `n=0` only, and gives back
+what it was given.
+"""
+
+_ARRAY_KEEPING: frozenset[str] = frozenset({
+    "median", "nanmedian", "nanpercentile", "nanquantile", "percentile", "quantile",
+})
+"""Reductions that give an array, not a NumPy scalar, for `keepdims=True` of an operand with no axes (NumPy 2.5)."""
 
 _C_ORDER_RULES: frozenset[str] = frozenset({
     "arg_reduce", "argpartition", "flatnonzero", "outer", "repeat", "searchsorted", "tensordot",
@@ -110,9 +130,12 @@ class _Scalar:
     """A NumPy scalar a step gives in place of an array with no axes, under `no_copy=True`.
 
     A scalar has no buffer a later view could keep: `reshape` and `ravel`
-    of one always copy. `maybe` marks a call that may give a scalar or an
-    array with no axes, such as `function_shape` by name, so a view of its
-    result is left open.
+    of one always copy. `maybe` marks the result of a call that may give a
+    scalar or an array with no axes, so a `reshape` or `ravel` of it is left
+    open. Three kinds of call do: `function_shape`, which takes any name;
+    `broadcast`, which stands for a ufunc such as `x + y`, a scalar, and for
+    the shape alone; and `median` or a quantile with `keepdims=True`, an
+    array in NumPy 2.5, also where `reduce` stands for it.
     """
 
     maybe: bool = False
@@ -129,21 +152,60 @@ _SCALAR = _Scalar()
 class _Unlaid:
     """A result whose layout `no_copy=True` does not know, where it may not be in C order (#230).
 
-    A view of it is still a view, but a `reshape` or `ravel` of it may copy,
-    so that is left open, with `reason`. It keeps the result's `shape`, which
-    the paths are merged by in place of a layout's.
+    A view of it is still a view, but a `reshape` that joins axes or a
+    `ravel` of it may copy, so that is left open, with `reason`. It keeps the
+    result's `shape`, which the paths are merged by in place of a layout's.
+    Where `unless` holds, the result is in C order all the same.
     """
 
     reason: str
     shape: Shape
+    unless: Condition = FALSE
 
     def _substitute(self, sizes: Mapping[str, int]) -> _Unlaid:
-        return _Unlaid(self.reason, substitute_shape(self.shape, sizes))
+        return _Unlaid(self.reason, substitute_shape(self.shape, sizes), self.unless.substitute(sizes))
 
 
-_Held = Layout | _Scalar | _Unlaid | None
+@dataclass(frozen=True)
+class _Laid:
+    """An array of a known layout, under `no_copy=True`.
+
+    The layout says where the elements lie. An array with none has strides
+    too, and `numpy.sum` over its empty axis lays out the result, which has
+    elements, by them (#301). They are those of `layout`, with a size 0 read
+    as 1 in each product of sizes, or all 0. `unsure` says that they may be
+    others where the array has no elements: a `reshape` may have made new
+    ones, in C order, where `layout` says another order, and a slice with a
+    step that leaves nothing keeps the stride of its axis.
+    """
+
+    layout: Layout
+    unsure: bool = False
+
+    @property
+    def shape(self) -> Shape:
+        return self.layout.shape
+
+    def _substitute(self, sizes: Mapping[str, int]) -> _Laid:
+        made = self.layout._substitute(sizes)
+        if 0 in made.shape and 0 not in self.shape and _c_laid(self, Facts()):
+            # The strides are products with this size in them, which NumPy reads as 1.
+            return _in_c_order(made.shape, made.offset)
+        return _Laid(made, self.unsure)
+
+
+_Held = _Laid | _Scalar | _Unlaid | None
 """What `no_copy=True` follows of a value: its layout, a NumPy scalar, a layout it does not know, or None where a run
 of axes has none."""
+
+_Source = Layout | _Scalar | _Unlaid | None
+"""What an adapter reads: a `_Held`, with the layout alone, which settles every view of it."""
+
+_RESHAPES: frozenset[str] = frozenset({"expand_dims", "ravel", "reshape"})
+"""View rules that NumPy runs as a `reshape`, which may give an array with no elements new strides."""
+
+_ORDER_KEEPING: frozenset[str] = frozenset({"expand_dims", "reshape", "squeeze"})
+"""View rules whose view of an array in C order is in C order too."""
 
 _SHAPE_RULES: Mapping[str, Callable[..., Outcome[Any]]] = MappingProxyType({
     # Axes.
@@ -215,6 +277,30 @@ class Ref:
             raise ValueError(f"a step reference cannot be negative: {self.to}")
 
 
+def _snapshot(value: Any) -> Any:
+    """Defensively copy mutable containers so caller mutations cannot alter a `Step`."""
+    kind = type(value)
+    if kind is list:
+        return [_snapshot(item) for item in value]
+    if kind is tuple:
+        return tuple(_snapshot(item) for item in value)
+    if kind is dict or kind is MappingProxyType:
+        return MappingProxyType({k: _snapshot(v) for k, v in value.items()})
+    return value
+
+
+def _thaw(value: Any) -> Any:
+    """Undo `MappingProxyType` snapshots so `Step.__reduce__` stays picklable."""
+    kind = type(value)
+    if kind is MappingProxyType or kind is dict:
+        return {k: _thaw(v) for k, v in value.items()}
+    if kind is list:
+        return [_thaw(item) for item in value]
+    if kind is tuple:
+        return tuple(_thaw(item) for item in value)
+    return value
+
+
 def _step(rule: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Step:
     return Step(rule, *args, **kwargs)
 
@@ -236,16 +322,35 @@ class Step:
     def __init__(self, rule: str, *args: Any, **kwargs: Any) -> None:
         if type(rule) is not str:
             raise TypeError(f"a step's rule is a rule's name as a str, not {type(rule).__name__}")
+        if not args and "args" in kwargs and "kwargs" in kwargs:
+            extra = set(kwargs) - {"args", "kwargs"}
+            if extra:
+                names_str = ", ".join(repr(name) for name in sorted(extra))
+                raise TypeError(f"unexpected keyword argument(s) {names_str} alongside args and kwargs")
+            raw_args = kwargs["args"]
+            raw_kwargs = kwargs["kwargs"]
+            if not isinstance(raw_args, tuple):
+                raise TypeError(f"a step's args must be a tuple, not {type(raw_args).__name__}")
+            if not isinstance(raw_kwargs, Mapping):
+                raise TypeError(f"a step's kwargs must be a mapping, not {type(raw_kwargs).__name__}")
+            args = raw_args
+            kwargs = dict(raw_kwargs)
+        elif "args" in kwargs or "kwargs" in kwargs:
+            bad = "args" if "args" in kwargs else "kwargs"
+            raise TypeError(
+                f"Step() cannot take rule keyword {bad!r}; pass positional operands and rule keywords, "
+                "or both args= and kwargs="
+            )
         if "facts" in kwargs:
             raise ValueError("pass facts to requires, not to a Step")
         object.__setattr__(self, "rule", rule)
-        object.__setattr__(self, "args", args)
-        object.__setattr__(self, "kwargs", MappingProxyType(dict(kwargs)))
+        object.__setattr__(self, "args", _snapshot(args))
+        object.__setattr__(self, "kwargs", MappingProxyType({k: _snapshot(v) for k, v in kwargs.items()}))
 
     def __reduce__(
         self,
     ) -> tuple[Callable[[str, tuple[Any, ...], dict[str, Any]], Step], tuple[str, tuple[Any, ...], dict[str, Any]]]:
-        return (_step, (self.rule, self.args, dict(self.kwargs)))
+        return (_step, (self.rule, _thaw(self.args), _thaw(self.kwargs)))
 
 
 def _chain(inputs: dict[str, Shape], steps: tuple[Step, ...], layouts: dict[str, Layout]) -> Chain:
@@ -339,6 +444,11 @@ def _guard_parts(
     return GuardParts(same, MappingProxyType(solved), bounds, divides, other)
 
 
+def _guard_parts_in_order(same: tuple[frozenset[str], ...], *rest: Any) -> GuardParts:
+    """`_guard_parts`, for names that may sort in another order than when the classes were sorted."""
+    return _guard_parts(tuple(sorted(same, key=sorted)), *rest)
+
+
 @dataclass(frozen=True, slots=True)
 class GuardParts:
     """The parts of a guard or path condition, for clients that write type annotations.
@@ -366,13 +476,9 @@ class GuardParts:
     divides: tuple[Divides, ...]
     other: Condition
 
-    def __reduce__(
-        self,
-    ) -> tuple[
-        Callable[[tuple[frozenset[str], ...], dict[str, Dim], Facts, tuple[Divides, ...], Condition], GuardParts],
-        tuple[tuple[frozenset[str], ...], dict[str, Dim], Facts, tuple[Divides, ...], Condition],
-    ]:
-        return (_guard_parts, (self.same, dict(self.solved), self.bounds, self.divides, self.other))
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        args = (self.same, dict(self.solved), self.bounds, self.divides, self.other)
+        return forms.pickled(_guard_parts, args, again=_guard_parts_in_order)
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,7 +517,10 @@ class Open:
         step: The 0-based index of the step that left this path open.
         when: The path's condition when it stopped.
         reason: Why it stopped: the step's `Unknown.reason`, `"too many cases"`
-            when the pass exceeded `max_paths`, or a note about a fresh size.
+            when the pass exceeded `max_paths`, `"too many comparisons"` when
+            the conditions of its paths grew too long, `"too many layout cases"`
+            when the cases of one view did under `no_copy=True`, or a note about a
+            fresh size.
     """
 
     step: int
@@ -486,6 +595,11 @@ def _resolve(value: Any, shapes: Mapping[str | int, Shape]) -> Any:
     return value
 
 
+def _wide_ids(value: Any, shapes: Mapping[str | int, Shape]) -> tuple[int, ...]:
+    """Object ids of shapes resolved from earlier steps (`Ref(int)`) inside `value`."""
+    return tuple(id(shapes[ref.to]) for ref in _refs(value) if isinstance(ref.to, int))
+
+
 def _live_after(steps: tuple[Step, ...]) -> tuple[tuple[str | int, ...], ...]:
     """For each step `s`, the keys (`str` inputs or `int` step indices) still read after step `s`."""
     count = len(steps)
@@ -525,9 +639,49 @@ def _carry_pins(when: Condition) -> tuple[Condition, dict[str, int]]:
     return rebuilt, pins
 
 
-def _fresh_in(condition: Condition, input_names: frozenset[str]) -> tuple[str, ...]:
-    """Fresh names minted by a rule (`#` in name, not in the chain's inputs) mentioned in `condition`."""
-    return tuple(name for name in condition.names() if "#" in name and name not in input_names)
+def _minted(chain: Chain) -> frozenset[str]:
+    """The fresh names no caller knows before the chain runs: the lengths of the masks in its steps, `k#1`.
+
+    Any other fresh name is the caller's own, as is a length that a shape of
+    `inputs` holds: from an argument of a step, from `expect` or from a fact.
+    `~Mask((p,))` has the length `p - k#1`, whose `p` is the caller's too.
+    """
+    lengths = {
+        name
+        for step in chain.steps
+        for mask in _masks((step.args, *step.kwargs.values()))
+        for name in set(names(mask.length)).difference(*map(names, mask.shape)) if "#" in name
+    }
+    return frozenset(lengths.difference(*(names(shape) for shape in chain.inputs.values()))) if lengths else frozenset()
+
+
+def _masks(value: Any) -> Iterator[indexing.Mask]:
+    stack: list[Any] = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, indexing.Mask):
+            yield item
+        elif type(item) is list or type(item) is tuple:
+            stack.extend(reversed(item))
+
+
+def _told(minted: frozenset[str], facts: Facts) -> dict[str, int | PolyForm]:
+    """What the facts say the names of `minted` are, for those they fix to a size that holds none of them."""
+    told: dict[str, int | PolyForm] = {}
+    for name in minted if facts._fixed else ():
+        value = facts._fixed.get(name, forms.atom(name))
+        if forms.as_name(value) in minted:
+            # Of equal names the facts keep the first in order, which may be the mask's: `m` is written `k#1`.
+            known = sorted(one for one, other in facts._fixed.items() if other == value and one not in minted)
+            value = forms.atom(known[0]) if known else value
+        if minted.isdisjoint(names(value)):
+            told[name] = value
+    return told
+
+
+def _fresh_in(condition: Condition, minted: frozenset[str]) -> tuple[str, ...]:
+    """The names of `minted` (`_minted`) that `condition` mentions."""
+    return tuple(name for name in condition.names() if name in minted) if minted else ()
 
 
 def _opposite(condition: Condition) -> Condition:
@@ -544,31 +698,7 @@ def _clause_parts(condition: Condition) -> list[Condition]:
     return [condition]
 
 
-def _tidy_guard(condition: Condition) -> Condition:
-    """Apply `(A & X) | (A & ~X & B) -> (A & X) | (A & B)` and `A | (A & B) -> A` until fixed point."""
-    if isinstance(condition, AllOf):
-        tidied = [_tidy_guard(part) for part in condition.parts]
-        if all(new is old for new, old in zip(tidied, condition.parts, strict=True)):
-            return condition
-        return all_of(*tidied)
-    if not isinstance(condition, AnyOf) or len(condition.parts) <= 1:
-        return condition
-
-    # Flatten nested AnyOfs after tidying each child.
-    raw: list[Condition] = []
-    for part in condition.parts:
-        clean = _tidy_guard(part)
-        if clean == TRUE:
-            return TRUE
-        if clean == FALSE:
-            continue
-        if isinstance(clean, AnyOf):
-            raw.extend(clean.parts)
-        else:
-            raw.append(clean)
-    if not raw:
-        return FALSE
-
+def _tidy_clauses(raw: list[Condition]) -> Condition:
     clauses: list[list[Condition]] = [_clause_parts(part) for part in raw]
     sets: list[set[Condition]] = [set(parts) for parts in clauses]
 
@@ -603,40 +733,105 @@ def _tidy_guard(condition: Condition) -> Condition:
                 opp_parts = opp.parts if isinstance(opp, AllOf) else (opp,)
                 if not opp_parts:
                     continue
+                si_rest = si - {lit}
+                # Drop only what `not X` adds to `A`: `not (a >= 3 or a == 0)` is `a <= 2 and a >= 1`,
+                # and where `A` holds `a >= 1` too, dropping that leaves `B` alone, which is wider.
+                drop = set(opp_parts) - si_rest
+                if not drop:
+                    continue
                 for j in range(len(clauses)):
                     if i == j:
                         continue
                     sj = sets[j]
-                    if all(p in sj for p in opp_parts) and all(p in sj for p in si if p != lit):
-                        # Drop only what `not X` adds to `A`: `not (a >= 3 or a == 0)` is `a <= 2 and a >= 1`,
-                        # and where `A` holds `a >= 1` too, dropping that leaves `B` alone, which is wider.
-                        drop = set(opp_parts) - (si - {lit})
-                        if not drop:
-                            continue
+                    if all(p in sj for p in opp_parts) and all(p in sj for p in si_rest):
                         clauses[j] = [p for p in clauses[j] if p not in drop]
                         sets[j] = sj - drop
                         if not sets[j]:
                             return TRUE
                         changed = True
-            if changed:
-                break
 
     rebuilt = [all_of(*parts) for parts in clauses]
     return any_of(*rebuilt)
 
 
+def _tidy_guard(condition: Condition) -> Condition:
+    """Apply `(A & X) | (A & ~X & B) -> (A & X) | (A & B)` and `A | (A & B) -> A` until fixed point."""
+    if not (isinstance(condition, AllOf) or (isinstance(condition, AnyOf) and len(condition.parts) > 1)):
+        return condition
+    stack: list[tuple[AllOf | AnyOf, int, list[Condition]]] = [(condition, 0, [])]
+    result: Condition | None = None
+    while stack:
+        node, idx, built = stack[-1]
+        if result is not None:
+            clean = result
+            result = None
+            if isinstance(node, AnyOf) and clean == TRUE:
+                stack.pop()
+                result = TRUE
+                continue
+            built.append(clean)
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if isinstance(part, AllOf) or (isinstance(part, AnyOf) and len(part.parts) > 1):
+                stack[-1] = (node, idx, built)
+                stack.append((part, 0, []))
+                break
+            if isinstance(node, AnyOf) and part == TRUE:
+                stack.pop()
+                result = TRUE
+                break
+            built.append(part)
+        else:
+            stack.pop()
+            if isinstance(node, AllOf):
+                if all(new is old for new, old in zip(built, parts, strict=True)):
+                    result = node
+                else:
+                    result = all_of(*built)
+            else:
+                raw: list[Condition] = []
+                for clean in built:
+                    if clean == FALSE:
+                        continue
+                    if isinstance(clean, AnyOf):
+                        raw.extend(clean.parts)
+                    else:
+                        raw.append(clean)
+                result = _tidy_clauses(raw) if raw else FALSE
+    assert result is not None
+    return result
+
+
 def _generic(condition: Condition) -> Condition:
     """Drop each part of an `"or"` that pins a name to 0 or 1 (the reading `Unknown.likely` takes)."""
-    if isinstance(condition, AllOf):
-        return all_of(*(_generic(part) for part in condition.parts))
-    if isinstance(condition, AnyOf):
-        kept = [
-            _generic(part)
-            for part in condition.parts
-            if not any(value in (0, 1) for value in part.pins().values())
-        ]
-        return any_of(*kept)
-    return condition
+    if not isinstance(condition, (AllOf, AnyOf)):
+        return condition
+    stack: list[tuple[AllOf | AnyOf, int, list[Condition]]] = [(condition, 0, [])]
+    result: Condition | None = None
+    while stack:
+        node, idx, built = stack[-1]
+        if result is not None:
+            built.append(result)
+            result = None
+        is_any = isinstance(node, AnyOf)
+        parts = node.parts
+        while idx < len(parts):
+            part = parts[idx]
+            idx += 1
+            if is_any and any(value in (0, 1) for value in part.pins().values()):
+                continue
+            if isinstance(part, (AllOf, AnyOf)):
+                stack[-1] = (node, idx, built)
+                stack.append((part, 0, []))
+                break
+            built.append(part)
+        else:
+            stack.pop()
+            result = any_of(*built) if is_any else all_of(*built)
+    assert result is not None
+    return result
 
 
 def _conjunct_key(condition: Condition) -> object:
@@ -650,26 +845,60 @@ def _conjunct_key(condition: Condition) -> object:
 
 def _factor_common(condition: Condition) -> list[Condition]:
     """Flatten a condition into top-level conjuncts, factoring out conjuncts shared by every clause of an `"or"`."""
-    if condition == TRUE:
-        return []
-    if isinstance(condition, AllOf):
-        out: list[Condition] = []
-        for part in condition.parts:
-            out.extend(_factor_common(part))
-        return out
-    if not isinstance(condition, AnyOf) or len(condition.parts) <= 1:
-        return [condition]
+    out: list[Condition] = []
+    stack: list[Condition] = [condition]
+    while stack:
+        item = stack.pop()
+        if item == TRUE:
+            continue
+        if isinstance(item, AllOf):
+            stack.extend(reversed(item.parts))
+        elif not isinstance(item, AnyOf) or len(item.parts) <= 1:
+            out.append(item)
+        else:
+            common, rests = _split_common(item.parts)
+            if not common:
+                out.append(item)
+            else:
+                rest = _tidy_guard(any_of(*rests))
+                out.extend(common)
+                if rest != TRUE:
+                    out.append(rest)
+    return out
 
-    clauses = [_clause_parts(part) for part in condition.parts]
-    key_maps = [{_conjunct_key(lit): lit for lit in clause} for clause in clauses]
-    shared_keys = [key for key in key_maps[0] if all(key in km for km in key_maps[1:])]
-    if not shared_keys:
-        return [condition]
-    shared_set = set(shared_keys)
-    common = [key_maps[0][key] for key in shared_keys]
-    remainders = [all_of(*(lit for lit in clause if _conjunct_key(lit) not in shared_set)) for clause in clauses]
-    rest = _tidy_guard(any_of(*remainders))
-    return common if rest == TRUE else [*common, rest]
+
+def _split_common(conditions: Sequence[Condition]) -> tuple[list[Condition], list[Condition]]:
+    """The parts that every one of `conditions` states, and what each of them states besides."""
+    clauses = [{_conjunct_key(part): part for part in _clause_parts(condition)} for condition in conditions]
+    common = {key: part for key, part in clauses[0].items() if all(key in clause for clause in clauses[1:])}
+    if not common:
+        return [], list(conditions)
+    rests = [all_of(*(part for key, part in clause.items() if key not in common)) for clause in clauses]
+    return list(common.values()), rests
+
+
+def _either(*conditions: Condition) -> Condition:
+    """The conditions joined by "or", a long one with what they all state written once: `A and (B or C)`.
+
+    Paths that meet share the steps before they split. As `(A and B) or (A and C)`, with `A` the condition of those
+    steps, a guard would double at each step where paths split and meet again. A short one is written out, a clause for
+    each path: it reads well, and `_tidy_guard` simplifies clauses beside each other.
+    """
+    if _is_small(AnyOf(conditions)):
+        return any_of(*conditions)
+    common, rests = _split_common(conditions)
+    return all_of(*common, any_of(*rests))
+
+
+def _ways(when: Condition, depth: int = 2) -> tuple[Condition, ...]:
+    """The conditions that `_either` joined, and those joined in them, `depth` levels down.
+
+    The "or" of a joined condition comes last, and each way states the parts before it too.
+    """
+    *common, last = _clause_parts(when) or [when]
+    if not depth or not isinstance(last, AnyOf):
+        return (when,)
+    return tuple(way for part in last.parts for way in _ways(all_of(*common, part), depth - 1))
 
 
 def _two_name_equal(left: Dim | int, right: Dim | int) -> tuple[str, str] | None:
@@ -841,11 +1070,15 @@ def _match_expect(
     shape: Shape,
     expected: Shape,
     when: Condition,
-    base_facts: Facts,
-    input_names: frozenset[str],
+    known: _Known,
+    minted: frozenset[str],
+    told: Mapping[str, int | PolyForm],
     last_step: int,
 ) -> Path | Open | None:
-    """Constrain a finished path so its last shape equals `expected`: Path, Open, or None (dropped)."""
+    """Constrain a finished path so its last shape equals `expected`: Path, Open, or None (dropped).
+
+    What the facts prove adds no condition.
+    """
     has_run = any(isinstance(d, Run) for d in shape) or any(isinstance(d, Run) for d in expected)
     if has_run:
         if len(shape) != len(expected):
@@ -870,7 +1103,10 @@ def _match_expect(
             continue
         if isinstance(a, AnyDim):
             return Open(last_step, when, "output size is unknown")
-        checks.append(compare(a, "==", b))
+        if known.equal(a, b):
+            continue
+        # A mask's length that the facts fix is written as its value, which a guard can hold.
+        checks.append(compare(a, "==", b)._substitute(told) if told else compare(a, "==", b))
 
     if not checks:
         return Path(when, shape)
@@ -878,18 +1114,40 @@ def _match_expect(
     new_when, pins = _carry_pins(all_of(when, *checks))
     if new_when == FALSE:
         return None
-    if fresh := _fresh_in(new_when, input_names):
-        return Open(last_step, when, f"expected shape depends on fresh size {', '.join(fresh)}")
-    try:
-        new_when.facts_part(base_facts)
-    except Contradiction:
+    if known.where(new_when) is None:
         return None
+    if fresh := _fresh_in(new_when, minted):
+        return Open(last_step, when, f"expected shape depends on fresh size {', '.join(fresh)}")
     if pins:
         try:
             shape = substitute_shape(shape, pins)
         except ValueError:
             return None
     return Path(new_when, shape)
+
+
+_MAX_TRAILS = 8
+"""The most ways to write the steps' shapes that one path of `_walk` keeps."""
+
+
+_PATH_LENGTH = 256
+"""`_walk` stops where its paths together hold more comparisons than this many for each of `max_paths`, at least 256."""
+
+
+@dataclass(frozen=True, slots=True)
+class _Trail:
+    """The shape of each step up to here, right wherever `when` holds."""
+
+    when: Condition
+    shapes: tuple[Shape, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Route:
+    """One path to the end of a chain, with the trails that `_walk` kept for it."""
+
+    path: Path
+    trails: tuple[_Trail, ...]
 
 
 @dataclass(slots=True)
@@ -900,17 +1158,82 @@ class _State:
     shapes: dict[str | int, Shape]
     facts: Facts
     layouts: dict[str | int, _Held] | None = None
+    trails: tuple[_Trail, ...] = ()
 
 
-def _c_order_or_none(shape: Shape) -> Layout | None:
-    if any(isinstance(d, Run) for d in shape):
-        return None
-    return layout.c_order(shape)
+def _in_c_order(shape: Shape, offset: Dim | int = 0) -> _Laid:
+    """An array of `shape` in C order. NumPy reads a size 0 as 1 in the strides it makes."""
+    sizes = cast(Sizes, shape)
+    strides = layout._c_order_unchecked(tuple(1 if d == 0 else d for d in sizes)).strides
+    return _Laid(Layout._from_parts(sizes, strides, offset))
+
+
+def _new_array(shape: Shape) -> _Laid | None:
+    """An array in C order, or None where a run of axes has no layout."""
+    return None if any(isinstance(d, Run) for d in shape) else _in_c_order(shape)
+
+
+def _given(chain: Chain) -> dict[str | int, _Held]:
+    """How each input is laid out: as the chain says, or in C order.
+
+    `c_order((3, 2, 0))` has the strides `(0, 0, 1)`, which would stay in
+    order when the axes are swapped, so it is read as a new array.
+    """
+    return {
+        name: _Laid(chain.layouts[name])
+        if name in chain.layouts and chain.layouts[name] != layout._c_order_unchecked(cast(Sizes, shape))
+        else _new_array(shape)
+        for name, shape in chain.inputs.items()
+    }
 
 
 def _is_basic_index_key(key: Any) -> bool:
     items = key if isinstance(key, tuple) else (key,)
     return all(item is None or item is Ellipsis or isinstance(item, slice) or is_scalar_int(item) for item in items)
+
+
+@functools.cache
+def _signature(rule: str) -> inspect.Signature:
+    """The signature of a shape rule."""
+    return inspect.signature(_SHAPE_RULES[rule])
+
+
+@functools.cache
+def _positional_names(rule: str) -> tuple[str, ...]:
+    """The positional-or-keyword parameter names of `rule`, in order."""
+    return tuple(
+        param.name
+        for param in _signature(rule).parameters.values()
+        if param.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD
+    )
+
+
+def _argument(step: Step, name: str, default: Any = None) -> Any:
+    """Read a step argument positionally or by keyword."""
+    if name in step.kwargs:
+        return step.kwargs[name]
+    order = _positional_names(step.rule)
+    if name in order:
+        idx = order.index(name)
+        if idx < len(step.args):
+            return step.args[idx]
+    return default
+
+
+def _viewed(step: Step, state: _State) -> _Held:
+    """What the operand of a view step is, or None where it is a shape written out with a run of axes."""
+    assert state.layouts is not None
+    first = _argument(step, "shape", ())
+    operand = state.layouts[first.to] if isinstance(first, Ref) else _new_array(as_shape(first))
+    if isinstance(operand, _Unlaid) and step.rule in _RESHAPES and _empty(operand.shape, state.facts):
+        # NumPy keeps the buffer of an array with no elements, whatever its strides.
+        return _Laid(layout._c_order_unchecked(cast(Sizes, operand.shape)), unsure=True)
+    return operand
+
+
+def _empty(shape: Shape, facts: Facts) -> bool:
+    """Whether an array of `shape`, with no run of axes, is proven to have no elements."""
+    return not any(isinstance(d, Run) for d in shape) and any(equal(cast(Dim, d), 0, facts) for d in shape)
 
 
 def _view_step(
@@ -919,74 +1242,163 @@ def _view_step(
     """Run a view step through `shaperules.layout` when `no_copy=True`.
 
     Returns `(handled, answer)`: `handled=False` when the step is not a layout
-    view (e.g. advanced indexing, which copies to C order and uses the shape
-    rule); `answer=None` when the operand layout has a run of axes.
+    view (e.g. advanced indexing, which copies and uses the shape rule);
+    `answer=None` when the operand layout has a run of axes.
     """
-    assert state.layouts is not None
-    if step.rule not in _VIEW_RULES:
+    if step.rule not in _VIEW_RULES or not (step.args or "shape" in step.kwargs):
         return False, None
-    if step.rule == "index":
-        key = step.args[1] if len(step.args) > 1 else step.kwargs.get("key")
-        if not _is_basic_index_key(key):
-            return False, None
-
-    if step.args:
-        first = step.args[0]
-        rest_args = tuple(_resolve(arg, state.shapes) for arg in step.args[1:])
-        kwargs = {k: _resolve(v, state.shapes) for k, v in step.kwargs.items()}
-    elif "shape" in step.kwargs:
-        first = step.kwargs["shape"]
-        rest_args = ()
-        kwargs = {k: _resolve(v, state.shapes) for k, v in step.kwargs.items() if k != "shape"}
-    else:
+    if step.rule == "index" and not _is_basic_index_key(_argument(step, "key")):
         return False, None
-
-    operand_layout = state.layouts[first.to] if isinstance(first, Ref) else _c_order_or_none(as_shape(first))
-    if operand_layout is None:
+    operand = _viewed(step, state)
+    if operand is None:
         return True, None
-    if isinstance(operand_layout, _Scalar):
-        if operand_layout.maybe:
+    if isinstance(operand, _Laid):
+        raw_args = step.args[1:]
+        raw_kwargs = {key: value for key, value in step.kwargs.items() if step.args or key != "shape"}
+        args = tuple(_resolve(arg, state.shapes) for arg in raw_args)
+        kwargs = {key: _resolve(value, state.shapes) for key, value in raw_kwargs.items()}
+        wide = _wide_ids((raw_args, *raw_kwargs.values()), state.shapes)
+        with _allow_wide_shapes(wide):
+            return True, getattr(layout, step.rule)(operand.layout, *args, **kwargs, facts=state.facts)
+    if step.rule in ("reshape", "ravel"):
+        if isinstance(operand, _Unlaid):
+            if step.rule == "reshape" and _any_order(step, state, operand.shape):
+                # The shape rule answers, and `_unlaid` keeps what is known of the order.
+                return False, None
+            return True, Unknown(f"{step.rule} may copy: {operand.reason}")
+        if operand.maybe:
             return True, Unknown(f"{step.rule} of a result that may be a NumPy scalar, which has no buffer to keep")
-        if step.rule in ("reshape", "ravel"):
-            return True, refused("reshape-copies", f"{step.rule} copies a NumPy scalar")
-        # Not a view of a buffer: the shape rule answers, and `_held` says what NumPy gives back.
-        return False, None
-    if isinstance(operand_layout, _Unlaid):
-        if step.rule in ("reshape", "ravel"):
-            return True, Unknown(f"{step.rule} may copy: {operand_layout.reason}")
-        # A view of it: the shape rule answers, and `_held` keeps the layout unknown.
-        return False, None
+        return True, refused("reshape-copies", f"{step.rule} copies a NumPy scalar")
+    # A view, or a scalar given back: the shape rule answers, and `_held` says what is known of the result.
+    return False, None
 
-    layout_fn = getattr(layout, step.rule)
-    kwargs["facts"] = state.facts
-    return True, layout_fn(operand_layout, *rest_args, **kwargs)
+
+def _any_order(step: Step, state: _State, shape: Shape) -> bool:
+    """Whether a `reshape` of an array of `shape` is proven a view for every layout: it joins no two axes.
+
+    So it is where each axis longer than 1 becomes axes of its own whose
+    product is its size. `(b, t, k)` to `(b, 1, t, k)` and to
+    `(b, t, k//2, 2)` do so at every size, also where `b` is 1.
+    """
+    raw_newshape = _argument(step, "newshape")
+    wide = (id(shape), *_wide_ids(raw_newshape, state.shapes))
+    with _allow_wide_shapes(wide):
+        answer = reshaping.reshape(shape, _resolve(raw_newshape, state.shapes), facts=state.facts)
+    if isinstance(answer, Known):
+        return _joins_none(shape, answer.value, state.facts)
+    if not isinstance(answer, Unknown) or answer.cases is None or len(answer.cases.splits) > 1:
+        return False
+    # The rule may need a condition, as for the `-1` of `(b, -1)`: each shape it then gives must join none.
+    for case in answer.cases.expanded():
+        if isinstance(case.then, Known):
+            pins = _carry_pins(case.when)[1]
+            try:
+                known = case.when.facts_part(state.facts)
+                old, new = substitute_shape(shape, pins), substitute_shape(case.then.value, pins)
+            except ValueError:
+                continue
+            if not _joins_none(old, new, known):
+                return False
+    return True
+
+
+def _joins_none(old: Shape, new: Shape, facts: Facts) -> bool:
+    """Whether each axis of `old` is proven the product of axes of `new` of its own, in order, at every size."""
+    if any(isinstance(size, (Run, AnyDim)) for size in (*old, *new)):
+        return False
+    left = [cast(Dim, size) for size in new if not equal(cast(Dim, size), 1, facts)]
+    for size in (cast(Dim, size) for size in old if not equal(cast(Dim, size), 1, facts)):
+        product: Dim = 1
+        while not equal(product, size, facts):
+            if not left:
+                return False
+            product = mul(product, left.pop(0))
+    return not left
 
 
 def _extract_layout_outcome(value: Any, step: Step, state: _State) -> _Held:
-    """Extract the resulting `Layout` from a `Known` layout-rule value, or None if it copied.
+    """What a `Known` layout-rule value says of the result, or None if it copied.
 
     An index that takes every axis with an integer, with no `...`, gives a
     NumPy scalar: `x[0]` of 1-d `x`.
     """
-    if step.rule in ("reshape", "ravel"):
-        assert isinstance(value, Reshaped)
-        return value.layout if value.view else None
+    operand = _viewed(step, state)
+    assert isinstance(operand, _Laid)
+    if isinstance(value, Reshaped):
+        if not value.view:
+            return None
+        value = value.layout
     assert isinstance(value, Layout)
+    if step.rule in _RESHAPES:
+        return _reshaped(step, operand, value, state.facts)
     if not value.shape and _gives_scalar(step, state):
         return _SCALAR
-    return value
+    return _Laid(value, operand.unsure or _steps_to_nothing(step, value.shape, state.facts))
+
+
+def _steps_to_nothing(step: Step, shape: Shape, facts: Facts) -> bool:
+    """Whether a slice of an index of result `shape` may cut an axis to nothing with a step.
+
+    NumPy then leaves the stride of the axis as it is, where the layout has
+    it times the step: `x[0:0][::2]` has the strides of `x`.
+    """
+    if step.rule != "index":
+        return False
+    key = _argument(step, "key")
+    steps = [item.step for item in (key if isinstance(key, tuple) else (key,)) if isinstance(item, slice)]
+    return any(by not in (None, 1) for by in steps) and not all(at_least(cast(Dim, size), 1, facts) for size in shape)
+
+
+def _reshaped(step: Step, operand: _Laid, made: Layout, facts: Facts) -> _Laid:
+    """The result of a step of `_RESHAPES` that gives the layout `made`.
+
+    NumPy gives an array with no elements new strides, in C order, unless
+    the new shape is written out in full and is the one it has: the array
+    then keeps its strides.
+    """
+    old = operand.layout
+    asked = _argument(step, "newshape")
+    pairs = list(zip(made.shape, old.shape, strict=False))
+    may_keep = (
+        step.rule != "ravel"
+        and len(made.shape) == len(old.shape)
+        and -1 not in (asked if isinstance(asked, (tuple, list)) else (asked,))
+        and not any(unequal(new, size, facts) for new, size in pairs)
+    )
+    if may_keep and all(equal(new, size, facts) for new, size in pairs):
+        return _Laid(Layout._from_parts(made.shape, old.strides, made.offset), operand.unsure)
+    renewed = _in_c_order(made.shape, made.offset)
+    if _c_laid(operand, facts) and (not may_keep or old.strides == _in_c_order(old.shape).layout.strides):
+        return renewed
+    if all(at_least(size, 1, facts) for size in old.shape):
+        return _Laid(made)
+    if not may_keep and _empty(operand.shape, facts):
+        return renewed
+    return _Laid(made, unsure=True)
 
 
 def _gives_scalar(step: Step, state: _State) -> bool:
-    """Whether NumPy gives a NumPy scalar for this step where its result has no axes."""
-    if step.rule in _SCALAR_RULES:
+    """Whether NumPy may give a NumPy scalar for this step where its result has no axes."""
+    if step.rule in _SCALAR_RULES or step.rule in ("broadcast", "function_shape"):
         return True
     if step.rule == "index":
-        key = step.args[1] if len(step.args) > 1 else step.kwargs.get("key")
+        key = _argument(step, "key")
         return all(item is not Ellipsis for item in (key if isinstance(key, tuple) else (key,)))
-    if step.rule in _SCALAR_KEEPING and state.layouts is not None:
-        first = step.args[0] if step.args else None
-        return isinstance(first, Ref) and isinstance(state.layouts[first.to], _Scalar)
+    return step.rule in _SCALAR_KEEPING and isinstance(_viewed(step, state), _Scalar)
+
+
+def _may_give_array(step: Step, state: _State) -> bool:
+    """Whether a step that may give a NumPy scalar (`_gives_scalar`) may give an array with no axes too."""
+    if step.rule in ("broadcast", "function_shape"):
+        return True
+    if step.rule == "reduce_shape":
+        return _argument(step, "name") in _ARRAY_KEEPING and bool(_argument(step, "keepdims"))
+    if step.rule == "reduce":
+        # It stands for `numpy.median` too, but not where it needs elements, as `max` does.
+        return bool(_argument(step, "keepdims")) and not step.kwargs.get("needs_elements")
+    if step.rule in _SCALAR_KEEPING:
+        operand = _viewed(step, state)
+        return isinstance(operand, _Scalar) and operand.maybe
     return False
 
 
@@ -997,15 +1409,54 @@ def _held(step: Step, state: _State, shape: Shape) -> _Held:
     give one not in C order.
     """
     if not shape:
-        if step.rule == "function_shape":
-            return _Scalar(maybe=True)
         if _gives_scalar(step, state):
-            return _SCALAR
-        return _c_order_or_none(shape)
-    reason = _unlaid(step, state)
-    if reason is not None:
-        return _Unlaid(reason, shape)
-    return _c_order_or_none(shape)
+            return _Scalar(maybe=True) if _may_give_array(step, state) else _SCALAR
+        return _new_array(shape)
+    return _unlaid(step, state, shape) or _new_array(shape)
+
+
+_LIKE_THE_INDEX = (
+    "an advanced index that leaves no axis longer than 1 lays out its result like its index arrays, and one of them "
+    "may not be in C order"
+)
+
+
+def _index_ordered(key: Any, shape: Shape, facts: Facts) -> Condition:
+    """Where NumPy gives C order for an advanced index of result `shape` that `_unlaid` finds no fault with (#350).
+
+    An `IntArray` does not say how the array is laid out: `x[ids.T]` of 1-d
+    `x` has the order of `ids.T`. NumPy makes the result in C order whatever
+    the index arrays are where the axes the key leaves hold a number of
+    elements other than 1. Where they hold one, it lays the result out like
+    the index arrays (`order="K"`). An array with one axis longer than 1 at
+    most does not change the order then, and neither do a mask, an integer
+    and a list written in the key.
+    """
+    items = [indexing._item(item) for item in (key if isinstance(key, tuple) else (key,))]
+    # A list in the key has one axis.
+    unknown = [item.shape for item in items if isinstance(item, indexing.IntArray) and len(item.shape) > 1]
+    if not unknown:
+        return TRUE
+    # Only a `None` comes before the first advanced item here, since `_unlaid` faults the other keys. The axes of the
+    # index arrays stand there, or in front where the advanced items are apart.
+    rank = max(map(len, unknown))
+    before = next(at for at, item in enumerate(items) if item is not None)
+    after = items[before:]
+    while after and (after[-1] is None or after[-1] is Ellipsis or isinstance(after[-1], slice)):
+        after.pop()
+    apart = any(item is None or item is Ellipsis or isinstance(item, slice) for item in after)
+    left = shape[rank:] if apart else shape[before + rank:]
+    if any(isinstance(size, (Run, AnyDim)) for sizes in (shape, *unknown) for size in sizes):
+        return FALSE
+
+    def is_one(size: Dim | Run) -> Condition:
+        value = cast(Dim, size)
+        return TRUE if equal(value, 1, facts) else FALSE if unequal(value, 1, facts) else compare(value, "==", 1)
+
+    one_long = (
+        any_of(*(all_of(*map(is_one, (*sizes[:at], *sizes[at + 1:]))) for at in range(len(sizes)))) for sizes in unknown
+    )
+    return any_of(*(negate(is_one(size)) for size in left), all_of(*one_long))
 
 
 def _operands(value: Any) -> list[Ref]:
@@ -1017,18 +1468,71 @@ def _operands(value: Any) -> list[Ref]:
     return []
 
 
+def _positive_constants(facts: Facts) -> Facts:
+    """The facts that pin a name to a positive integer constant `k >= 1`."""
+    pinned = [(who, value) for who, value in facts._fixed.items() if type(value) is int and value >= 1]
+    if not pinned:
+        return Facts()
+    known = Facts()
+    for who, value in pinned:
+        known = known.equal(forms.atom(who), value)
+    return known
+
+
 def _c_laid(held: _Held, facts: Facts) -> bool:
-    """Whether a value is known to be C-contiguous, or is a NumPy scalar, which a new array treats as one."""
+    """Whether the strides of a value are known to be those of C order, or it is a NumPy scalar, which has none.
+
+    `layout.c_contiguous` asks less: it holds for every array with no
+    elements, but NumPy lays out a new array by the strides of such an
+    operand too. `x[..., 0:0].sum(-1)` has elements, in the order of `x`.
+    """
     if isinstance(held, _Scalar):
         return True
-    if isinstance(held, Layout):
-        answer = layout.c_contiguous(held, facts=facts)
-        return isinstance(answer, Known) and answer.value is True
-    return False
+    if not isinstance(held, _Laid):
+        return False
+    axes = [
+        (size, stride) for size, stride in zip(held.layout.shape, held.layout.strides, strict=True)
+        if not equal(size, 1, facts)
+    ]
+    full = all(at_least(size, 1, facts) for size, _ in axes)
+    if held.unsure and not full and len(axes) > 1:
+        return False
+    # Where a size may be 0, `b*c == c` may hold for `c == 0` alone, and the strides are then not these products.
+    # A name pinned to a positive integer acts like a literal in the shape and cannot make a 0-only equality.
+    known = facts if full else _positive_constants(facts)
+    # Where a size is 0 the strides are still those of the array it was cut from: each at least the one after it.
+    empty = any(size == 0 for size, _ in axes)
+    step: Dim | int = 1
+    least: Dim | int = 1
+    for size, stride in reversed(axes):
+        if not equal(stride, step, known) and not (
+            empty and never_negative(sub(least, 1), facts) and never_negative(sub(stride, least), facts)
+        ):
+            return False
+        step, least = stride if size == 0 else mul(stride, size), stride
+    return True
 
 
-def _unlaid(step: Step, state: _State) -> str | None:
-    """Why the result of a step the shape rule answered may not be in C order, or None where it is."""
+def _is_new(step: Step) -> bool:
+    """Whether the result of a step that is not of `_STRIDED_RULES` is a new array, not a view of its operand."""
+    if step.rule == "index":
+        # An `IntArray` with no axes may stand for a NumPy integer, which gives a view.
+        key = _argument(step, "key")
+        items = key if isinstance(key, tuple) else (key,)
+        return not _is_basic_index_key(tuple(0 if item == indexing.IntArray(()) else item for item in items))
+    # `numpy.diff` gives its operand back for `n=0`.
+    return step.rule not in _VIEW_RULES and not (step.rule == "diff" and _argument(step, "n", 1) == 0)
+
+
+def _one_long(shape: Shape, facts: Facts) -> bool:
+    """Whether at most one axis of `shape` is not proven of size 1."""
+    if any(isinstance(size, (Run, AnyDim)) for size in shape):
+        return False
+    return sum(not equal(cast(Dim, size), 1, facts) for size in shape) <= 1
+
+
+def _unlaid(step: Step, state: _State, shape: Shape) -> _Unlaid | None:
+    """The result of a step the shape rule answered where it may not be in C order, or None where it is."""
     assert state.layouts is not None
     held = state.layouts
     refs = [ref for arg in (*step.args, *step.kwargs.values()) for ref in _operands(arg)]
@@ -1037,35 +1541,271 @@ def _unlaid(step: Step, state: _State) -> str | None:
     if step.rule in ("dot", "inner") and all(state.shapes[ref.to] for ref in refs):
         return None
     if step.rule in _STRIDED_RULES:
-        return f"{step.rule} may give an array not in C order"
+        return _Unlaid(f"{step.rule} may give an array not in C order", shape)
+    if _is_new(step) and _one_long(shape, state.facts):
+        # NumPy packs a new array, and one axis has no order to take from the operands.
+        return None
     if step.rule in _VIEW_RULES:
-        first = held[refs[0].to] if refs and step.args and step.args[0] is refs[0] else None
+        first = _viewed(step, state)
         if step.rule == "index" and not isinstance(first, _Unlaid):
-            # An advanced index: a new array, in C order from a C-contiguous operand where the first item of the key
-            # that is not None is an index array or an integer. `x[:, [0, 1]]` puts the axes before the index first.
-            key = step.args[1] if len(step.args) > 1 else step.kwargs.get("key")
+            # An advanced index: a new array. `x[:, [0, 1]]` puts the axes before the index first, so it may not be in
+            # C order unless the first item that is not None is an index array or an integer.
+            key = _argument(step, "key")
             items = [item for item in (key if isinstance(key, tuple) else (key,)) if item is not None]
             leading = not items or not (isinstance(items[0], slice) or items[0] is Ellipsis)
-            if leading and first is not None and _c_laid(first, state.facts):
-                return None
-            return "an advanced index may give an array not in C order"
-        return first.reason if isinstance(first, _Unlaid) else None
-    if all(_c_laid(held[ref.to], state.facts) for ref in refs):
+            if not leading or not _c_laid(first, state.facts):
+                return _Unlaid("an advanced index may give an array not in C order", shape)
+            ordered = _index_ordered(key, shape, state.facts)
+            return None if ordered == TRUE else _Unlaid(_LIKE_THE_INDEX, shape, ordered)
+        if not isinstance(first, _Unlaid):
+            return None
+        # These keep C order, and the others may not.
+        return _Unlaid(first.reason, shape, first.unless if step.rule in _ORDER_KEEPING else FALSE)
+    ordered = all_of(*(
+        TRUE if _c_laid(lay, state.facts) else lay.unless if isinstance(lay, _Unlaid) else FALSE
+        for lay in (held[ref.to] for ref in refs)
+    ))
+    if ordered == TRUE:
         return None
-    return (
+    return _Unlaid(
         f"{step.rule} lays out its result like its operands (NumPy's order \"K\"), and an operand may not be "
-        "C-contiguous"
+        "C-contiguous",
+        shape,
+        ordered,
     )
 
 
-def _requires_impl(
+def _given_by(
+    chain: Chain, index: int, facts: Facts | None, lookup: Callable[[str], Callable[..., Outcome[Any]]]
+) -> _Source:
+    """What NumPy gives for the step at `index` of a chain in which it, and every step it reads, is `Known`.
+
+    It is followed as under `no_copy=True`, but here a `reshape` or `ravel`
+    of the chain may copy: its result is then a new array in C order.
+    """
+    needed = {index}
+    for at in range(index, -1, -1):
+        if at in needed:
+            step = chain.steps[at]
+            needed.update(ref.to for ref in _refs((step.args, *step.kwargs.values())) if isinstance(ref.to, int))
+    layouts = _given(chain)
+    shapes: dict[str | int, Shape] = {name: shape for name, shape in chain.inputs.items()}
+    state = _State(TRUE, shapes, Facts() if facts is None else facts, layouts)
+    for at in sorted(needed):
+        step = chain.steps[at]
+        args = tuple(_resolve(arg, state.shapes) for arg in step.args)
+        kwargs = {key: _resolve(value, state.shapes) for key, value in step.kwargs.items()}
+        wide = _wide_ids((step.args, *step.kwargs.values()), state.shapes)
+        with _allow_wide_shapes(wide):
+            answer = lookup(step.rule)(*args, **kwargs, facts=state.facts)
+        if not isinstance(answer, Known):
+            return _Unlaid(f"the shape {step.rule} gives is not proven", ())
+        state.shapes[at] = answer.value
+        layouts[at] = _kept_or_copied(step, state, answer.value)
+    held = layouts[index]
+    return held.layout if isinstance(held, _Laid) else held
+
+
+def _kept_or_copied(step: Step, state: _State, shape: Shape) -> _Held:
+    """What NumPy gives for a step of result `shape`, where a `reshape` or `ravel` may copy."""
+    new = _new_array(shape)
+    if new is None:
+        return None
+    handled, answer = _view_step(step, state)
+    if not handled:
+        return _held(step, state, shape)
+    if step.rule == "ravel":
+        # A view of stride 1 or a copy: C order either way.
+        return new
+    operand = _viewed(step, state)
+    if isinstance(operand, _Scalar):
+        # `reshape` to no axes gives a scalar back. Any other result has axes of size 1 alone.
+        return new if shape else operand
+    if isinstance(answer, Known):
+        made = _extract_layout_outcome(answer.value, step, state)
+        # None is a copy.
+        return new if made is None else made
+    if not shape:
+        if step.rule == "reshape":
+            return new
+        return _SCALAR if _gives_scalar(step, state) else _Scalar(maybe=True)
+    return _Unlaid(answer.reason if isinstance(answer, Unknown) else "layout does not support runs of axes", shape)
+
+
+_Met: TypeAlias = tuple[Condition, tuple[Shape, ...], "tuple[_Held, ...] | None", tuple[_Trail, ...]]
+"""One of the paths that meet after a step, `(when, shapes, layouts, trails)`: the shapes still needed are the same."""
+
+
+def _by_order(
+    chain: Chain, index: int, state: _State, facts: Facts, minted: frozenset[str]
+) -> list[_State]:
+    """The path before the step at `index`, split where its operand is in C order on a part of it (`_Unlaid.unless`).
+
+    A path is split only where a view reads such an array and a `reshape` or
+    `ravel` comes then or later, so several of them joined into one split it
+    once. A view that keeps C order, and is proven for every order, passes
+    the condition on (`_ORDER_KEEPING`), so it splits nothing. Where only
+    views follow, that part takes in the arrays with no elements too, whose
+    strides do not matter to them (`_Laid.unsure`).
+    """
+    step, later = chain.steps[index], [step.rule for step in chain.steps[index:]]
+    first = _argument(step, "shape")
+    if step.rule not in _VIEW_RULES or state.layouts is None or not isinstance(first, Ref):
+        return [state]
+    held = state.layouts[first.to]
+    if not isinstance(held, _Unlaid) or held.unless == FALSE or not {"reshape", "ravel"} & set(later):
+        return [state]
+    if step.rule in _ORDER_KEEPING and (step.rule != "reshape" or _any_order(step, state, held.shape)):
+        return [state]
+    if any(isinstance(size, (Run, AnyDim)) for size in held.shape) or _fresh_in(held.unless, minted):
+        return [state]
+    sizes = [cast(Dim, size) for size in held.shape if not at_least(cast(Dim, size), 1, state.facts)]
+    ordered, laid = held.unless, _new_array(held.shape)
+    if sizes and all(rule in _VIEW_RULES for rule in later):
+        ordered = any_of(ordered, *(compare(size, "==", 0) for size in sizes))
+        laid = _Laid(layout._c_order_unchecked(cast(Sizes, held.shape)), unsure=True)
+    split: list[_State] = []
+    for part, lay in ((ordered, laid), (_opposite(ordered), _Unlaid(held.reason, held.shape))):
+        when = all_of(state.when, part)
+        if when == FALSE:
+            continue
+        try:
+            known = when.facts_part(facts)
+        except Contradiction:
+            continue
+        split.append(_State(when, state.shapes, known, {**state.layouts, first.to: lay}, state.trails))
+    return split
+
+
+class _Known:
+    """The facts under each condition met: `facts` and what the condition adds, each worked out once.
+
+    They depend on the condition and `facts` alone. The trails of a path are
+    compared pair by pair, so the same condition comes back many times.
+    """
+
+    __slots__ = ("facts", "_equal", "_held", "_ways")
+
+    def __init__(self, facts: Facts) -> None:
+        self.facts = facts
+        self._equal: dict[tuple[Dim, Dim], bool] = {}
+        self._held: dict[Condition, Facts | None] = {}
+        self._ways: dict[Condition, tuple[Condition, ...]] = {}
+
+    def where(self, when: Condition) -> Facts | None:
+        """The facts where `when` holds, or None where they contradict it."""
+        if when not in self._held:
+            try:
+                self._held[when] = when.facts_part(self.facts)
+            except Contradiction:
+                self._held[when] = None
+        return self._held[when]
+
+    def equal(self, a: Dim, b: Dim) -> bool:
+        """Whether the facts prove two sizes equal, with no condition added."""
+        if (a, b) not in self._equal:
+            self._equal[a, b] = equal(a, b, self.facts)
+        return self._equal[a, b]
+
+    def ways(self, when: Condition) -> tuple[Condition, ...]:
+        """The cases of `when` (`_ways`)."""
+        if when not in self._ways:
+            self._ways[when] = _ways(when)
+        return self._ways[when]
+
+
+def _writes(shapes: tuple[Shape, ...], trail: _Trail, known: _Known) -> bool:
+    """Whether `shapes` are proven the shapes of `trail` too, wherever its condition holds."""
+    pairs = dict.fromkeys(
+        (ours, theirs)
+        for one, two in zip(shapes, trail.shapes, strict=True) if one != two
+        for ours, theirs in itertools.zip_longest(one, two) if ours != theirs
+    )
+    for way in known.ways(trail.when) if pairs else ():
+        facts = known.where(way)
+        if facts is not None and not all(
+            isinstance(ours, (int, PolyForm)) and isinstance(theirs, (int, PolyForm)) and equal(ours, theirs, facts)
+            for ours, theirs in pairs
+        ):
+            return False
+    return True
+
+
+def _joined(paths: Sequence[tuple[_Trail, ...]], known: _Known) -> tuple[_Trail, ...]:
+    """The trails of paths that became one: two trails are one where the shapes of either are right for both.
+
+    So `(n, h)` where `h != 1` takes in `(n, 1)` where `h == 1`, and a chain does not split in two at each such step.
+    """
+    if len(paths) == 1:
+        return paths[0]
+    groups: list[list[_Trail]] = []
+    for new in itertools.chain.from_iterable(paths):
+        for group in groups:
+            # Every trail of a group has the shapes that are right for all of it.
+            if _writes(group[0].shapes, new, known):
+                group.append(_Trail(new.when, group[0].shapes))
+                break
+            if all(_writes(new.shapes, old, known) for old in group):
+                group[:] = [*(_Trail(old.when, new.shapes) for old in group), new]
+                break
+        else:
+            if len(groups) < _MAX_TRAILS:
+                groups.append([new])
+    return tuple(_Trail(_either(*(trail.when for trail in group)), group[0].shapes) for group in groups)
+
+
+def _narrowed(trail: _Trail, case: Condition, shape: Shape, known: _Known) -> _Trail | None:
+    """A trail one step on, by a case that gives `shape`, or None where that case is not met on it."""
+    when, pins = _carry_pins(all_of(trail.when, case))
+    if when == FALSE:
+        return None
+    try:
+        if known.where(when) is None:
+            return None
+        shapes = (*trail.shapes, shape)
+        return _Trail(when, tuple(substitute_shape(one, pins) for one in shapes) if pins else shapes)
+    except ValueError:
+        # A size falls below 0 there.
+        return None
+
+
+def _past_limits(dialect: Any | None, step: Step, state: _State, shape: Shape, facts: Facts) -> bool:
+    """Whether the limits of `dialect` refuse a step whose result has `shape`.
+
+    Its rules hold only a `Known` answer to them, not the cases of an
+    `Unknown`, and the functions of `shaperules.layout` know no limits (#306).
+    """
+    if dialect is None or dialect._limited is None:
+        return False
+    kwargs = {key: _resolve(value, state.shapes) for key, value in step.kwargs.items()}
+    held = dialect._limited(step.rule, Known(shape), _resolve(step.args, state.shapes), {**kwargs, "facts": facts})
+    return isinstance(held, Refused)
+
+
+def _walk(
     chain: Chain,
     facts: Facts | None,
     expect: ShapeLike | str | None,
     max_paths: int,
-    lookup: Callable[[str], Callable[..., Outcome[Any]]],
+    dialect: Any | None,
     no_copy: bool = False,
-) -> Precondition:
+    keep_shapes: bool = False,
+    known: _Known | None = None,
+    unknown: frozenset[str] | None = None,
+) -> tuple[list[_Route], list[Open]]:
+    """Follow the chain forward: the paths that reach the end, and those left open.
+
+    Paths are merged where the shapes still needed agree. With `keep_shapes`
+    each path also carries its trails: the shapes of every step, those no
+    later step reads among them, each under a condition of its own. Trails
+    never split a path, so the paths are the same with and without them.
+    Each step is asked through the rules of `dialect`, NumPy's for None, and
+    a path ends where the limits of `dialect` refuse the shape it gives.
+    `known` keeps what `facts` give under each condition, for several walks.
+    `unknown` holds the lengths of masks (`_minted`) of the whole chain, where
+    `chain` is the end of one and the shapes of its first steps are its inputs.
+    """
+    lookup = _step_lookup(dialect)
     if facts is None:
         base_facts = Facts()
     elif isinstance(facts, Facts):
@@ -1074,39 +1814,44 @@ def _requires_impl(
         raise TypeError(f"facts must be a Facts object, not {facts!r}")
     if max_paths < 1:
         raise ValueError(f"max_paths must be at least 1, not {max_paths}")
+    if known is None:
+        known = _Known(base_facts)
     expected = None if expect is None else as_shape(expect)
 
-    input_names = frozenset(name for shape in chain.inputs.values() for name in names(shape))
+    minted = _minted(chain)
+    if unknown is None:
+        unknown = minted
+    minted &= unknown
+    told = _told(unknown, base_facts)
     live_keys_by_step = _live_after(chain.steps)
     initial_shapes: dict[str | int, Shape] = {k: v for k, v in chain.inputs.items()}
-    initial_layouts: dict[str | int, _Held] | None = (
-        {k: chain.layouts[k] if k in chain.layouts else _c_order_or_none(v) for k, v in chain.inputs.items()}
-        if no_copy
-        else None
-    )
-    paths: list[_State] = [_State(TRUE, initial_shapes, base_facts, initial_layouts)]
+    initial_layouts = _given(chain) if no_copy else None
+    first_trails = (_Trail(TRUE, ()),) if keep_shapes else ()
+    paths: list[_State] = [_State(TRUE, initial_shapes, base_facts, initial_layouts, first_trails)]
     opened: list[Open] = []
     huge_cases = max(4096, max_paths * 16)
+    longest = _PATH_LENGTH * max(256, max_paths)
     last_step = len(chain.steps) - 1
 
     for step_index, step in enumerate(chain.steps):
         if not paths:
             break
         live_keys = live_keys_by_step[step_index]
-        merged: dict[tuple[Any, ...], tuple[Condition, tuple[Shape, ...], tuple[_Held, ...] | None]] = {}
+        merged: dict[tuple[Any, ...], list[_Met]] = {}
         step_open: list[Open] = []
         overflow = False
 
         track_layouts = step_index < last_step
+        if no_copy:
+            paths = [part for state in paths for part in _by_order(chain, step_index, state, base_facts, minted)]
 
         def record(
             when: Condition,
             shapes_tuple: tuple[Shape, ...],
             layouts_tuple: tuple[_Held, ...] | None,
+            trails: tuple[_Trail, ...],
             *,
-            _merged: dict[
-                tuple[Any, ...], tuple[Condition, tuple[Shape, ...], tuple[_Held, ...] | None]
-            ] = merged,
+            _merged: dict[tuple[Any, ...], list[_Met]] = merged,
             _track: bool = track_layouts,
         ) -> bool:
             merge_key: tuple[Any, ...] = (
@@ -1117,11 +1862,7 @@ def _requires_impl(
                 if layouts_tuple is not None and _track
                 else shapes_tuple
             )
-            if merge_key in _merged:
-                old_when, old_shapes, old_layouts = _merged[merge_key]
-                _merged[merge_key] = (any_of(old_when, when), old_shapes, old_layouts)
-            else:
-                _merged[merge_key] = (when, shapes_tuple, layouts_tuple)
+            _merged.setdefault(merge_key, []).append((when, shapes_tuple, layouts_tuple, trails))
             return len(_merged) > max_paths
 
         for state in paths:
@@ -1138,7 +1879,9 @@ def _requires_impl(
                 args = tuple(_resolve(arg, state.shapes) for arg in step.args)
                 kwargs = {k: _resolve(v, state.shapes) for k, v in step.kwargs.items()}
                 kwargs["facts"] = state.facts
-                answer = rule_fn(*args, **kwargs)
+                wide = _wide_ids((step.args, *step.kwargs.values()), state.shapes)
+                with _allow_wide_shapes(wide):
+                    answer = rule_fn(*args, **kwargs)
 
             if isinstance(answer, Refused):
                 continue
@@ -1154,6 +1897,8 @@ def _requires_impl(
                         except ValueError:
                             continue
                     result_shape: Shape = result_lay.shape
+                    if _past_limits(dialect, step, state, result_shape, state.facts):
+                        continue
                 else:
                     result_shape = answer.value
                     if pins:
@@ -1172,7 +1917,8 @@ def _requires_impl(
                     if state.layouts is not None
                     else None
                 )
-                if record(state.when, shapes_tuple, layouts_tuple):
+                trails = tuple(_Trail(trail.when, (*trail.shapes, result_shape)) for trail in state.trails)
+                if record(state.when, shapes_tuple, layouts_tuple, trails):
                     overflow = True
                     break
                 continue
@@ -1180,7 +1926,8 @@ def _requires_impl(
             assert isinstance(answer, Unknown)
             cases = answer.cases
             if cases is None:
-                step_open.append(Open(step_index, state.when, answer.reason))
+                why = answer._cases if isinstance(answer._cases, str) else answer.reason
+                step_open.append(Open(step_index, state.when, why))
                 continue
 
             known_count = 1
@@ -1195,7 +1942,7 @@ def _requires_impl(
                 break
 
             expanded = cases.expanded()
-            candidates: list[tuple[Condition, tuple[Shape, ...], tuple[_Held, ...] | None]] = []
+            candidates: list[_Met] = []
             has_fresh = False
             for case in expanded:
                 if not isinstance(case.then, Known):
@@ -1209,15 +1956,17 @@ def _requires_impl(
                     case_shape = case.then.value
                     case_lay = _held(step, state, case_shape) if no_copy else None
 
-                new_when, pins = _carry_pins(all_of(state.when, case.when))
+                case_when = case.when._substitute(told) if told else case.when
+                new_when, pins = _carry_pins(all_of(state.when, case_when))
                 if new_when == FALSE:
                     continue
-                if _fresh_in(new_when, input_names):
+                if _fresh_in(new_when, minted):
                     has_fresh = True
                     break
-                try:
-                    new_when.facts_part(base_facts)
-                except Contradiction:
+                case_facts = known.where(new_when)
+                if case_facts is None:
+                    continue
+                if _past_limits(dialect, step, state, case_shape, case_facts):
                     continue
 
                 live_shapes_list: list[Shape] = []
@@ -1253,6 +2002,11 @@ def _requires_impl(
                         new_when,
                         tuple(live_shapes_list),
                         tuple(live_layouts_list) if live_layouts_list is not None else None,
+                        tuple(
+                            narrowed
+                            for trail in state.trails
+                            if (narrowed := _narrowed(trail, case_when, case_shape, known)) is not None
+                        ),
                     )
                 )
 
@@ -1260,51 +2014,128 @@ def _requires_impl(
                 step_open.append(Open(step_index, state.when, answer.reason))
                 continue
 
-            for new_when, s_tuple, l_tuple in candidates:
-                if record(new_when, s_tuple, l_tuple):
+            for candidate in candidates:
+                if record(*candidate):
                     overflow = True
                     break
             if overflow:
                 break
 
-        if overflow:
-            opened.extend(Open(step_index, state.when, "too many cases") for state in paths)
-            paths = []
-            break
-
-        opened.extend(step_open)
         next_paths: list[_State] = []
-        for cond, shapes_tuple, layouts_tuple in merged.values():
-            try:
-                path_facts = cond.facts_part(base_facts)
-            except Contradiction:
+        for met in () if overflow else merged.values():
+            _, shapes_tuple, layouts_tuple, _ = met[0]
+            cond = _either(*(when for when, *_ in met))
+            trails = _joined([more for *_, more in met], known)
+            path_facts = known.where(cond)
+            if path_facts is None:
                 continue
             shapes_map = dict(zip(live_keys, shapes_tuple, strict=True))
             layouts_map = dict(zip(live_keys, layouts_tuple, strict=True)) if layouts_tuple is not None else None
-            next_paths.append(_State(cond, shapes_map, path_facts, layouts_map))
+            next_paths.append(_State(cond, shapes_map, path_facts, layouts_map, trails))
+        too_large = not _is_small(AnyOf(tuple(path.when for path in next_paths)), longest)
+        if overflow or too_large:
+            reason = "too many cases" if overflow else "too many comparisons"
+            opened.extend(Open(step_index, state.when, reason) for state in paths)
+            paths = []
+            break
+        opened.extend(step_open)
         paths = next_paths
 
-    finished: dict[Shape, Condition] = {}
+    finished: dict[Shape, tuple[Condition, tuple[_Trail, ...]]] = {}
     for state in paths:
-        last_shape = state.shapes[last_step]
+        last_shape, when, trails = state.shapes[last_step], state.when, state.trails
         if expected is not None:
-            matched = _match_expect(last_shape, expected, state.when, base_facts, input_names, last_step)
+            matched = _match_expect(last_shape, expected, when, known, unknown, told, last_step)
             if matched is None:
                 continue
             if isinstance(matched, Open):
                 opened.append(matched)
                 continue
             last_shape, when = matched.shape, matched.when
-        else:
-            when = state.when
-        finished[last_shape] = any_of(finished[last_shape], when) if last_shape in finished else when
+            trails = tuple(
+                kept
+                for trail in trails
+                if (kept := _expected_trail(trail, expected, known, unknown, told, last_step)) is not None
+            )
+        if last_shape in finished:
+            old_when, old_trails = finished[last_shape]
+            when, trails = _either(old_when, when), _joined((old_trails, trails), known)
+        finished[last_shape] = (when, trails)
 
-    out_paths = tuple(Path(_tidy_guard(when), shape) for shape, when in finished.items())
-    out_open = tuple(Open(o.step, _tidy_guard(o.when), o.reason) for o in opened)
+    return (
+        [_Route(Path(_tidy_guard(when), shape), trails) for shape, (when, trails) in finished.items()],
+        [Open(o.step, _tidy_guard(o.when), o.reason) for o in opened],
+    )
+
+
+def _expected_trail(
+    trail: _Trail,
+    expected: Shape,
+    known: _Known,
+    minted: frozenset[str],
+    told: Mapping[str, int | PolyForm],
+    last_step: int,
+) -> _Trail | None:
+    """A finished trail where its last shape equals `expected`, or None where it does not or that is not settled."""
+    matched = _match_expect(trail.shapes[-1], expected, trail.when, known, minted, told, last_step)
+    if not isinstance(matched, Path):
+        return None
+    pins = matched.when.pins()
+    try:
+        earlier = tuple(substitute_shape(shape, pins) for shape in trail.shapes[:-1]) if pins else trail.shapes[:-1]
+    except ValueError:
+        return None
+    return _Trail(matched.when, (*earlier, matched.shape))
+
+
+def _requires_impl(
+    chain: Chain,
+    facts: Facts | None,
+    expect: ShapeLike | str | None,
+    max_paths: int,
+    dialect: Any | None,
+    no_copy: bool = False,
+) -> Precondition:
+    routes, opened = _walk(chain, facts, expect, max_paths, dialect, no_copy)
+    out_paths = tuple(route.path for route in routes)
+    out_open = tuple(opened)
     complete = not out_open
     guard = _tidy_guard(any_of(*(p.when for p in out_paths)))
     necessary = guard if complete else _tidy_guard(any_of(guard, *(o.when for o in out_open)))
     return Precondition(guard=guard, necessary=necessary, paths=out_paths, open=out_open, complete=complete)
+
+
+def _step_paths(
+    dialect: Any | None,
+    chain: Chain,
+    facts: Facts | None = None,
+    expect: ShapeLike | str | None = None,
+    max_paths: int = 256,
+    known: _Known | None = None,
+    unknown: frozenset[str] | None = None,
+) -> tuple[_Trail, ...]:
+    """The paths of `requires`, each with the shape of every step, asked through `dialect`'s rules when provided.
+
+    A path is given more than once only where no single shape is known to fit
+    some step at every size the path takes in, and then at most
+    `_MAX_TRAILS` times. The first trail of every path comes first.
+    """
+    routes, _ = _walk(chain, facts, expect, max_paths, dialect, keep_shapes=True, known=known, unknown=unknown)
+    ordered = itertools.chain.from_iterable(itertools.zip_longest(*(route.trails for route in routes)))
+    return tuple(_Trail(_tidy_guard(trail.when), trail.shapes) for trail in ordered if trail is not None)
+
+
+def _step_lookup(dialect: Any | None) -> Callable[[str], Callable[..., Outcome[Any]]]:
+    """How a step's rule is found by name: NumPy's rules, or those of `dialect` when provided."""
+    if dialect is None:
+        return _SHAPE_RULES.__getitem__
+
+    def lookup(rule: str) -> Callable[..., Outcome[Any]]:
+        if rule == "ravel":
+            return lambda shape, *, facts=None: dialect.reshape(shape, (-1,), facts=facts)
+        return getattr(dialect, rule)  # type: ignore[no-any-return]
+
+    return lookup
 
 
 def _requires_bound(
@@ -1319,13 +2150,7 @@ def _requires_bound(
     """`requires` asking each step through `dialect`'s own rules."""
     if no_copy and dialect.name != "numpy":
         raise ValueError(f"no_copy is supported for numpy only, not {dialect.name}")
-
-    def lookup(rule: str) -> Callable[..., Outcome[Any]]:
-        if rule == "ravel":
-            return lambda shape, *, facts=None: dialect.reshape(shape, (-1,), facts=facts)
-        return getattr(dialect, rule)  # type: ignore[no-any-return]
-
-    return _requires_impl(chain, facts, expect, max_paths, lookup, no_copy=bool(no_copy))
+    return _requires_impl(chain, facts, expect, max_paths, dialect, no_copy=bool(no_copy))
 
 
 @gated
@@ -1342,7 +2167,7 @@ def requires(
     Walks `chain` forward along each step's `Unknown.cases`, drops refusals,
     carries pinned sizes by substitution, merges paths whose remaining live
     shapes (and layouts under `no_copy=True`) agree, and stops if more than
-    `max_paths` live paths arise.
+    `max_paths` live paths arise or their conditions grow too long.
 
     Args:
         chain: The `Chain` of inputs and steps to check.
@@ -1351,10 +2176,14 @@ def requires(
             size at that axis). None leaves the last shape unconstrained.
         max_paths: Maximum number of live paths followed at one step; above
             this the pass stops and marks the paths open with `"too many cases"`.
+            It also stops, with `"too many comparisons"`, where the
+            conditions of those paths together hold more than 256
+            comparisons for each of `max_paths`, which counts as 256 at least.
         no_copy: When True, also requires that every `reshape` and `ravel` in
             the chain keeps its buffer (no copy), carrying layouts through
-            `shaperules.layout`. NumPy only: raises `ValueError` on other
-            libraries.
+            `shaperules.layout`. The memory order of an `IntArray` in an
+            index is not known, so a guard holds for every order of it.
+            NumPy only: raises `ValueError` on other libraries.
 
     Returns:
         A `Precondition` holding `guard`, `necessary`, `paths`, `open` and
@@ -1366,4 +2195,4 @@ def requires(
         ValueError: When `max_paths` is below 1, `expect` is not a shape, or
             `no_copy=True` is asked on a library other than NumPy.
     """
-    return _requires_impl(chain, facts, expect, max_paths, _SHAPE_RULES.__getitem__, no_copy=bool(no_copy))
+    return _requires_impl(chain, facts, expect, max_paths, None, no_copy=bool(no_copy))

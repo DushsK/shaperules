@@ -39,7 +39,7 @@ A control integer is a Python `int` or a signed or small unsigned NumPy integer 
 Control integers are bounded at the gate:
 
 - **Axis-range integers (`[-2**31, 2**31 - 1]`):** `axis`, `axes`, `source`, `destination`, `axis1`, `axis2`, `tensordot`'s `axes`, `n` of `diff`, and `rank` of `normalize_axis` and `normalize_axes`.
-- **Size-range integers (`[-2**63, 2**63 - 1]`):** sizes, shapes, `repeats`, `reps`, `pad_width`, `kth`, slice bounds, integer index items, and layout strides and offsets.
+- **Size-range integers (`[-2**63, 2**63 - 1]`):** sizes, shapes, `repeats`, `reps`, `pad_width`, `kth`, slice bounds, integer index items, and layout strides and offsets passed to the functions of `shaperules.layout` (not `Layout(...)` itself).
 
 ## Sizes and shapes
 
@@ -48,17 +48,17 @@ A size is a size-range integer, a formula as text (`"n"`, `"2*n + 1"`), a form m
 - A shape is a `tuple` or a `list` of sizes, with at most one run of axes such as `"*B"`, or the same as text such as `"(n, 3)"`. A `torch.Size` is a shape too. A `range`, a namedtuple, a generator, a set and a NumPy array are not.
 - `shapes` of the joins and stacks (`concatenate`, `stack`, `hstack`, `vstack`, `dstack`, `column_stack`) and the `operands` of `repairs` are a `tuple` or a `list` of shapes.
 - An operand of `broadcast` and `broadcast_arrays` is a shape or one size-range integer. An operand of `function_shape` is a shape or a size.
-- A new shape, `newshape` of `reshape`, `target` of `broadcast_to` and `new_shape` of `like` (or `None` there), is one size, a `tuple` or a `list` of sizes, or text.
+- A new shape, `newshape` of `reshape`, `target` of `broadcast_to` and `new_shape` of `like` (or `None` there), is one size, a `tuple` or a `list` of sizes, or text. array-api-strict's `reshape` takes neither one size nor a `list`, and the rule answers `Refused` there.
 - `a_min` and `a_max` of `clip`, `prepend` and `append` of `diff`, and `expect` of `repairs` and `requires` are a shape or `None`.
 - `a` and `b` of `broadcast_pair` and `match_pair`, and `size` of `slice_length`, are one size.
 
 ## Axes
 
-Every argument that names axes—`axis`, `axes` of `transpose`, `source` and `destination` of `moveaxis`, and `axis1` and `axis2` of `swapaxes`—is `None`, an axis-range integer, or a `tuple` or a `list` of them. Under NumPy and JAX, `axis` of `reduce` and `reduce_shape` takes `None`, one axis-range integer, or a `tuple` of them, never a `list`. Whether a function takes `None` or several axes is the library's to decide: the form is supported, and a function that refuses it answers `Refused`.
+Every argument that names axes—`axis`, `axes` of `transpose`, `source` and `destination` of `moveaxis`, and `axis1` and `axis2` of `swapaxes`—is `None`, an axis-range integer, or a `tuple` or a `list` of them. Under NumPy, JAX and array-api-strict, `axis` of `reduce` and `reduce_shape` takes `None`, one axis-range integer, or a `tuple` of them, never a `list`. Whether a function takes `None` or several axes is the library's to decide: the form is supported, and a function that refuses it answers `Refused`.
 
 ## Counts, widths and positions
 
-- `repeats` of `repeat` and `reps` of `tile` are a count, or a `tuple` or a `list` of counts. A count is a size-range integer or a size.
+- `repeats` of `repeat` and `reps` of `tile` are a count, or a `tuple` or a `list` of counts. A count is a size-range integer or a size. array-api-strict's `repeat` takes no NumPy integer as its one count, and the rule answers `Refused` there.
 - `pad_width` of `pad` is a width, a non-empty `tuple` or `list` of widths, or a non-empty regular `tuple` or `list` of non-empty width sequences all of the same length (never ragged such as `([1], 1)` and never empty). A width is a size-range integer or a size.
 - `kth` of `partition` and `argpartition` is a size-range integer, or a `tuple` or a `list` of them.
 - `axes` of `tensordot` is an axis-range integer, the count, or a 2-element `tuple` or `list` giving the axes of each operand, each an axis-range integer or a `tuple` or `list` of them.
@@ -72,14 +72,14 @@ Every argument that names axes—`axis`, `axes` of `transpose`, `source` and `de
 - `keepdims` of the reductions, `needs_elements` and `scalar_axis` of `reduce`, and `operator` of `ufunc_dtype` and `ufunc_dtypes` are a Python `bool`, nothing else: not `np.True_`, `0`, `1`, `None` or an array.
 - The name of a reduction in `reduce_shape`, the `name` of `function_shape`, `mode` of `pad`, the function names of the element-type rules (`ufunc_dtype`, `ufunc_dtypes`, `ufunc_method_dtype`, `ufunc_arity`, `reduce_dtype`, `product_dtype`), and `casting` of `can_cast` are a `str` (never `bytes` such as `b"safe"`).
 - `rule` of `repairs` is a rule's name as a `str`, or the rule itself.
-- `chain` of `requires` is a `Chain`, `max_paths` of `requires` is a Python `int`, and `no_copy` of `requires` is a `bool` or a NumPy bool.
+- `chain` of `requires` is a `Chain`, `max_paths` of `requires` is a Python `int`, and `no_copy` of `requires` is a Python `bool`.
 - The `mask` of `argwhere`, `nonzero` and `flatnonzero` is a `Mask`.
 - Element-type operands (`result_type`, `can_cast`, `ufunc_dtype`, `ufunc_dtypes`, `ufunc_method_dtype`, `reduce_dtype`, `product_dtype`) are a `str` name, a `np.dtype` or `torch.dtype`, a NumPy scalar type, a Python number (`bool`, `int`, `float`, `complex`) or its type (or `object`), or a `ZeroD`. `ZeroD(dtype)` takes only an array element type (`str`, `bool`, `object`, a NumPy or torch dtype, or a NumPy scalar type).
-- Every public function of `shaperules.layout` takes exact `Layout` objects, shapes, strides, axes and index keys through the same gate, and `Layout(...)` validates its `shape`, `strides` and `offset` by exact type.
+- Every public function of `shaperules.layout` takes `Layout` objects, shapes, strides, axes and index keys through the same gate, and `Layout(...)` validates the exact types of its `shape`, `strides` and `offset` without bounding `strides` or `offset` to `[-2**63, 2**63 - 1]`.
 
 ## Under torch and JAX
 
-The rules answering for another library, `sr.library("torch")` and `sr.library("jax")`, narrow a few remaining forms where that library's functions take fewer:
+The rules answering for another library, `sr.library("torch")`, `sr.library("jax")`, `sr.library("mlx")` and `sr.library("array-api-strict")`, narrow a few remaining forms where that library's functions take fewer:
 
 ```python
 >>> import numpy as np
@@ -87,18 +87,30 @@ The rules answering for another library, `sr.library("torch")` and `sr.library("
 Traceback (most recent call last):
     ...
 shaperules.outcome.UnsupportedArgument: reduce: axis must be None, an int or signed/small NumPy integer in [-2**31, 2**31 - 1], or a tuple of them under jax, not list [0]
+>>> sr.library("array-api-strict").reduce((2, 3), axis=[0])
+Traceback (most recent call last):
+    ...
+shaperules.outcome.UnsupportedArgument: reduce: axis must be None, an int or signed/small NumPy integer in [-2**31, 2**31 - 1], or a tuple of them under array-api-strict, not list [0]
 >>> sr.library("torch").transpose((3,), 0)
 Traceback (most recent call last):
     ...
 shaperules.outcome.UnsupportedArgument: transpose: axes must be None, or a tuple or list of integers (an int or signed/small NumPy integer in [-2**31, 2**31 - 1]) under torch, not int 0
+>>> sr.library("mlx").transpose((3,), 0)
+Traceback (most recent call last):
+    ...
+shaperules.outcome.UnsupportedArgument: transpose: axes must be None, or a tuple or list of integers (an int or signed/small NumPy integer in [-2**31, 2**31 - 1]) under mlx, not int 0
+>>> sr.library("mlx").broadcast(np.int64(2), (2,))
+Traceback (most recent call last):
+    ...
+shaperules.outcome.UnsupportedArgument: broadcast: shapes must be a shape (a tuple or list of sizes (ints or signed/small NumPy integers in intp, formulas as text such as 'n+1', forms, ANY) and at most one run such as '*B', or text), or an int in [-2**63, 2**63 - 1] under mlx, not np.int64(2)
 >>> sr.library("torch").reduce_shape("sum", (2, 3), [0])
 Known(value=(3,))
 
 ```
 
-- Under **NumPy** and **JAX**, `axis` of `reduce` and `reduce_shape` takes `None`, one axis-range integer, or a `tuple` of them—never a `list` (`SeveralAxes.TUPLE` and `SeveralAxes.STATIC`). Under **torch**, `list` is supported.
-- Under **torch** and **JAX**, `axes` of `transpose` is `None`, a `tuple` or a `list`, not one integer (`Arguments.int_as_axes`).
-- Under **torch**, an operand of `broadcast` and `broadcast_arrays` is a shape or a Python `int`, not a NumPy integer scalar (`Functions.int_as_shape`).
+- Under **NumPy**, **JAX** and **array-api-strict**, `axis` of `reduce` and `reduce_shape` takes `None`, one axis-range integer, or a `tuple` of them—never a `list` (`SeveralAxes.TUPLE` and `SeveralAxes.STATIC`). Under **torch** and **MLX**, `list` is supported.
+- Under **torch**, **JAX** and **MLX**, `axes` of `transpose` is `None`, a `tuple` or a `list`, not one integer (`Arguments.int_as_axes`).
+- Under **torch** and **MLX**, an operand of `broadcast` and `broadcast_arrays` is a shape or a Python `int`, not a NumPy integer scalar (`Functions.int_as_shape`). Under **MLX**, a Python `int` passes the gate and is then refused as `broadcast-int-shape`.
 
 ## Read by the rule itself and helpers
 

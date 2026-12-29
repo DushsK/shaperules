@@ -481,7 +481,7 @@ The answers come from tables like the others. For each ufunc and each place a Py
 
 A Python float or complex never raises by its value: its type is enough, and the value gives the same answer.
 
-`result_type` is `np.result_type`, which does not look at a value beside an array type: `result_type("uint8", 300)` is `uint8`. `np.where` with that value raises as `np.add` does in NumPy 2.5, and gives `uint8` in 2.1; `np.clip` gives `uint8` and never raises for it. Their element type is `result_type`'s for a value that fits; ask `ufunc_dtype("add", ...)` whether it does.
+`result_type` is `np.result_type`, which does not look at a value beside an array type: `result_type("uint8", 300)` is `uint8`. `np.where` with that value raises as `np.add` does in NumPy 2.5, and gives `uint8` in 2.1. `np.clip` ignores a bound that changes nothing (such as an upper bound of `300` on `uint8`), and raises `OverflowError` for a lower bound above the type's range (such as `300`) or an upper bound below it (such as `-1`). Their element type is `result_type`'s for a value that fits; ask `ufunc_dtype("add", ...)` whether it does.
 
 A ufunc registered with `register_ufunc` has no table by value: a Python int there gives `Unknown`, likely the answer for a small one.
 
@@ -489,12 +489,12 @@ A ufunc registered with `register_ufunc` has no table by value: a Python int the
 
 `a + b` is not always `np.add(a, b)`. `operator=True`, on `ufunc_dtype` and `ufunc_dtypes`, asks for the operator of a ufunc that has one: `add` for `+`, `less` for `<`, `power` for `**`, `negative` for `-a`, `invert` for `~a`, `absolute` for `abs(a)` and the others. The answers come from rows of their own in the tables, asked of the operator.
 
-In NumPy the two differ in one place. `**` sends the exponents 2, 0.5, -1 and a few others to `square`, `sqrt` and `reciprocal`, so a `bool` array to the Python int 2 is `int8`, where `np.power` gives `int64`:
+In NumPy the two differ in one place. `**` sends the exponents 2, 0.5, -1 and a few others to `square`, `sqrt` and `reciprocal`, so a `bool` array to the Python int 2 is `int8`, where `np.power` gives `int64`. NumPy 2.3.0 and 2.3.1 did not send 2 to `square` for a `bool` array, and give `int64`. The rule does not know which NumPy you run, so the answer is `Unknown`, likely `int8`:
 
 ```python
 >>> sr.ufunc_dtype("power", "bool", 2)
 Known(value='int64')
->>> sr.ufunc_dtype("power", "bool", 2, operator=True)
+>>> sr.ufunc_dtype("power", "bool", 2, operator=True).likely
 Known(value='int8')
 >>> sr.ufunc_dtype("power", "bool", 3, operator=True)
 Known(value='int64')
@@ -599,6 +599,8 @@ The functions on this page answer for NumPy. [`sr.library("jax")`](jax.md) and [
 JAX here is in its default 32-bit mode. Each library has element types of its own beside NumPy's fourteen, listed in its `dtypes.DTYPES`.
 
 ## The platform
+
+The table answers hold for operands with at least one element: a refusal of an element type or value (such as `int64 ** -1`, `int64 // 0`, or torch `uint32` `matmul`) may not apply to an empty array, which can return an array instead.
 
 The integer results `int64` and `uint64` in the tables are those of a 64-bit platform, where NumPy's default integer has 64 bits. The other limits are in [Limitations and roadmap](../internals/limitations.md).
 

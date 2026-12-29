@@ -17,12 +17,19 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Iterable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 from ._context import LIBRARY
 from ._libraries.records import SeveralAxes
 from .forms import PolyForm
 from .outcome import Refused, refused
+
+if TYPE_CHECKING:
+    import numpy as np
+
+    _AxisInt: TypeAlias = int | np.integer[Any]
+else:
+    _AxisInt = int
 
 C_INT = 2**31
 """An axis fits a C `int`: from -2**31 to 2**31 - 1."""
@@ -113,13 +120,20 @@ def ravelled(rule: str, axis: object) -> bool:
     return as_integer(axis) == RAVEL_AXIS
 
 
-def one_axis(rule: str, axis: object) -> Refused | None:
-    """The refusal of several axes given where the library takes one, or None.
+def ravelled_by_dtype(rule: str, axis: object) -> bool:
+    """Whether the library's `rule` reads `axis` as no axis for some element types only: NumPy's -2**31."""
+    if axis is None or is_bool(axis) or rule not in LIBRARY.get().arguments.ravel_axis_by_dtype or not is_one(axis):
+        return False
+    return as_integer(axis) == RAVEL_AXIS
+
+
+def one_axis(rule: str, axis: object, *, allow_none: bool = True) -> Refused | None:
+    """The refusal of several axes (or `None` when `allow_none` is False) where the library takes one, or None.
 
     NumPy, torch and JAX each raise `TypeError`: a tuple, a list or an
     array of axes is not an integer.
     """
-    if axis is None or is_one(axis):
+    if (allow_none and axis is None) or is_one(axis):
         return None
     return refused("axis-not-integer", f"{rule} takes one axis, not {type(axis).__name__}", "TypeError")
 
@@ -249,3 +263,60 @@ def past_intp_in(rule: str, sizes: object) -> Refused | None:
         if type(size) is int and not -INTP <= size < INTP:
             return refused("argument-overflow", f"{rule}: the size {size} does not fit intp", "ValueError")
     return None
+
+
+def outside_int32(values: Iterable[object]) -> object | None:
+    """The first value provably outside signed 32-bit int `[-2**31, 2**31 - 1]`, or None.
+
+    Checks exact supported scalar integers, size strings, and `Facts`-pinned
+    `PolyForm` formulas under `ACTIVE` facts. Skips `None`, booleans, `ANY`,
+    and `Run`.
+    """
+    for raw in values:
+        if raw is None or is_bool(raw):
+            continue
+        if isinstance(raw, str):
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("*"):
+                continue
+            from .dims import _formula
+
+            value: object = _formula(stripped)
+        else:
+            value = as_integer(raw)
+        if type(value) is int:
+            if not -C_INT <= value < C_INT:
+                return value
+        elif isinstance(value, PolyForm):
+            from .dims import at_least, at_most
+
+            if at_least(value, C_INT) or at_most(value, -C_INT - 1):
+                return value
+    return None
+
+
+def default_int_bound() -> int:
+    """The exclusive upper bound of the library's default signed integer: `2**31` for `int32`, `2**63` for `int64`."""
+    dtypes = LIBRARY.get().dtypes
+    return 1 << (8 * dtypes.DTYPE_INFO[dtypes.WEAK_DEFAULT[int]][1] - 1)
+
+
+def past_int32(rule: str, values: Iterable[object], what: str = "value") -> Refused | None:
+    """The refusal of a value outside signed 32-bit int `[-2**31, 2**31 - 1]` when `rule` checks int32 arguments.
+
+    Returns `None` immediately when the active library does not list `rule`
+    in `arguments.int32_arguments`.
+    """
+    raises = LIBRARY.get().arguments.int32_arguments.get(rule)
+    if raises is None:
+        return None
+    bad = outside_int32(values)
+    if bad is None:
+        return None
+    if isinstance(bad, PolyForm):
+        from .dims import fmt
+
+        shown = fmt(bad)
+    else:
+        shown = str(bad)
+    return refused("argument-overflow", f"{rule}: {what} {shown} does not fit a 32-bit signed integer", raises)
