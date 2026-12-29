@@ -1095,3 +1095,51 @@ def test_halving_chain_reuses_solvers_367(monkeypatch: pytest.MonkeyPatch) -> No
         rev = rev.at_least(name, 1).equal(name, rhs)
     assert fwd._fixed == rev._fixed
     assert {f"h{i}": fwd.bounds(f"h{i}") for i in range(21)} == {f"h{i}": rev.bounds(f"h{i}") for i in range(21)}
+
+
+def test_witness_topological_evaluation_on_chains() -> None:
+    # sofeikov/shaperules#407: 40-fact floored-half chain yields valid witnesses even with put={}.
+    n = 40
+    stated = tuple((f"x{i}", "==", dims.dim(f"(x{i + 1} + {i}*x{i + 2} + 1)//2")) for i in range(n))
+    found = list(_witness.points({}, stated, [f"x{i}" for i in range(n + 2)]))
+    assert len(found) >= 2
+    assert len({sample["x0"] for sample in found}) >= 2
+    for sample in found:
+        for i in range(n):
+            assert sample[f"x{i}"] == (sample[f"x{i + 1}"] + i * sample[f"x{i + 2}"] + 1) // 2
+
+    # Cyclic equalities stay in `free` instead of raising or looping.
+    cyclic = (
+        ("a", "==", dims.dim("b + 1")),
+        ("b", "==", dims.dim("a + 1")),
+    )
+    assert list(_witness.points({}, cyclic, ("a", "b"))) == []
+
+    # Repeated-squaring 40-fact chain aborts wide samples cleanly via _MAX_VALUE_BITS.
+    squares = tuple((f"s{i}", "==", dims.dim(f"s{i + 1}*s{i + 1} + 1")) for i in range(40))
+    sq_found = list(_witness.points({}, squares, ("s0", "s40")))
+    for sample in sq_found:
+        for i in range(40):
+            assert sample[f"s{i}"] == sample[f"s{i + 1}"] ** 2 + 1
+
+    # Mixed plain_eq (a <= b, b <= a) and floored halves still respect all facts.
+    mixed = (
+        ("x0", "==", dims.dim("(x1 + 1)//2")),
+        ("x1", "<=", dims.dim("x2")),
+        ("x2", "<=", dims.dim("x1")),
+        ("x2", ">=", 3),
+    )
+    mixed_found = list(_witness.points({}, mixed, ("x0", "x1", "x2")))
+    assert len(mixed_found) >= 2
+    for sample in mixed_found:
+        assert sample["x1"] == sample["x2"] >= 3
+        assert sample["x0"] == (sample["x1"] + 1) // 2
+
+    # Pinned and contradictory chains are still decided properly by Z3.
+    short = Facts()
+    for i in range(12):
+        short = short.equal(f"x{i}", f"(x{i + 1} + {i}*x{i + 2} + 1)//2")
+    pinned = short.equal("x12", 0).equal("x13", 0)
+    assert pinned.simplify("x0") == 0
+    with pytest.raises(Contradiction):
+        pinned.at_least("x0", 1)

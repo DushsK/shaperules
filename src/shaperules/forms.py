@@ -31,10 +31,11 @@ import itertools
 import os
 import re
 import secrets
+import weakref
 from collections.abc import Callable, Iterable, Mapping
 from functools import lru_cache
 from math import gcd, inf, lcm
-from typing import Any, NamedTuple, NoReturn, TypeAlias, cast
+from typing import Any, NoReturn, TypeAlias
 
 MAX_TERMS = 64
 """The most terms a size keeps. `shaperules.dims` reads a larger one as `ANY`."""
@@ -52,7 +53,11 @@ atoms as `ANY`.
 """
 
 
-class Floor(NamedTuple):
+_FLOOR_CACHE: weakref.WeakValueDictionary[tuple[PolyForm, int], Floor] = weakref.WeakValueDictionary()
+_POLY_CACHE: weakref.WeakValueDictionary[tuple[tuple[Monomial, int], ...], PolyForm] = weakref.WeakValueDictionary()
+
+
+class Floor:
     """An atom: a polynomial divided by an integer above 1, rounded down.
 
     Build one with `floor_div`, which keeps it in one spelling: the
@@ -65,10 +70,60 @@ class Floor(NamedTuple):
         div: The divisor, an integer above 1.
     """
 
+    __slots__ = ("inner", "div", "_hash", "_atoms", "_depth", "_key", "__weakref__")
+
     inner: PolyForm
     div: int
+    _hash: int
+    _atoms: int
+    _depth: int
+    _key: tuple[object, ...] | None
 
-    # A tuple too, and an atom has no operators either: `f * 0` would be `()`.
+    def __new__(cls, inner: PolyForm, div: int) -> Floor:
+        if cls is Floor:
+            key = (inner, div)
+            cached = _FLOOR_CACHE.get(key)
+            if cached is not None:
+                return cached
+        self = super().__new__(cls)
+        object.__setattr__(self, "inner", inner)
+        object.__setattr__(self, "div", div)
+        object.__setattr__(self, "_hash", hash((inner._hash, div)))
+        object.__setattr__(self, "_atoms", 1 + inner._atoms)
+        object.__setattr__(self, "_depth", 1 + inner._depth)
+        object.__setattr__(self, "_key", None)
+        if cls is Floor:
+            # No lock here so `fork()` cannot deadlock; `__eq__` still verifies contents on races.
+            return _FLOOR_CACHE.setdefault(key, self)
+        return self
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError("Floor is immutable")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError("Floor is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not Floor:
+            return False
+        return self._hash == other._hash and self.div == other.div and self.inner == other.inner
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __repr__(self) -> str:
+        return f"Floor(inner={self.inner!r}, div={self.div!r})"
+
+    def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
+        return (Floor, (self.inner, self.div))
+
+    def __copy__(self) -> Floor:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> Floor:
+        return self
 
     def __add__(self, other: object) -> NoReturn:
         raise TypeError(_NO_ARITHMETIC)
@@ -102,7 +157,7 @@ Monomial: TypeAlias = tuple[Atom, ...]
 """A product of atoms, sorted, a repeated atom once per power. `()` is 1."""
 
 
-class PolyForm(NamedTuple):
+class PolyForm:
     """A size as a polynomial over atoms: `sum(coeff * prod(monomial))`.
 
     Attributes:
@@ -111,13 +166,74 @@ class PolyForm(NamedTuple):
             (names before divisions), the constant last.
     """
 
+    __slots__ = ("terms", "_hash", "_atoms", "_depth", "_names", "_key", "__weakref__")
+
     terms: tuple[tuple[Monomial, int], ...]
+    _hash: int
+    _atoms: int
+    _depth: int
+    _names: tuple[str, ...] | None
+    _key: tuple[object, ...] | None
+
+    def __new__(cls, terms: tuple[tuple[Monomial, int], ...]) -> PolyForm:
+        if cls is PolyForm:
+            cached = _POLY_CACHE.get(terms)
+            if cached is not None:
+                return cached
+        atoms = 0
+        depth = 0
+        for m, _ in terms:
+            if not m:
+                continue
+            if type(m[-1]) is str:
+                atoms += len(m)
+            else:
+                for a in m:
+                    if isinstance(a, str):
+                        atoms += 1
+                    else:
+                        atoms += a._atoms
+                        if a._depth > depth:
+                            depth = a._depth
+        self = super().__new__(cls)
+        object.__setattr__(self, "terms", terms)
+        object.__setattr__(self, "_hash", hash(terms))
+        object.__setattr__(self, "_atoms", atoms)
+        object.__setattr__(self, "_depth", depth)
+        object.__setattr__(self, "_names", None)
+        object.__setattr__(self, "_key", None)
+        if cls is PolyForm:
+            # No lock here so `fork()` cannot deadlock; `__eq__` still verifies contents on races.
+            return _POLY_CACHE.setdefault(terms, self)
+        return self
+
+    def __setattr__(self, name: str, value: object) -> NoReturn:
+        raise AttributeError("PolyForm is immutable")
+
+    def __delattr__(self, name: str) -> NoReturn:
+        raise AttributeError("PolyForm is immutable")
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if type(other) is not PolyForm:
+            return False
+        return self._hash == other._hash and self.terms == other.terms
+
+    def __hash__(self) -> int:
+        return self._hash
+
+    def __repr__(self) -> str:
+        return f"PolyForm(terms={self.terms!r})"
 
     def __reduce__(self) -> tuple[Callable[..., Any], tuple[Any, ...]]:
         return pickled(PolyForm, (self.terms,), again=_in_order)
 
-    # A form is a tuple, and a tuple's operators would act on it as one:
-    # `n * 0` would be `()` and `n < m` would compare terms. A size has none.
+    def __copy__(self) -> PolyForm:
+        return self
+
+    def __deepcopy__(self, memo: dict[int, object]) -> PolyForm:
+        return self
 
     def __add__(self, other: object) -> NoReturn:
         raise TypeError(_NO_ARITHMETIC)
@@ -170,11 +286,21 @@ ZERO = PolyForm(())
 def _atom_key(atom: Atom) -> tuple[object, ...]:
     if isinstance(atom, str):
         return (0, atom)
-    return (1, _poly_key(atom.inner), atom.div)
+    cached = atom._key
+    if cached is not None:
+        return cached
+    key: tuple[object, ...] = (1, _poly_key(atom.inner), atom.div)
+    object.__setattr__(atom, "_key", key)
+    return key
 
 
 def _poly_key(form: PolyForm) -> tuple[object, ...]:
-    return tuple((_mono_key(m), c) for m, c in form.terms)
+    cached = form._key
+    if cached is not None:
+        return cached
+    key = tuple((_mono_key(m), c) for m, c in form.terms)
+    object.__setattr__(form, "_key", key)
+    return key
 
 
 @lru_cache(maxsize=4096)
@@ -538,7 +664,10 @@ def _unpickled(build: Callable[..., Any], args: tuple[Any, ...]) -> Any:
 def _has_fresh(value: object) -> bool:
     if isinstance(value, str):
         return "#" in value
-    # A form and a division are tuples too.
+    if isinstance(value, PolyForm):
+        return any("#" in n for n in _form_names(value))
+    if isinstance(value, Floor):
+        return any("#" in n for n in _form_names(value.inner))
     return isinstance(value, (tuple, frozenset, dict)) and any(map(_has_fresh, value))
 
 
@@ -713,6 +842,27 @@ def exact_div(numer: PolyForm, denom: PolyForm) -> PolyForm | None:
     return None
 
 
+def _form_names(form: PolyForm) -> tuple[str, ...]:
+    cached = form._names
+    if cached is not None:
+        return cached
+    found: set[str] = set()
+    for m, _ in form.terms:
+        if not m:
+            continue
+        if type(m[-1]) is str:
+            found.update(m)  # type: ignore[arg-type]
+        else:
+            for a in m:
+                if isinstance(a, str):
+                    found.add(a)
+                else:
+                    found.update(_form_names(a.inner))
+    result = tuple(sorted(found))
+    object.__setattr__(form, "_names", result)
+    return result
+
+
 def names(form: object) -> tuple[str, ...]:
     """The names a form mentions, inside divisions too, each once, sorted.
 
@@ -724,16 +874,14 @@ def names(form: object) -> tuple[str, ...]:
     """
     if not isinstance(form, PolyForm):
         return ()
-    found: set[str] = set()
-    _collect(form, found)
-    return tuple(sorted(found))
+    return _form_names(form)
 
 
 def within(form: PolyForm, depth: int = MAX_DEPTH, atoms: int = MAX_ATOMS) -> bool:
     """Whether a form nests its divisions at most `depth` deep and holds at most `atoms` atoms written out.
 
-    The walk stops at the first atom past either limit, so it costs no more
-    than `atoms` steps however large the form is.
+    The depth and unfolded atom count are computed once on construction,
+    so this check is O(1).
 
     Args:
         form: A canonical form.
@@ -745,39 +893,11 @@ def within(form: PolyForm, depth: int = MAX_DEPTH, atoms: int = MAX_ATOMS) -> bo
     Returns:
         True when the form keeps to both.
     """
-    left = atoms
-
-    def walk(part: PolyForm, room: int) -> bool:
-        nonlocal left
-        for m, _ in part.terms:
-            left -= len(m)
-            if left < 0:
-                return False
-            if m and type(m[-1]) is not str:
-                for a in m:
-                    if isinstance(a, Floor) and (room == 0 or not walk(a.inner, room - 1)):
-                        return False
-        return True
-
-    return walk(form, depth)
-
-
-def _collect(form: PolyForm, found: set[str]) -> None:
-    for m, _ in form.terms:
-        if not m:
-            continue
-        if type(m[-1]) is str:
-            found.update(cast(tuple[str, ...], m))
-        else:
-            for a in m:
-                if isinstance(a, str):
-                    found.add(a)
-                else:
-                    _collect(a.inner, found)
+    return form._depth <= depth and form._atoms <= atoms
 
 
 def _names_only(form: PolyForm) -> bool:
-    return all(isinstance(a, str) for m, _ in form.terms for a in m)
+    return form._depth == 0
 
 
 def has_floor(form: PolyForm) -> bool:
@@ -789,7 +909,7 @@ def has_floor(form: PolyForm) -> bool:
     Returns:
         True when any term contains a `Floor` atom.
     """
-    return not _names_only(form)
+    return form._depth > 0
 
 
 def lower_bound(form: PolyForm) -> int | None:
@@ -1042,6 +1162,23 @@ def _as_form(value: object) -> PolyForm | None:
     return None
 
 
+def _evaluate_dag(form: PolyForm, sizes: Mapping[str, int], memo: dict[PolyForm, int]) -> int:
+    cached = memo.get(form)
+    if cached is not None:
+        return cached
+    total = 0
+    for m, c in form.terms:
+        value = c
+        for a in m:
+            if isinstance(a, str):
+                value *= sizes[a]
+            else:
+                value *= _evaluate_dag(a.inner, sizes, memo) // a.div
+        total += value
+    memo[form] = total
+    return total
+
+
 def evaluate(form: PolyForm, sizes: Mapping[str, int]) -> int:
     """The value of a form under an assignment of its names.
 
@@ -1056,6 +1193,8 @@ def evaluate(form: PolyForm, sizes: Mapping[str, int]) -> int:
     Raises:
         KeyError: When a name has no size.
     """
+    if form._depth > 1:
+        return _evaluate_dag(form, sizes, {})
     total = 0
     for m, c in form.terms:
         value = c
@@ -1063,6 +1202,32 @@ def evaluate(form: PolyForm, sizes: Mapping[str, int]) -> int:
             value *= sizes[a] if isinstance(a, str) else evaluate(a.inner, sizes) // a.div
         total += value
     return total
+
+
+def _mono_atoms(mono: Monomial) -> int:
+    if not mono:
+        return 0
+    if type(mono[-1]) is str:
+        return len(mono)
+    return sum(1 if isinstance(a, str) else a._atoms for a in mono)
+
+
+def _mono_within(mono: Monomial, depth: int) -> bool:
+    if not mono:
+        return True
+    if type(mono[-1]) is str:
+        return len(mono) <= MAX_ATOMS
+    atoms = 0
+    for a in mono:
+        if isinstance(a, str):
+            atoms += 1
+        else:
+            if a._depth > depth:
+                return False
+            atoms += a._atoms
+        if atoms > MAX_ATOMS:
+            return False
+    return True
 
 
 def _mul_bounded(a: PolyForm, b: PolyForm, max_terms: int) -> PolyForm | None:
@@ -1162,50 +1327,76 @@ def substitute(form: PolyForm, values: Mapping[str, int | PolyForm]) -> PolyForm
     Returns:
         The canonical form with those names replaced, inside divisions too.
     """
-    if not any(n in values for n in names(form)):
-        return form
-    out = ZERO
-    for m, c in form.terms:
-        coeff = c
-        single: list[Atom] = []
-        rest: list[tuple[PolyForm, int]] = []
-        counts: dict[Atom, int] = {}
-        for a in m:
-            counts[a] = counts.get(a, 0) + 1
-        for a, k in counts.items():
-            if isinstance(a, str):
-                given = values.get(a)
-                if given is None:
-                    single.extend((a,) * k)
-                    continue
-                if isinstance(given, int):
-                    if given == 0:
-                        coeff = 0
-                        break
-                    if given != 1:
-                        coeff *= given**k
-                    continue
-                factor = given
+    floor_cache: dict[Floor, PolyForm] = {}
+
+    def _sub(part: PolyForm) -> PolyForm:
+        if not any(n in values for n in _form_names(part)):
+            return part
+        out: dict[Monomial, int] = {}
+        for m, c in part.terms:
+            coeff = c
+            single: list[Atom] = []
+            rest: list[tuple[PolyForm, int]] = []
+            counts: dict[Atom, int] = {}
+            for a in m:
+                counts[a] = counts.get(a, 0) + 1
+            for a, k in counts.items():
+                if isinstance(a, str):
+                    given = values.get(a)
+                    if given is None:
+                        single.extend((a,) * k)
+                        continue
+                    if isinstance(given, int):
+                        if given == 0:
+                            coeff = 0
+                            break
+                        if given != 1:
+                            coeff *= given**k
+                        continue
+                    factor = given
+                else:
+                    cached = floor_cache.get(a)
+                    if cached is None:
+                        inner = _sub(a.inner)
+                        cached = atom(a) if inner is a.inner else floor_div(inner, a.div)
+                        floor_cache[a] = cached
+                    factor = cached
+                if not factor.terms:
+                    coeff = 0
+                    break
+                if len(factor.terms) == 1:
+                    fm, fc = factor.terms[0]
+                    if fc != 1:
+                        coeff *= fc**k
+                    single.extend(fm * k)
+                else:
+                    rest.append((factor, k))
+            if coeff == 0:
+                continue
+            if not rest:
+                mono = _sorted_atoms(single) if single else ()
+                out[mono] = out.get(mono, 0) + coeff
+            elif not single and len(rest) == 1 and rest[0][1] == 1:
+                for fm, fc in rest[0][0].terms:
+                    out[fm] = out.get(fm, 0) + fc * coeff
             else:
-                factor = floor_div(substitute(a.inner, values), a.div)
-            if not factor.terms:
-                coeff = 0
-                break
-            if len(factor.terms) == 1:
-                fm, fc = factor.terms[0]
-                if fc != 1:
-                    coeff *= fc**k
-                single.extend(fm * k)
-            else:
-                rest.append((factor, k))
-        if coeff == 0:
-            continue
-        term = PolyForm(((_sorted_atoms(single), coeff),)) if single else const(coeff)
-        for factor, k in rest:
-            power = factor if k == 1 else _pow(factor, k)
-            term = mul(term, power)
-        out = add(out, term)
-    return out
+                if single:
+                    term = PolyForm(((_sorted_atoms(single), coeff),))
+                    scale_by = 1
+                    items = rest
+                else:
+                    f0, k0 = rest[0]
+                    term = f0 if k0 == 1 else _pow(f0, k0)
+                    scale_by = coeff
+                    items = rest[1:]
+                for factor, k in items:
+                    power = factor if k == 1 else _pow(factor, k)
+                    term = mul(term, power)
+                for tm, tc in term.terms:
+                    out[tm] = out.get(tm, 0) + tc * scale_by
+        return _build(out)
+
+    return _sub(form)
 
 
 def substitute_bounded(
@@ -1213,6 +1404,7 @@ def substitute_bounded(
     values: Mapping[str, int | PolyForm],
     *,
     max_terms: int = MAX_TERMS,
+    _floor_cache: dict[Floor, PolyForm] | None = None,
 ) -> PolyForm | None:
     """Replace names by integers or by forms within `max_terms` terms and `within` limits.
 
@@ -1232,12 +1424,13 @@ def substitute_bounded(
         atoms (or `MAX_DEPTH`).
     """
     pow_cache: dict[tuple[PolyForm, int], PolyForm | None] = {}
-    floor_cache: dict[Floor, PolyForm] = {}
+    floor_cache: dict[Floor, PolyForm] = {} if _floor_cache is None else _floor_cache
 
     def _sub(part: PolyForm, room: int) -> PolyForm | None:
-        if not any(n in values for n in names(part)):
+        if not any(n in values for n in _form_names(part)):
             return part
-        out = ZERO
+        out: dict[Monomial, int] = {}
+        out_atoms = 0
         for m, c in part.terms:
             coeff = c
             single: list[Atom] = []
@@ -1269,7 +1462,7 @@ def substitute_bounded(
                     cached = floor_cache.get(a)
                     if cached is not None:
                         factor = cached
-                        if not within(factor, depth=room):
+                        if len(factor.terms) > max_terms or not within(factor, depth=room):
                             return None
                     else:
                         inner = _sub(a.inner, room - 1)
@@ -1293,21 +1486,75 @@ def substitute_bounded(
                     rest.append((factor, k))
             if coeff == 0:
                 continue
-            term: PolyForm | None = PolyForm(((_sorted_atoms(single), coeff),)) if single else const(coeff)
-            assert term is not None
-            if len(term.terms) > max_terms or not within(term, depth=room):
-                return None
-            for factor, k in rest:
-                power = _pow_bounded(factor, k, max_terms, pow_cache)
-                if power is None:
+            if not rest:
+                mono = _sorted_atoms(single) if single else ()
+                if not _mono_within(mono, room):
                     return None
-                term = _mul_bounded(term, power, max_terms)
-                if term is None:
+                prev = out.get(mono)
+                if prev is None:
+                    out[mono] = coeff
+                    out_atoms += _mono_atoms(mono)
+                else:
+                    total = prev + coeff
+                    if total == 0:
+                        del out[mono]
+                        out_atoms -= _mono_atoms(mono)
+                    else:
+                        out[mono] = total
+            elif not single and len(rest) == 1 and rest[0][1] == 1:
+                for fm, fc in rest[0][0].terms:
+                    add_c = fc * coeff
+                    prev = out.get(fm)
+                    if prev is None:
+                        out[fm] = add_c
+                        out_atoms += _mono_atoms(fm)
+                    else:
+                        total = prev + add_c
+                        if total == 0:
+                            del out[fm]
+                            out_atoms -= _mono_atoms(fm)
+                        else:
+                            out[fm] = total
+            else:
+                if single:
+                    term: PolyForm | None = PolyForm(((_sorted_atoms(single), coeff),))
+                    assert term is not None
+                    if not within(term, depth=room):
+                        return None
+                    scale_by = 1
+                    items = rest
+                else:
+                    f0, k0 = rest[0]
+                    term = _pow_bounded(f0, k0, max_terms, pow_cache)
+                    if term is None:
+                        return None
+                    scale_by = coeff
+                    items = rest[1:]
+                for factor, k in items:
+                    power = _pow_bounded(factor, k, max_terms, pow_cache)
+                    if power is None:
+                        return None
+                    term = _mul_bounded(term, power, max_terms)
+                    if term is None:
+                        return None
+                if not within(term, depth=room):
                     return None
-            out = add(out, term)
-            if len(out.terms) > max_terms or not within(out, depth=room):
+                for tm, tc in term.terms:
+                    add_c = tc * scale_by
+                    prev = out.get(tm)
+                    if prev is None:
+                        out[tm] = add_c
+                        out_atoms += _mono_atoms(tm)
+                    else:
+                        total = prev + add_c
+                        if total == 0:
+                            del out[tm]
+                            out_atoms -= _mono_atoms(tm)
+                        else:
+                            out[tm] = total
+            if len(out) > max_terms or out_atoms > MAX_ATOMS:
                 return None
-        return out
+        return _build(out)
 
     return _sub(form, MAX_DEPTH)
 
