@@ -32,8 +32,11 @@ OPERATORS: Mapping[str, Callable[[Any, Any], Any]] = {
 }
 """Comparison operators shared across witness checks, vectorized points, cases, facts, and Z3 expressions."""
 
-_MAX_NAMES = 24
+_MAX_NAMES = 64
 """A question over more names is not tried: each point costs a step for every name of every term."""
+
+_MAX_ONLY = 24
+"""Maximum number of single-name perturbations tried per witness search."""
 
 _MAX_SIZE = 2**64
 """Facts with a longer integer are not tried, so that no size gets long."""
@@ -83,7 +86,7 @@ def points(
             if relation in ("<=", "=="):
                 high[who] = min(high.get(who, bound), bound)
     seen: set[tuple[int, ...]] = set()
-    for step in (*_STEPS, *(_only(at) for at in range(len(free)))):
+    for step in (*_STEPS, *(_only(at) for at in range(min(len(free), _MAX_ONLY)))):
         sizes = {name: low[name] + step(place) for place, name in enumerate(free)}
         sizes.update({name: most for name, most in high.items() if sizes[name] > most})
         key = tuple(sizes.values())

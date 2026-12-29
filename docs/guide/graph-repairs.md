@@ -127,6 +127,6 @@ One edit can give several shapes, each at its own sizes. Each is then a repair o
 
 A repair is also given once for each shape of a middle step that no single text fits, up to 8 for one result. The first 4 repairs of each edit come before the rest, so one edit does not fill `max_candidates`.
 
-A conditional repair is left out where fewer of its edits, or none, are proven to run at every size its guard allows. To check that, `repair_graph` splits any `"or"` parts inside the guard into up to 32 cases (2 levels deep); if the guard needs more cases than that, the check keeps the repair rather than spending unbounded time.
+A conditional repair is left out where fewer of its edits, or none, are proven to run at every size its guard allows. To check that, `repair_graph` splits any `"or"` parts inside the guard into up to 32 cases (2 levels deep), with a budget of 512 non-syntactic cases across one call; if either limit is reached, the check keeps the repair rather than spending unbounded time.
 
 A guard suffices, but it need not be exact: the same edits may also run at sizes that no guard names, where the cases were too many to follow.
