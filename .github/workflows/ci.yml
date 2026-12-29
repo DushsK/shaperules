@@ -5,12 +5,12 @@ on:
     branches: [main]
   pull_request:
 
-# A newer push to a pull request cancels the run of the push before it. A
-# push to main is a group of its own, named by its commit, so nothing waits
-# for it or cancels it: every commit of main finishes its own run.
+# A newer push to a pull request cancels the run of the push before it. Pushes
+# to main share one group so rapid merges cancel superseded runs instead of
+# flooding the runner queue; the latest commit on main always completes its run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
@@ -122,8 +122,16 @@ jobs:
     # A check measures only when it must. `reads` is every file that can
     # change what it finds; `on_main` is more of the package that it reads,
     # too wide or too often changed to measure for on a pull request, as it
-    # never was. On a pull request a check measures when the change touches a
-    # file of `reads`, and otherwise passes without measuring. A check that
+    # never was. Both use git `:(exclude)` pathspecs to leave out higher-level
+    # NumPy-only modules (`graph.py`, `_demand.py`, `_step_edits.py`,
+    # `repairs.py`, `adapters.py`, `chains.py`, `matching.py`,
+    # `_diophantine.py`, and `layout.py` for profiles and libraries;
+    # `test_runs.py` still calls `sr.layout.c_order` and `sr.Layout`, so
+    # `properties` keeps `layout.py`), while newly added modules under
+    # `src/shaperules/` stay included automatically. Element-type exception
+    # checks narrow `on_main` to the core files outside `dtypes.py`/dialect
+    # (matching `value_reads`). On a pull request a check measures when the
+    # change touches a file of `reads`, and otherwise passes without measuring. A check that
     # measures and passes keeps a marker in the cache, under a hash of the
     # state of `reads` and `on_main`. A later run that finds the marker for
     # its own state passes without measuring again. On main nothing goes by
@@ -169,7 +177,7 @@ jobs:
                 "pins": "numpy|array-api-strict|torch|mlx|mlx-cpu",
                 "run": "tools/compare_libraries.py --check --libraries numpy,array-api-strict,torch,mlx",
                 "reads": "tools/compare_libraries.py tools/generate_tables.py tools/libraries.py tools/comparison.json",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules :(exclude)src/shaperules/graph.py :(exclude)src/shaperules/_demand.py :(exclude)src/shaperules/_step_edits.py :(exclude)src/shaperules/repairs.py :(exclude)src/shaperules/adapters.py :(exclude)src/shaperules/chains.py :(exclude)src/shaperules/matching.py :(exclude)src/shaperules/_diophantine.py :(exclude)src/shaperules/layout.py"
               },
               {
                 "check": "jax32 element types",
@@ -188,14 +196,14 @@ jobs:
                 "pins": "numpy|jax|jaxlib|ml_dtypes",
                 "run": "tools/compare_libraries.py --check --libraries jax32 --only shapes",
                 "reads": "tools/compare_libraries.py tools/generate_tables.py tools/libraries.py tools/comparison.json",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules :(exclude)src/shaperules/graph.py :(exclude)src/shaperules/_demand.py :(exclude)src/shaperules/_step_edits.py :(exclude)src/shaperules/repairs.py :(exclude)src/shaperules/adapters.py :(exclude)src/shaperules/chains.py :(exclude)src/shaperules/matching.py :(exclude)src/shaperules/_diophantine.py :(exclude)src/shaperules/layout.py"
               },
               {
                 "check": "jax64 shapes",
                 "pins": "numpy|jax|jaxlib|ml_dtypes",
                 "run": "tools/compare_libraries.py --check --libraries jax64 --only shapes",
                 "reads": "tools/compare_libraries.py tools/generate_tables.py tools/libraries.py tools/comparison.json",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules :(exclude)src/shaperules/graph.py :(exclude)src/shaperules/_demand.py :(exclude)src/shaperules/_step_edits.py :(exclude)src/shaperules/repairs.py :(exclude)src/shaperules/adapters.py :(exclude)src/shaperules/chains.py :(exclude)src/shaperules/matching.py :(exclude)src/shaperules/_diophantine.py :(exclude)src/shaperules/layout.py"
               },
               {
                 "check": "torch tables",
@@ -230,28 +238,28 @@ jobs:
                 "pins": "numpy|torch",
                 "run": "tools/check_raises.py --types-only --library torch",
                 "reads": "tools/check_raises.py tools/generate_raises.py tools/generate_tables.py tools/compare_libraries.py tools/libraries.py src/shaperules/_libraries/raises.py src/shaperules/dtypes.py src/shaperules/_dialect.py src/shaperules/_gate.py src/shaperules/_raises.py src/shaperules/_libraries/torch_types.py",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules/__init__.py src/shaperules/_context.py src/shaperules/_read.py src/shaperules/_tables.py src/shaperules/outcome.py src/shaperules/_libraries"
               },
               {
                 "check": "jax32 element-type exceptions",
                 "pins": "numpy|jax|jaxlib|ml_dtypes",
                 "run": "tools/check_raises.py --types-only --library jax32",
                 "reads": "tools/check_raises.py tools/generate_raises.py tools/generate_tables.py tools/compare_libraries.py tools/libraries.py src/shaperules/_libraries/raises.py src/shaperules/dtypes.py src/shaperules/_dialect.py src/shaperules/_gate.py src/shaperules/_raises.py src/shaperules/_libraries/jax32_types.py",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules/__init__.py src/shaperules/_context.py src/shaperules/_read.py src/shaperules/_tables.py src/shaperules/outcome.py src/shaperules/_libraries"
               },
               {
                 "check": "jax64 element-type exceptions",
                 "pins": "numpy|jax|jaxlib|ml_dtypes",
                 "run": "tools/check_raises.py --types-only --library jax64",
                 "reads": "tools/check_raises.py tools/generate_raises.py tools/generate_tables.py tools/compare_libraries.py tools/libraries.py src/shaperules/_libraries/raises.py src/shaperules/dtypes.py src/shaperules/_dialect.py src/shaperules/_gate.py src/shaperules/_raises.py src/shaperules/_libraries/jax64_types.py",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules/__init__.py src/shaperules/_context.py src/shaperules/_read.py src/shaperules/_tables.py src/shaperules/outcome.py src/shaperules/_libraries"
               },
               {
                 "check": "mlx element-type exceptions",
                 "pins": "numpy|mlx|mlx-cpu",
                 "run": "tools/check_raises.py --types-only --library mlx",
                 "reads": "tools/check_raises.py tools/generate_raises.py tools/generate_tables.py tools/compare_libraries.py tools/libraries.py src/shaperules/_libraries/raises.py src/shaperules/dtypes.py src/shaperules/_dialect.py src/shaperules/_gate.py src/shaperules/_raises.py src/shaperules/_libraries/mlx_types.py",
-                "on_main": "src/shaperules"
+                "on_main": "src/shaperules/__init__.py src/shaperules/_context.py src/shaperules/_read.py src/shaperules/_tables.py src/shaperules/outcome.py src/shaperules/_libraries"
               },
               {
                 "check": "array-api-strict tables",
@@ -266,7 +274,7 @@ jobs:
                 "pins": "numpy|array-api-strict",
                 "run": "tools/check_raises.py --types-only --library array-api-strict",
                 "reads": "tools/check_raises.py tools/generate_raises.py tools/generate_tables.py tools/compare_libraries.py tools/libraries.py src/shaperules/_libraries/raises.py src/shaperules/dtypes.py src/shaperules/_dialect.py src/shaperules/_gate.py src/shaperules/_raises.py src/shaperules/_libraries/array_api_strict_types.py",
-                "on_main": "src/shaperules",
+                "on_main": "src/shaperules/__init__.py src/shaperules/_context.py src/shaperules/_read.py src/shaperules/_tables.py src/shaperules/outcome.py src/shaperules/_libraries",
                 "step": "strict_raises"
               }
             ]
@@ -463,7 +471,7 @@ jobs:
           done
           echo "libraries=$libraries" >> "$GITHUB_OUTPUT"
 
-          profile_reads="src/shaperules tools/check_profile.py tools/compare_libraries.py tools/generate_tables.py tools/libraries.py tools/libraries-pinned.txt .github/workflows/ci.yml"
+          profile_reads="src/shaperules :(exclude)src/shaperules/graph.py :(exclude)src/shaperules/_demand.py :(exclude)src/shaperules/_step_edits.py :(exclude)src/shaperules/repairs.py :(exclude)src/shaperules/adapters.py :(exclude)src/shaperules/chains.py :(exclude)src/shaperules/matching.py :(exclude)src/shaperules/_diophantine.py :(exclude)src/shaperules/layout.py tools/check_profile.py tools/compare_libraries.py tools/generate_tables.py tools/libraries.py tools/libraries-pinned.txt .github/workflows/ci.yml"
           profile_state=$(git ls-files -s --error-unmatch -- $profile_reads)
           profiles='[]'
           count=$(jq length <<< "$PROFILES")
@@ -486,7 +494,7 @@ jobs:
           done
           echo "profiles=$profiles" >> "$GITHUB_OUTPUT"
 
-          reads="src/shaperules tests/__init__.py tests/conftest.py tests/oracle.py tests/test_shape_rules.py tests/test_runs.py tests/test_advanced_indexing.py tools/libraries.py tools/libraries-pinned.txt pyproject.toml .github/workflows/ci.yml"
+          reads="src/shaperules :(exclude)src/shaperules/graph.py :(exclude)src/shaperules/_demand.py :(exclude)src/shaperules/_step_edits.py :(exclude)src/shaperules/repairs.py :(exclude)src/shaperules/adapters.py :(exclude)src/shaperules/chains.py :(exclude)src/shaperules/matching.py :(exclude)src/shaperules/_diophantine.py tests/__init__.py tests/conftest.py tests/oracle.py tests/test_shape_rules.py tests/test_runs.py tests/test_advanced_indexing.py tools/libraries.py tools/libraries-pinned.txt pyproject.toml .github/workflows/ci.yml"
           state=$(git ls-files -s --error-unmatch -- $reads)
           properties='[]'
           count=$(jq length <<< "$PROPERTIES")

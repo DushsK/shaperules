@@ -7,9 +7,31 @@ Short rules for agents working in this repository; Claude Code reads them throug
 - Set up with `uv sync`. Lint as CI's `lint` job does: `uv run ruff check .` and `uv run mypy` (strict). `uv run pytest` runs the suite against NumPy only, in parallel.
 - torch and JAX are not in the project's environment. To reproduce one failing test of CI, install the pinned versions into `.libraries` as [Compare with torch and JAX](docs/contributing.md#compare-with-torch-and-jax) says. It is not for routine checks: CI makes those (below).
 - Every Markdown file has each paragraph and each bullet on one line, never wrapped at 80 columns or any other width. `tests/test_markdown.py` fails on a wrapped line, and `python tools/markdown_lines.py FILE` joins one. Write pull request bodies the same way.
-- Every change gets a bullet in `CHANGELOG.md` under `## Unreleased`. A change to CI, the tests or the tools goes under `### Internal`; add that heading if it is missing. One line per bullet, in the file's voice.
+- Every change to `src/shaperules/` gets a release-note fragment in `release-notes/upcoming/` (see [Release notes](#release-notes)). Do not edit `CHANGELOG.md` on feature pull requests; it holds historical releases through `0.22.0`.
 - A property-test failure is never "pre-existing on `main`" or "unrelated to this change": file it as an issue with the failing case Hypothesis printed (unless one is open), pin it with `@example(...)`, and fix it or leave it filed. Local runs replay every worktree's failures, so one another session found shows up in yours: that is a bug on `main`, not noise. [When a property test fails](docs/contributing.md#when-a-property-test-fails) gives the details.
 - Generated files are regenerated, never edited by hand: `_tables.py`, `_libraries/*_types.py`, `_libraries/raises.py`, `_found.py`, `tools/comparison.json`, the golden capture. [docs/contributing.md](docs/contributing.md) gives each command.
+
+## Release notes
+
+Releases gather short fragments left by pull requests under `release-notes/upcoming/` using `towncrier`.
+
+- **When a note is needed.** A pull request that changes `src/shaperules/**` must add one fragment in `release-notes/upcoming/` (unless it gets the `no release note` label for a refactor or comment no user would notice). Pull requests touching only `tests/`, `tools/`, `docs/`, `proofs/`, or `.github/` need no note, though they may optionally add an `.internal.md` note. `.github/workflows/release-notes.yml` enforces this with `uv run python tools/release.py check-note`.
+- **Where it goes.** One file per pull request: `release-notes/upcoming/<issue>.<type>.md` when fixing or implementing a GitHub issue, or `release-notes/upcoming/+<slug>.<type>.md` (lowercase hyphenated slug) when there is no issue. Commit it in the initial push instead of opening the pull request first and pushing the note separately (a second push cancels the first CI run).
+- **Formatting.** One to three sentences on a single line (never wrapped), plain Markdown, no heading, and no leading `- `. Do not repeat the issue number in the text when using `<issue>.<type>.md` (`towncrier` appends the link).
+- **Releases are not yours to make.** Do not run `tools/release.py prepare` or `tools/release.py tag`, change the version in `pyproject.toml`, or push tags unless asked.
+
+| Type | Section | For |
+|---|---|---|
+| `added` | Added | New public rules, features, or capabilities |
+| `changed` | Changed | Breaking or notable behaviour changes for existing callers |
+| `fixed` | Fixed | Bug fixes, wrong answers, or documentation fixes matching existing behaviour |
+| `internal` | Internal | Optional note for CI, tests, tools, or internal refactors |
+
+## Merging and rebasing
+
+- Finish local checks (`uv run ruff check .`, `uv run mypy`, `uv run pytest`, and `uv run python tools/release.py check-note --base origin/main`) before pushing so the pull request triggers one clean CI run instead of repeated cancelled runs.
+- Do not rebase onto `main` just because `main` moved when the pull request is already `MERGEABLE` and green. Rebasing busts `plan` cache keys and forces full re-runs; only rebase to resolve an actual merge conflict.
+- Leave ready pull requests open for the maintainer's merge workflow unless explicitly asked to merge.
 
 ## Heavy checks run on CI, not locally
 
@@ -26,9 +48,11 @@ JAX called eagerly compiles one XLA program per function, element types and shap
 
 Where JAX runs in CI:
 
-- `properties` in `.github/workflows/ci.yml`: `JAX (property tests, jax32)`, `JAX (property tests, jax64)` and torch's, each on a runner of its own, run `tests/test_shape_rules.py`, `tests/test_runs.py`, `tests/test_advanced_indexing.py` and `tests/test_by_value.py` with `-n auto --dist worksteal`, `SHAPERULES_EXAMPLES=100` and `SHAPERULES_RUN_EXAMPLES=30`.
+- `properties` in `.github/workflows/ci.yml`: `JAX (property tests, jax32)`, `JAX (property tests, jax64)` and torch's, each on a runner of its own, run `tests/test_shape_rules.py`, `tests/test_runs.py` and `tests/test_advanced_indexing.py` with `-n auto --dist worksteal`, `SHAPERULES_EXAMPLES=100` and `SHAPERULES_RUN_EXAMPLES=30`. `by-value` runs `tests/test_by_value.py` separately, gated on the dtype, dialect, gate and library modules, with each JAX mode split across two runners (`SHAPERULES_SHARD`).
 - `libraries` in `ci.yml`: one job per entry of the `plan` job's `LIBRARIES` list that must measure, eight of them JAX's (shapes, element types, tables and element-type exceptions, per mode).
 - `JAX (profile, jax32)` and `JAX (profile, jax64)` in `ci.yml`: `tools/check_profile.py`, one mode on each runner. The `plan` job gates them as it gates the others: they run when a pull request touches what they read (`profile_reads`), and a state that has passed in the same week starts no job.
+- `.github/workflows/ci.yml` cancels superseded `main` runs (`group: ci-${{ github.event.pull_request.number || github.ref }}`, `cancel-in-progress: true`), and `docs.yml` does the same for `main` docs builds (while `deploy` never cancels). `plan` excludes higher-level NumPy-only modules (`graph.py`, `_demand.py`, `_step_edits.py`, `repairs.py`, `adapters.py`, `chains.py`, `matching.py`, `_diophantine.py`, and `layout.py` for profiles and libraries; `properties` keeps `layout.py` because `tests/test_runs.py` calls `sr.layout.c_order` and `sr.Layout`) using git `:(exclude)` pathspecs so newly added modules stay included automatically.
+- `.github/workflows/release.yml` runs fast wheel and sdist smoke checks on pull requests and the full 4-Python wheel test suite on `v*` tags; `.github/workflows/release-notes.yml` enforces release-note fragments on pull requests.
 - `.github/workflows/libraries-weekly.yml`: `JAX (property tests, eager, jax32)` and `(…, jax64)` run the `properties` command with every call run, about twenty minutes a mode, beside the latest versions and the recording job.
 
 MLX and array-api-strict run no JAX, but their checks share the `plan` job: `MLX and array-api-strict (profiles, property tests, by-value tests)`, the `light` job of `ci.yml`, is one runner whose steps are MLX's profile, property tests and by-value tests and array-api-strict's tables, element-type exceptions, profile, property tests and by-value tests, each decided by `plan` with the other libraries' checks of its kind (an entry with a `step`, the step's name), about a minute in all; the weekly recording job runs both too.
@@ -49,7 +73,7 @@ The cheap paths are already there, in `_Jax` of `tools/libraries.py`:
 2. In anything that runs on a pull request, use the traced paths above, not eager calls. A check only an eager call can make, such as a refusal JAX makes only when lowering or compiling, goes in `libraries-weekly.yml`.
 3. Where running the call is the point of a test, say why in the test, keep the number of calls small, and give its cost on CI in the pull request.
 4. Take the before and after from CI, not from local runs: the after from the pull request's run, the before from the latest run on `main` in which the same job ran. Put both durations in the pull request body.
-5. Add every new file a JAX check or the property tests read to the `plan` job in `ci.yml`: to the entry's `reads` (and `pins` for a new library) for a `libraries` check, to the one `reads=` line of the step for the property tests. A file not listed never measures a check again on a pull request. A file every entry reads, `tools/libraries.py`, `tools/generate_tables.py`, the pins or `ci.yml` itself, makes all thirteen `libraries` checks and array-api-strict's two, all three property jobs and MLX's and array-api-strict's property tests measure when touched.
+5. Add every new file a JAX check or the property tests read to the `plan` job in `ci.yml`: to the entry's `reads` (and `pins` for a new library) for a `libraries` check, to the one `reads=` line of the step for the property tests. Modules under `src/shaperules/` are included by default unless listed under a `:(exclude)` pathspec. A file every entry reads, `tools/libraries.py`, `tools/generate_tables.py`, the pins or `ci.yml` itself, makes all thirteen `libraries` checks and array-api-strict's two, all three property jobs and MLX's and array-api-strict's property tests measure when touched.
 6. When the cost changes, update the numbers in the comments of `ci.yml` and `libraries-weekly.yml` and in the two docs pages above.
 7. Add no CI job or matrix entry without saying in the pull request what it costs in runner minutes a run and in places in the queue. Prefer adding to a job that exists.
 

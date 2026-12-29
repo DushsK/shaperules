@@ -35,9 +35,11 @@ dev = [
     "hypothesis>=6.100",
     "mypy>=1.13",
     "numpy>=2.1",
+    "packaging>=24.0",
     "pytest>=8",
     "pytest-xdist>=3.6",
     "ruff>=0.8",
+    "towncrier>=24.8",
 ]
 docs = [
     "mkdocs-material>=9.6",
@@ -77,3 +79,36 @@ files = ["src/shaperules", "tests/typing_client.py"]
 [[tool.mypy.overrides]]
 module = ["z3", "z3.*"]
 ignore_missing_imports = true
+
+# Release notes: one fragment per pull request in release-notes/upcoming/,
+# compiled into release-notes/<version>.md by `uv run python tools/release.py prepare`.
+[tool.towncrier]
+name = "shaperules"
+directory = "release-notes/upcoming"
+filename = "release-notes/{version}.md"
+single_file = false
+template = "tools/release_templates/notes.md.j2"
+title_format = false
+issue_format = "[#{issue}](https://github.com/sofeikov/shaperules/issues/{issue})"
+orphan_prefix = "+"
+wrap = false
+
+[[tool.towncrier.type]]
+directory = "added"
+name = "Added"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "changed"
+name = "Changed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "fixed"
+name = "Fixed"
+showcontent = true
+
+[[tool.towncrier.type]]
+directory = "internal"
+name = "Internal"
+showcontent = true
