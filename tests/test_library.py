@@ -111,7 +111,7 @@ def test_a_profile_is_compared_and_hashed_as_itself() -> None:
 
 
 def test_the_versions_are_those_tested() -> None:
-    floor = re.search(r'"numpy>=(\d+)\.(\d+)"', (ROOT / "pyproject.toml").read_text())
+    floor = re.search(r'"numpy>=(\d+)\.(\d+)(?:,[^"]*)?"', (ROOT / "pyproject.toml").read_text())
     pinned = re.search(r"^numpy==(\d+)\.(\d+)", (ROOT / "tools" / "libraries-pinned.txt").read_text(), re.M)
     assert floor and pinned
     assert NUMPY.versions.oldest == (int(floor[1]), int(floor[2]))
