@@ -41,6 +41,7 @@ from operator import mul
 from typing import TYPE_CHECKING, Any, Generic, Literal, ParamSpec, TypeVar
 
 from . import _witness, forms
+from ._context import _LAYOUT_Z3_COST, charge_layout
 from .forms import Floor, PolyForm
 
 if TYPE_CHECKING:
@@ -735,6 +736,7 @@ def _check_stated_sat_cached(stated: Stated, rlimit: int) -> bool | None:
 
 def check_stated_sat(stated: Stated, *, rlimit: int = DEFAULT_RLIMIT) -> bool | None:
     """Return True if `stated` is satisfiable, False if unsatisfiable, None if unknown."""
+    charge_layout(_LAYOUT_Z3_COST)
     return _check_stated_sat_cached(_canonical(stated), rlimit)
 
 
@@ -876,6 +878,7 @@ def unique_from_stated(
 ) -> tuple[TriResult, dict[str, int]]:
     """Check satisfiability of `stated` and find candidate names pinned to one unique integer."""
     sorted_names = tuple(sorted(set(names)))
+    charge_layout(_LAYOUT_Z3_COST)
     verdict, pairs = _unique_from_stated_cached(_canonical(stated), sorted_names, rlimit)
     return verdict, dict(pairs)
 
@@ -1270,6 +1273,7 @@ def prove_poly(
     counterexample exists, and None when none is found and Z3 returns
     `unknown`.
     """
+    charge_layout(_LAYOUT_Z3_COST)
     return _prove_poly_cached(_canonical(stated), expr, op, rhs, rlimit)
 
 
@@ -1334,6 +1338,7 @@ def prove_divides(
     stated: Stated, expr: Dim | int, divisor: int, *, rlimit: int = DEFAULT_RLIMIT
 ) -> bool | None:
     """Return True if `divisor` always divides `expr`, False if never, None otherwise."""
+    charge_layout(_LAYOUT_Z3_COST)
     return _prove_divides_cached(_canonical(stated), expr, divisor, rlimit)
 
 
@@ -1407,6 +1412,7 @@ def _prove_condition_cached(stated: Stated, cond: Condition, rlimit: int) -> boo
 
 def prove_condition(stated: Stated, cond: Condition, *, rlimit: int = DEFAULT_RLIMIT) -> bool | None:
     """Return True if `cond` always holds under `stated`, False if never, None otherwise."""
+    charge_layout(_LAYOUT_Z3_COST)
     return _prove_condition_cached(_canonical(stated), cond, rlimit)
 
 

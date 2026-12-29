@@ -18,6 +18,7 @@ from random import Random
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from . import _smt, _witness, forms
+from ._context import _LAYOUT_Z3_COST, charge_layout
 from .forms import PolyForm
 
 if TYPE_CHECKING:
@@ -315,6 +316,7 @@ def prove_condition(facts: Facts, condition: Condition, rlimit: int = _smt.DEFAU
     if fails and holds:
         return None
     if fails or holds:
+        charge_layout(_LAYOUT_Z3_COST)
         return _all_alike(_smt._canonical(facts._stated), condition, holds, rlimit)
     return _smt.prove_condition(facts._stated, condition, rlimit=rlimit)
 

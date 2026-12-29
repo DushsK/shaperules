@@ -31,11 +31,12 @@ from typing import Any, NamedTuple, Self, TypeAlias, cast
 
 from . import _witness, forms
 from . import layout as _layout
+from ._context import _ADAPTER_LAYOUT_BUDGET, LAYOUT_BUDGET, LayoutBudget, RanOut
 from ._gate import gated
 from ._points import seeing
 from .axes import expand_dims, moveaxis, squeeze, swapaxes, transpose
 from .cases import _LAYOUT_RLIMIT, FALSE, TRUE, Condition, _reduce
-from .chains import Chain, Ref, Step, _Scalar, _Unlaid, requires
+from .chains import Chain, Ref, Step, _requires_impl, _Scalar, _Unlaid
 from .dims import (
     AnyDim,
     Dim,
@@ -182,8 +183,9 @@ class Adapter:
             which is a proven copy only where `complete` is True.
         complete: Whether `guard` is exact: when True, the pipeline copies
             wherever `guard` fails. When False, it may still be a view there.
-            It is False when `shaperules.requires` left a path open, and for
-            a library whose buffers are not modelled. This is about the view
+            It is False when `shaperules.requires` left a path open, when the
+            search spent its shared 4,096-unit view-proof budget, and for a
+            library whose buffers are not modelled. This is about the view
             guard, not whether `synthesize_adapter` cut its returned list
             short (see `Adapters.truncated`).
         mixes_axes: Whether the pipeline cuts an axis of the source and joins
@@ -294,9 +296,10 @@ def synthesize_adapter(
     The search takes the pipelines in the order of the result and proves only
     those it has to, so a small `max_candidates` costs less and gives the
     first adapters of the full list. Every part of it stops at a fixed count
-    of plans, pipelines and proofs, so for many equal axes the list may miss
-    some pipelines. When `max_candidates` or an internal limit cuts the search
-    short, the returned `Adapters` tuple has `truncated=True`.
+    of plans, pipelines and proofs (including a shared 4,096-unit view-proof
+    budget across all candidate proofs), so for many equal axes the list may
+    miss some pipelines. When `max_candidates` or an internal limit cuts the
+    search short, the returned `Adapters` tuple has `truncated=True`.
 
     Args:
         source: Producer shape without a run of axes.
@@ -558,6 +561,7 @@ class _Search:
         self.seen: set[Pipeline] = set()
         self.heap: list[tuple[AdapterOrder, Pipeline, Adapter | None]] = []
         self.truncated = False
+        self.budget = LayoutBudget(_ADAPTER_LAYOUT_BUDGET, _layout._RAN_OUT)
         self._shape_proven = False
         self._pass_iter: Iterator[tuple[tuple[bool, int, int], Iterator[tuple[Pipeline, int]]]] = iter(())
         self.coming: tuple[tuple[bool, int, int], Iterator[tuple[Pipeline, int]]] | None = None
@@ -647,7 +651,16 @@ class _Search:
 
     def _prove(self, steps: Pipeline, mixes_axes: bool) -> Adapter | None:
         return _prove(
-            steps, self.source, self.target, self.layout, self.facts, self.dialect, self.sizes, mixes_axes, self.held
+            steps,
+            self.source,
+            self.target,
+            self.layout,
+            self.facts,
+            self.dialect,
+            self.sizes,
+            mixes_axes,
+            self.held,
+            self.budget,
         )
 
     def _passes(self) -> Iterator[tuple[tuple[bool, int, int], Iterator[tuple[Pipeline, int]]]]:
@@ -1445,6 +1458,7 @@ def _prove(
     sizes: _Sizes,
     mixes_axes: bool,
     held: _Scalar | _Unlaid | None = None,
+    budget: LayoutBudget | None = None,
 ) -> Adapter | None:
     """Verify shape soundness (under `dialect`) and strided zero-copy status."""
     shape: Shape = source
@@ -1457,7 +1471,7 @@ def _prove(
     if not _shapes_equal(shape, target, facts):
         return None
 
-    proof = _prove_buffer(steps, source, target, initial_layout, facts, dialect, sizes, held)
+    proof = _prove_buffer(steps, source, target, initial_layout, facts, dialect, sizes, held, budget)
     if proof is None:
         return None
     guard, complete, doubt = proof
@@ -1480,6 +1494,7 @@ def _prove_buffer(
     dialect: Any | None,
     sizes: _Sizes,
     held: _Scalar | _Unlaid | None = None,
+    budget: LayoutBudget | None = None,
 ) -> BufferProof | None:
     """Say when `steps` keep the buffer: `(guard, complete, doubt)`, or None where a layout rule refuses.
 
@@ -1534,16 +1549,36 @@ def _prove_buffer(
         return TRUE, True, Unknown("every step is a view")
 
     # With points, most of the questions of the walk are answered without Z3.
+    if budget is not None and budget.exhausted():
+        return FALSE, False, Unknown(_layout._RAN_OUT)
     sizes_of = (*source, *initial_layout.shape, *initial_layout.strides, initial_layout.offset)
     seen = seeing(
         Facts() if facts is None else facts,
         (name for size in sizes_of if isinstance(size, PolyForm) for name in forms.names(size)),
     )
-    pre = requires(_adapter_chain(steps, source, initial_layout), facts=seen, expect=target, no_copy=True)
-    left = _reduce(pre.guard, seen, rlimit=_LAYOUT_RLIMIT)
+    pre = _requires_impl(
+        _adapter_chain(steps, source, initial_layout), seen, target, 256, None, no_copy=True, budget=budget
+    )
+    if pre.guard == TRUE:
+        return TRUE, True, doubt
+    if pre.guard == FALSE or not pre.paths:
+        # No path keeps the buffer. That proves a copy only where no path was left open.
+        return FALSE, pre.complete, Unknown(pre.open[0].reason) if pre.open else doubt
+    if budget is not None:
+        if budget.exhausted():
+            return pre.guard, pre.complete, doubt
+        token = LAYOUT_BUDGET.set(budget)
+        try:
+            left = _reduce(pre.guard, seen, rlimit=_LAYOUT_RLIMIT)
+        except RanOut:
+            return pre.guard, pre.complete, doubt
+        finally:
+            LAYOUT_BUDGET.reset(token)
+    else:
+        left = _reduce(pre.guard, seen, rlimit=_LAYOUT_RLIMIT)
     if left == TRUE:
         return TRUE, True, doubt
-    if left == FALSE or not pre.paths:
+    if left == FALSE:
         # No path keeps the buffer. That proves a copy only where no path was left open.
         return FALSE, pre.complete, Unknown(pre.open[0].reason) if pre.open else doubt
     return pre.guard, pre.complete, doubt

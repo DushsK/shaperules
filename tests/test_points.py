@@ -10,8 +10,8 @@ import numpy as np
 import pytest
 
 import shaperules as sr
-from shaperules import _points, dims, forms, layout
-from shaperules.cases import _LAYOUT_RLIMIT, Condition, _reduce, all_of, any_of, compare, divides
+from shaperules import _points, _smt, cases, dims, forms, layout
+from shaperules.cases import _LAYOUT_RLIMIT, FALSE, Condition, _reduce, all_of, any_of, compare, divides
 from shaperules.chains import Chain, Ref, Step
 from shaperules.dims import ANY, substitute_shape
 from shaperules.facts import Facts
@@ -245,3 +245,203 @@ def test_a_branch_that_no_size_reaches_does_not_grow() -> None:
             assert got.refusal.kind == "reshape-copies" and not np.shares_memory(array, real), at
     # The sizes agree only where `H` is 0 or 1, and every such reshape is a view.
     assert kinds == {"refused", "view"}
+
+
+# The calls of issue #435.
+
+IMG_CHAIN = Chain(
+    {"x": ("b", "h*p", "w*q", "c")},
+    [
+        Step("transpose", Ref("x"), (0, 3, 1, 2)),
+        Step("reshape", Ref(0), ("b", "c", "h", "p", "w", "q")),
+        Step("transpose", Ref(1), (0, 2, 4, 1, 3, 5)),
+        Step("reshape", Ref(2), ("b", "h*w", "c*p*q")),
+    ],
+)
+VIDEO = Chain(
+    {"x": ("b", "t*p", "h*q", "w*r", "c")},
+    [
+        Step("transpose", Ref("x"), (0, 4, 1, 2, 3)),
+        Step("reshape", Ref(0), ("b", "c", "t", "p", "h", "q", "w", "r")),
+        Step("transpose", Ref(1), (0, 2, 4, 6, 1, 3, 5, 7)),
+        Step("reshape", Ref(2), ("b", "t*h*w", "c*p*q*r")),
+    ],
+)
+IMAGE = ("b", "c", "h*p", "w*q")
+PATCHES435 = Chain(
+    {"x": ("p*q*c", "h*w", "b")},
+    [Step("transpose", Ref("x")), Step("broadcast", Ref(0), IMAGE)],
+)
+IMG_SHAPE = ("b", "h*w", "p*q*c")
+VID_SHAPE = ("b", "t*h*w", "p*q*r*c")
+VID_TARGET = ("b", "c", "t*p", "h*q", "w*r")
+
+
+def _clear_proof_caches() -> None:
+    for mod in (_smt, _points, cases):
+        for name in dir(mod):
+            obj = getattr(mod, name)
+            if hasattr(obj, "cache_clear"):
+                obj.cache_clear()
+
+
+@pytest.mark.parametrize(("call", "most", "check"), [
+    pytest.param(
+        lambda: sr.requires(VIDEO, no_copy=True),
+        450,
+        lambda res: not res.complete and {o.reason for o in res.open} == {"too many layout cases"},
+        id="video no_copy: was 3296",
+    ),
+    pytest.param(
+        lambda: sr.requires(IMG_CHAIN, no_copy=True),
+        250,
+        lambda res: res.complete and not res.open,
+        id="NHWC image chain: was 402",
+    ),
+    pytest.param(
+        lambda: sr.repair_graph(PATCHES435, expect=IMAGE),
+        650,
+        lambda res: len(res) == 4,
+        id="repair_graph(patches): was 1801",
+    ),
+    pytest.param(
+        lambda: sr.synthesize_adapter(IMG_SHAPE, IMAGE, layout=layout.f_order(IMG_SHAPE)),
+        650,
+        lambda res: len(res) == 12,
+        id="image F order: was 2858",
+    ),
+    pytest.param(
+        lambda: sr.synthesize_adapter(VID_SHAPE, VID_TARGET, layout=layout.f_order(VID_SHAPE), max_candidates=1),
+        550,
+        lambda res: len(res) == 1,
+        id="video F order max=1: was 3116",
+    ),
+    pytest.param(
+        lambda: sr.synthesize_adapter(VID_SHAPE, VID_TARGET, layout=layout.f_order(VID_SHAPE)),
+        650,
+        lambda res: len(res) == 36,
+        id="video F order all: did not finish in 100s",
+    ),
+])
+def test_the_shared_layout_budget_bounds_z3_work(
+    monkeypatch: pytest.MonkeyPatch, call: Callable[[], Any], most: int, check: Callable[[Any], bool]
+) -> None:
+    """Issue #435: a shared walk and adapter budget bounds work on three-split and non-C-order reshapes."""
+    _clear_proof_caches()
+    made, result = contexts(monkeypatch, call)
+    assert check(result) and 0 < made <= most
+
+
+def test_video_requires_no_copy_is_sound_against_numpy() -> None:
+    """Issue #435: even when the shared budget leaves paths open, guard and necessary stay sound."""
+    pre = sr.requires(VIDEO, no_copy=True)
+    assert not pre.complete
+    names = ("b", "t", "p", "h", "q", "w", "r", "c")
+    # Include all 0/1/2 combinations on a representative subset plus every single-axis 0 or 1 case.
+    sample: set[tuple[int, ...]] = {(1,) * 8, (2,) * 8, (0,) * 8}
+    for at in range(8):
+        for val in (0, 1):
+            row = [2] * 8
+            row[at] = val
+            sample.add(tuple(row))
+    for i in range(8):
+        for j in range(i + 1, 8):
+            row = [2] * 8
+            row[i] = 1
+            row[j] = 1
+            sample.add(tuple(row))
+    views = copies = 0
+    for vals in sorted(sample):
+        at = dict(zip(names, vals, strict=True))
+        b, t, p, h, q, w, r, c = vals
+        x = np.zeros((b, t * p, h * q, w * r, c), np.int8)
+        y0 = np.transpose(x, (0, 4, 1, 2, 3))
+        y1 = y0.reshape((b, c, t, p, h, q, w, r))
+        y2 = np.transpose(y1, (0, 2, 4, 6, 1, 3, 5, 7))
+        y3 = y2.reshape((b, t * h * w, c * p * q * r))
+        is_view = x.size == 0 or (
+            np.shares_memory(x, y0)
+            and np.shares_memory(x, y1)
+            and np.shares_memory(x, y2)
+            and np.shares_memory(x, y3)
+        )
+        assert not pre.guard.holds(at) or is_view, at
+        assert pre.necessary.holds(at) or not is_view, at
+        views, copies = views + is_view, copies + (not is_view)
+    assert views and copies
+
+
+@pytest.mark.parametrize(("shape", "target", "limit"), [
+    (IMG_SHAPE, IMAGE, None),
+    (VID_SHAPE, VID_TARGET, 2),
+])
+def test_fortran_unpatch_adapters_are_sound_and_prefix_stable(
+    shape: tuple[str, ...], target: tuple[str, ...], limit: int | None
+) -> None:
+    """Issue #435: Fortran-order un-patch guards never claim a view where NumPy copies, and prefixes match."""
+    laid = layout.f_order(shape)
+    found = sr.synthesize_adapter(
+        shape, target, layout=laid, **({} if limit is None else {"max_candidates": limit})
+    )
+    for count in range(1, len(found) + 1):
+        assert sr.synthesize_adapter(shape, target, layout=laid, max_candidates=count) == found[:count]
+    names = sorted({name for size in shape for name in dims.names(size)})  # type: ignore[arg-type]
+    sample: set[tuple[int, ...]] = {(1,) * len(names), (2,) * len(names)}
+    for at in range(len(names)):
+        row = [2] * len(names)
+        row[at] = 1
+        sample.add(tuple(row))
+    for i in range(len(names)):
+        for j in range(i + 1, len(names)):
+            row = [2] * len(names)
+            row[i] = 1
+            row[j] = 1
+            sample.add(tuple(row))
+    for vals in sorted(sample):
+        at = dict(zip(names, vals, strict=True))
+        conc = substitute_shape(laid.shape, at)
+        strides = [s if isinstance(s, int) else forms.evaluate(s, at) for s in laid.strides]
+        array = np.lib.stride_tricks.as_strided(
+            np.zeros(int(np.prod(conc)), np.int8), conc, strides  # type: ignore[arg-type]
+        )
+        for adapter in found:
+            out, kept = array, True
+            for step in adapter.steps:
+                args = [
+                    substitute_shape(arg, at) if step.op is sr.adapters.AdapterOp.RESHAPE else arg
+                    for arg in step.args
+                ]
+                out = getattr(np, step.op.value)(out, *args)
+                kept = kept and (out.size == 0 or np.shares_memory(array, out))
+            holds = adapter.guard.holds(at)
+            assert kept or not holds, (str(adapter), at)
+            assert holds or not (kept and adapter.complete), (str(adapter), at)
+
+
+def test_layout_budget_is_independent_of_caches() -> None:
+    """Issue #435: charging Z3 questions before cache lookup gives identical results cold and warm."""
+    _clear_proof_caches()
+    cold_pre = sr.requires(VIDEO, no_copy=True)
+    cold_ads = sr.synthesize_adapter(IMG_SHAPE, IMAGE, layout=layout.f_order(IMG_SHAPE))
+    warm_pre = sr.requires(VIDEO, no_copy=True)
+    warm_ads = sr.synthesize_adapter(IMG_SHAPE, IMAGE, layout=layout.f_order(IMG_SHAPE))
+    assert warm_pre == cold_pre
+    assert warm_ads == cold_ads
+
+
+def test_carry_layout_pins_expands_monomial_products() -> None:
+    """Exact monomial-product constraints over non-negative names expand without touching floors."""
+    cond, pins = layout._carry_layout_pins(compare("p*t", "==", 1))
+    assert pins == {"p": 1, "t": 1} and cond == all_of(compare("p", "==", 1), compare("t", "==", 1))
+
+    assert layout._carry_layout_pins(compare("2*p*t", "==", 1)) == (FALSE, {})
+
+    nz_cond, nz_pins = layout._carry_layout_pins(compare("p*t", "!=", 0))
+    assert nz_pins == {} and nz_cond == all_of(compare("p", ">=", 1), compare("t", ">=", 1))
+
+    ge_cond, ge_pins = layout._carry_layout_pins(compare("p*t", ">=", 1))
+    assert ge_pins == {} and ge_cond == all_of(compare("p", ">=", 1), compare("t", ">=", 1))
+
+    # A floored division can be negative, so it must not be expanded.
+    floor_cmp = compare(forms.mul(forms.floor_div(forms.atom("p"), 2), forms.atom("t")), "==", 1)
+    assert layout._carry_layout_pins(floor_cmp) == (floor_cmp, {})
