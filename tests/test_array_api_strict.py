@@ -293,6 +293,9 @@ def test_a_step_with_a_shape_or_count_it_does_not_take_never_runs() -> None:
         assert str(strict.requires(Chain({"x": ("n", "m")}, [step])).guard) == "True", step
     # Sizes that are names are refused by how they are written, not left open.
     assert _kind(strict.reshape(("n",), "n")) == _kind(strict.reshape(("n",), ["n"])) == "shape-not-a-tuple"
+    assert strict.reshape((2, 3), -1).refusal.raises == "TypeError"  # type: ignore[union-attr]
+    assert strict.reshape((2, 3), [6]).refusal.raises == "TypeError"  # type: ignore[union-attr]
+    assert strict.repeat((2, 3), np.int64(2)).refusal.raises == "TypeError"  # type: ignore[union-attr]
     assert strict.reshape(("n",), ("n",)) == strict.reshape(("n",), "n,") == sr.Known((sr.dim("n"),))
     # Several counts stand for an array of them, and a count that is a name for a Python int.
     assert strict.repeat((2, 3), [1, 2], 0) == sr.Known((3, 3))
@@ -383,8 +386,10 @@ def test_it_is_public_as_measured() -> None:
 
 
 def test_it_takes_32_axes_an_operand_where_it_calls_broadcast_arrays() -> None:
-    """`broadcast_shapes`, `broadcast_arrays` and `vecdot` delegate to `np.broadcast_arrays` (32-axis operand cap)."""
-    assert dict(ARRAY_API_STRICT.operand_axes) == {"broadcast": 32, "broadcast_arrays": 32, "vecdot": 32}
+    """`broadcast_shapes`, `broadcast_arrays`, `vecdot` and `clip` delegate to `np.broadcast_arrays` (32-axis cap)."""
+    assert dict(ARRAY_API_STRICT.operand_axes) == {
+        "broadcast": 32, "broadcast_arrays": 32, "vecdot": 32, "clip": 32
+    }
     w32, w33 = (1,) * 32, (1,) * 33
     lib = sr.library(NAME, max_axes=64)
     plain = sr.library(NAME)
@@ -403,14 +408,22 @@ def test_it_takes_32_axes_an_operand_where_it_calls_broadcast_arrays() -> None:
         lib.vecdot(a=w33, b=w33, axis=-2),
         lib.vecdot(w33, b=w33, axis=-33),
         lib.vecdot((2,) + w32, (3,) + w32),
+        lib.clip(w33, (), ()),
+        lib.clip(w33, (), None),
+        lib.clip(w33, None, ()),
+        lib.clip((), w33, None),
+        lib.clip((1,) * 32 + (2,), (3,), None),
     ):
         assert isinstance(answer, sr.Refused), answer
         assert (answer.refusal.kind, answer.refusal.raises) == ("too-many-axes", "RuntimeError"), answer
-    # 32-axis calls succeed.
+    # 32-axis calls and unbounded `clip` succeed.
     assert lib.broadcast(w32, w32) == sr.Known(w32)
     assert lib.broadcast_arrays(w32, w32) == sr.Known(w32)
     assert lib.vecdot(w32, w32) == sr.Known((1,) * 31)
     assert lib.vecdot(w32, w32, axis=-32) == sr.Known((1,) * 31)
+    assert lib.clip(w33, None, None) == sr.Known(w33)
+    assert lib.clip(w32, (), ()) == sr.Known(w32)
+    assert plain.clip(w33, (), ()) == sr.Known(w33)
     # `vecdot` checks `axis` and contracted sizes before `np.broadcast_arrays`.
     core = lib.vecdot(w32 + (2,), w32 + (3,))
     assert isinstance(core, sr.Refused) and (core.refusal.kind, core.refusal.raises) == ("vecdot-core", "ValueError")
@@ -457,3 +470,16 @@ def test_repeat_negative_count_intp_overflow() -> None:
     ):
         assert _kind(strict.repeat(shape, repeats, axis)) == "negative-size"
     assert strict.repeat((0,), -intp, 0) == sr.Known((0,))
+
+
+def test_index_0d_mask_beside_run_checks_min_paired_length() -> None:
+    """A 0-d mask beside a run refuses only when paired at every valid rank (#438)."""
+    strict = sr.library(NAME)
+    mask = sr.Mask((), 0)
+    assert _kind(strict.index(("*B", 2), (..., mask, slice(None, 2)))) == "index-mask-alone"
+    assert isinstance(strict.index(("*B", 2), (..., slice(None, 2), mask)), sr.Unknown)
+    assert (
+        _kind(strict.index(("*B", 2), (..., slice(None, 2), mask), facts=sr.Facts().rank_at_least("B", 1)))
+        == "index-mask-alone"
+    )
+    assert isinstance(strict.index((2, "*B", 2), (..., slice(None, 2), mask, slice(None, 2))), sr.Unknown)

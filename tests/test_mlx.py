@@ -463,7 +463,8 @@ def test_mlx_int32_argument_limits() -> None:
     assert mlx.index((1,), slice(None, high)) == sr.Known((1,))
     assert mlx.index((1,), slice(None, low)) == sr.Known((0,))
     assert mlx.index((1,), slice(None, None, high)) == sr.Known((1,))
-    assert mlx.index((1,), slice(None, None, low)) == sr.Known((1,))
+    assert mlx.index((1,), slice(None, None, low + 1)) == sr.Known((1,))
+    assert isinstance(mlx.index((1,), slice(None, None, low)), sr.Unknown)
     # Precedence: bool refusal and zero-step Unknown stay ahead of int32 overflow.
     assert _kind(mlx.index((1,), (high + 1, True))) == "index-boolean"
     assert isinstance(mlx.index((1,), (slice(None, None, 0), high + 1)), sr.Unknown)
@@ -578,6 +579,36 @@ def test_mlx_like_numpy_scalar() -> None:
     assert mlx.like((), 2) == sr.Known((2,))
     assert mlx.like((), (np.int64(2),)) == sr.Known((2,))
     assert mlx.like((), (np.int32(2), np.int8(3))) == sr.Known((2, 3))
+
+
+def test_mlx_index_slice_step_int32_overflow() -> None:
+    """MLX computes slice lengths in signed 32-bit int, overflowing near `+-2**31` (#438)."""
+    mlx = sr.library("mlx")
+    assert "index" in mlx.bugs
+    for step in (2**31 - 1, 2**31 - 6, -(2**31 - 1), -(2**31 - 6)):
+        ans = mlx.index((7,), slice(None, None, step))
+        assert isinstance(ans, sr.Unknown) and "32-bit" in ans.reason, (step, ans)
+    assert mlx.index((7,), slice(None, None, 2**31 - 7)) == sr.Known((1,))
+    assert mlx.index((7,), slice(None, None, -(2**31 - 7))) == sr.Known((1,))
+    assert isinstance(mlx.index((1,), slice(None, None, -(2**31))), sr.Unknown)
+    assert isinstance(mlx.index(("n",), slice(None, None, 2**31 - 6)), sr.Unknown)
+    bounded = mlx.index(("n",), slice(None, None, 2**31 - 6), facts=sr.Facts().at_most("n", 6))
+    assert isinstance(bounded, sr.Known)
+
+
+def test_mlx_positions_on_empty_axis_likely_answer() -> None:
+    """MLX empty-axis gather keeps `likely=None` when the gathered slice is provably empty (#438)."""
+    mlx = sr.library("mlx")
+    for shape, key in (
+        ((0, 4, 0), (sr.IntArray((3,)),)),
+        ((0, 0), (sr.IntArray((2,)),)),
+        ((2, 0, 3), (slice(None), sr.IntArray((2,)), slice(None, 0))),
+    ):
+        ans = mlx.index(shape, key)
+        assert isinstance(ans, sr.Unknown) and ans.likely is None, (shape, key, ans)
+    assert _kind(mlx.index((0, 4), (sr.IntArray((3,)),))) == "index-out-of-bounds"
+    sym = mlx.index((0, "n"), (sr.IntArray((3,)),))
+    assert isinstance(sym, sr.Unknown) and isinstance(sym.likely, sr.Refused)
 
 
 def _set_mlx() -> Any:

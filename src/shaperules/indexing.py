@@ -350,11 +350,19 @@ def _standard(
     if at is not None:
         sides = _standard_sides(entries, items, single, at)
         if sides is None:
-            if ix.mask_alone is not None and len(given) != 1 and any(
-                isinstance(item, Mask) and (least >= len(single) if ellipses else place < least)
-                for place, item in enumerate(single)
-            ):
-                return Refused(ix.mask_alone)
+            if ix.mask_alone is not None and len(given) != 1:
+                if ellipses:
+                    nonexpanding = [item for item in items if item is not None]
+                    start = nonexpanding.index(Ellipsis)
+                    after = len(single) - start
+                    min_paired = min(
+                        len(range(r)[:start]) + len(range(r)[r - after:])
+                        for r in range(least, max(least, after) + 1)
+                    )
+                else:
+                    min_paired = min(len(single), least)
+                if any(isinstance(item, Mask) and place < min_paired for place, item in enumerate(single)):
+                    return Refused(ix.mask_alone)
             return doubt or Unknown(
                 f"index: {name} checks each slice and mask of the key against its axis, and a run of "
                 f"{fmt_shape(entries)} leaves which axis open"
@@ -1406,11 +1414,17 @@ def _written(
         ix.written_positions,
         f"{where}, which passes only when the result has no elements",
         f"{where}: an IndexError from NumPy 2.3, which passes before it when the result may have no elements",
+        check,
     )
 
 
 def _empty_result(
-    refusal: Refused, result: Outcome[Shape], decision: Decision, accepted: str, depends: str
+    refusal: Refused,
+    result: Outcome[Shape],
+    decision: Decision,
+    accepted: str,
+    depends: str,
+    depends_likely: Refused | None = None,
 ) -> Outcome[Shape]:
     """Positions out of bounds where the advanced indices pick an element, as the library reads them.
 
@@ -1418,7 +1432,7 @@ def _empty_result(
     have none, `decision` says: `REFUSE` refuses them anyway, `ACCEPT` lets
     them pass, `Unknown` for the reason `accepted` where the result may have
     elements, and `DEPENDS`, NumPy's, is `Unknown` for the reason `depends`,
-    likely the refusal of the newer versions.
+    with `depends_likely` as its likely reading.
     """
     if decision is Decision.REFUSE or (isinstance(result, Known) and _has_elements(result.value)):
         return refusal
@@ -1426,7 +1440,7 @@ def _empty_result(
         if isinstance(result, Known) and _no_elements(result.value):
             return Known(())
         return Unknown(accepted, refusal)
-    return Unknown(depends, refusal)
+    return Unknown(depends, depends_likely)
 
 
 def _mask_axis(want: Dim, have: Dim, axis: int, mask: Mask, must_match: bool) -> Outcome[Shape]:
@@ -1617,7 +1631,16 @@ def _positions(
             if library.indexing.int_beside_arrays is IntRole.GATHERED
             else f"{where} are an IndexError from NumPy 2.3, and pass before it when the result may have no elements"
         )
-        return _empty_result(refusal, result, empty, f"{where} pass only when the result has no elements", depends)
+        depends_likely = (
+            None
+            if library.indexing.int_beside_arrays is IntRole.GATHERED
+            and isinstance(result, Known)
+            and _no_elements(result.value)
+            else refusal
+        )
+        return _empty_result(
+            refusal, result, empty, f"{where} pass only when the result has no elements", depends, depends_likely
+        )
     return doubted_empty(
         (size,), refusal, Known(()), f"positions on axis {axis} need its size {fmt(size)} to be at least 1"
     )

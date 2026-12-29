@@ -231,12 +231,13 @@ jax does not look for an axis named twice in the destination
 
 ```
 
-`jax.bugs` holds the six, each under the rule it is kept from, with the calls it finds:
+`jax.bugs` holds the guards kept from JAX's rules, with the calls each finds:
 
-- **`index`**: a boolean scalar beside `None` in a key, whose axis JAX places wrongly: `x[None, False]` of `(2,)` is `(1, 0, 1)`, where NumPy gives `(1, 0, 2)`.
+- **`index`**: a boolean scalar beside `None` in a key, whose axis JAX places wrongly: `x[None, False]` of `(2,)` is `(1, 0, 1)`, where NumPy gives `(1, 0, 2)`; a negative Python int below the default integer range beside an index array or mask; a slice step whose length calculation overflows signed 64-bit arithmetic (or `-2**63`); and a slice step outside signed 32-bit integers beside an index array or mask, which raises `OverflowError` even in 64-bit mode ([#438](https://github.com/sofeikov/shaperules/issues/438)).
 - **`moveaxis`**: a destination that names one axis twice, which JAX never looks for.
-- **`pad`**: a mode that reads a statistic of the axis (`maximum`, `minimum`, `mean`, `median`, `linear_ramp`) on an array that may hold no element, which JAX computes even where nothing is padded.
-- **`repeat`**: several counts with a negative one, of which JAX checks only the total. Counts that are not as many as the axis has elements are refused, as JAX refuses them, and so is an axis out of range.
+- **`pad`**: a mode that reads a statistic of the axis (`maximum`, `minimum`, `mean`, `median`, `linear_ramp`) on an array that may hold no element, which JAX computes even where nothing is padded; and a narrow NumPy integer scalar width (`itemsize < 8`) where an operand or result size may overflow that dtype ([#438](https://github.com/sofeikov/shaperules/issues/438)).
+- **`repeat`**: several counts with a negative one, of which JAX checks only the total (counts that are not as many as the axis has elements are refused, as JAX refuses them, and so is an axis out of range); and a narrow NumPy integer scalar count (`itemsize < 8`) where an operand, flattened, or result size may overflow that dtype ([#438](https://github.com/sofeikov/shaperules/issues/438)).
+- **`tile`**: repetition `-2**63`, which triggers an internal `AssertionError` instead of `MLIRError`.
 - **`ufunc_dtype`** and **`ufunc_dtypes`**: `isfinite` and `isinf` of a Python int outside the mode's default integer. JAX raises `OverflowError` for it in a new process, and answers `bool` once it has compiled the same call for an int that fits, so the answer depends on what ran before.
 - **`ufunc_dtype`** and **`ufunc_dtypes`**: `power` with an exponent that is an integer array with no axes, `ZeroD("int8")`, in the operator form `**` too. Called eagerly, JAX reads the exponent's value and keeps the base's type, `uint8` for a `uint8` array; traced under `jit` it promotes the two as arrays, `int16`. So the answer depends on whether the call is traced.
 
