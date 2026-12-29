@@ -661,11 +661,16 @@ class Functions:
     array-api-strict takes an int or an array. Several counts are not read
     here: they stand for an array.
     """
-    repeat_negative_refused: bool
+    repeat_negative_refused: Decision
     """Whether `repeat` refuses a negative count given alone even where no element reads it, on an empty axis.
 
-    A count alone is an integer, not a sequence of one: torch and JAX take
-    `[-1]` on an empty axis, as NumPy does, and refuse `-1` there.
+    `ACCEPT`: a negative count on an empty axis passes and returns the
+    empty shape. `REFUSE`: refuses a negative count given alone even on an
+    empty axis (torch, JAX and MLX; torch and JAX still accept `[-1]` on an
+    empty axis, as a sequence of one). `DEPENDS`: depends on the library's
+    version (NumPy and array-api-strict: a negative single count, scalar or
+    1-element sequence, passes before NumPy 2.6 and raises `ValueError`
+    from NumPy 2.6 on).
     """
     tile_negative_refused: bool
     """Whether `tile` refuses a negative repetition even of an array that holds no element."""
@@ -1212,6 +1217,12 @@ class Library:
 
     `dtypes._power_before_2_3` answers `Unknown` where those versions gave
     another type than the tables' newest one.
+    """
+    positive_bool_before_2_6: bool
+    """Whether the versions the tables describe include NumPy 2.1 to 2.5, where `positive` refuses `bool`.
+
+    NumPy 2.1 to 2.5 raise `TypeError` for `np.positive` and unary `+` on a
+    `bool` array or scalar, while NumPy 2.6 returns `bool`.
     """
     products_refuse_no_axes_first: bool
     """Whether `matmul` and `vecdot` refuse an operand with no axes before anything else, as JAX was asked.

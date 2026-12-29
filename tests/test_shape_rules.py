@@ -316,10 +316,10 @@ def test_every_check_of_an_empty_size_reads_2_minus_m_alike() -> None:
         assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Refused), answer
         with pytest.raises((ValueError, TypeError)):
             made()
-    # A check that refuses unless the array is empty reads it the other way: a negative count of `repeat` and
-    # `tile` is likely taken, beside an axis of `2 - m`, and NumPy gives the likely shape at `m = 2`.
+    # A check that refuses unless the array is empty reads it the other way: a negative count of `tile` is
+    # likely taken beside an axis of `2 - m`, and NumPy gives the likely shape at `m = 2`. `repeat` refuses a
+    # negative count on an empty axis from NumPy 2.6 (and passes before it), so it is likely refused.
     for answer, made in [
-        (sr.repeat(("2 - m",), -1, axis=0), lambda n: np.repeat(np.zeros(0), -1, axis=0)),
         (sr.tile(("2 - m",), -1), lambda n: np.tile(np.zeros(0), -1)),
         (sr.tile(("n", "2 - m"), (1, -1)), lambda n: np.tile(np.zeros((n, 0)), (1, -1))),
     ]:
@@ -327,6 +327,14 @@ def test_every_check_of_an_empty_size_reads_2_minus_m_alike() -> None:
         for n in range(2, 5):
             likely = tuple(sr.dims.substitute(d, {"n": n, "m": 2}) for d in answer.likely.value)
             assert made(n).shape == likely
+    rep_empty = sr.repeat(("2 - m",), -1, axis=0)
+    assert isinstance(rep_empty, sr.Unknown) and isinstance(rep_empty.likely, sr.Refused)
+    assert rep_empty.likely.refusal.kind == "negative-size"
+    if np.lib.NumpyVersion(np.__version__) >= "2.6.0":
+        with pytest.raises(ValueError):
+            np.repeat(np.zeros(0), -1, axis=0)
+    else:
+        assert np.repeat(np.zeros(0), -1, axis=0).shape == (0,)
     # Beside an axis of `n`, a negative count is likely refused.
     for answer, made in [
         (sr.repeat(("n",), -1, axis=0), lambda n: np.repeat(np.zeros(n), -1, axis=0)),
@@ -1362,9 +1370,11 @@ def test_counts_that_are_sizes() -> None:
     assert sr.repeat((3,), negative, 0).refusal.kind == "negative-size"  # type: ignore[union-attr]
     assert sr.repeat((3,), [negative, 1, 2], 0).refusal.kind == "negative-size"  # type: ignore[union-attr]
     assert sr.pad((3,), negative).refusal.kind == "pad-width"  # type: ignore[union-attr]
-    # On an empty array NumPy reads no repetition, as for an integer.
+    # On an empty array NumPy reads no repetition in `tile`, as for an integer; `repeat` refuses a negative
+    # count on an empty axis from NumPy 2.6 and passes before it.
     assert sr.tile((0,), negative) == sr.Known((0,))
-    assert sr.repeat((0,), km1, 0) == sr.Known((0,))
+    rep_km1 = sr.repeat((0,), km1, 0)
+    assert isinstance(rep_km1, sr.Unknown) and rep_km1.likely == sr.Known((0,))
 
 
 @numpy_only
@@ -1821,9 +1831,12 @@ def test_negative_when_large_counts_331() -> None:
         sr.broadcast_to((1,), ("n - 1",)),
     ):
         assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Known)
-    # On an axis empty when large, NumPy skips the negative count.
-    for answer in (sr.tile(("2 - m",), "1 - n"), sr.repeat(("2 - m",), "1 - n", axis=0)):
-        assert isinstance(answer, sr.Unknown) and isinstance(answer.likely, sr.Known)
+    # On an axis empty when large, NumPy's `tile` skips the negative count; `repeat` refuses it from NumPy 2.6.
+    assert isinstance(sr.tile(("2 - m",), "1 - n"), sr.Unknown)
+    assert isinstance(sr.tile(("2 - m",), "1 - n").likely, sr.Known)  # type: ignore[union-attr]
+    rep_large = sr.repeat(("2 - m",), "1 - n", axis=0)
+    assert isinstance(rep_large, sr.Unknown) and isinstance(rep_large.likely, sr.Refused)
+    assert rep_large.likely.refusal.kind == "negative-size"
 
 
 @numpy_only
@@ -1911,9 +1924,10 @@ def test_repeat_negative_count_intp_overflow() -> None:
         assert isinstance(answer, sr.Refused) and answer.refusal.kind == "negative-size", (
             shape, repeats, axis, answer
         )
-    # Empty axis stays Known.
-    assert sr.repeat((0,), -intp, 0) == sr.Known((0,))
-    assert sr.repeat((2, 0), -(intp // 2), 1) == sr.Known((2, 0))
+    # Empty axis depends on NumPy version (passes before 2.6, raises ValueError from 2.6).
+    for empty_ans in (sr.repeat((0,), -intp, 0), sr.repeat((2, 0), -(intp // 2), 1)):
+        assert isinstance(empty_ans, sr.Unknown) and isinstance(empty_ans.likely, sr.Refused)
+        assert empty_ans.likely.refusal.kind == "negative-size"
     # Symbolic and Facts-pinned cases.
     assert isinstance(sr.repeat(("n",), -intp, 0), sr.Unknown)
     assert isinstance(sr.repeat(("n",), -(intp // 2), 0), sr.Unknown)

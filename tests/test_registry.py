@@ -130,15 +130,23 @@ def test_an_object_only_ufunc_is_refused() -> None:
 
 
 def test_the_methods_of_a_registered_ufunc_not_of_two_inputs_and_one_output_are_refused() -> None:
-    """Issue #165: as `np.sqrt.reduce` and `np.divmod.reduce` raise `ValueError` for any array."""
+    """Issue #165: `sqrt.reduce` raises `ValueError`; `divmod.reduce` raises `ValueError` (<2.6) or `TypeError`."""
     dtypes.register_ufunc("test.sqrt", dtypes.ufunc_table(np.sqrt))
     dtypes.register_ufunc("test.divmod", dtypes.ufunc_table(np.divmod))
-    for name, ufunc in (("test.sqrt", np.sqrt), ("test.divmod", np.divmod)):
-        answer = dtypes.ufunc_method_dtype(name, "float64")
-        assert isinstance(answer, Refused) and answer.refusal.kind == "ufunc-method", name
-        assert answer.refusal.raises == "ValueError"
-        with pytest.raises(ValueError, match=answer.refusal.message.split(": ", 1)[1]):
-            ufunc.reduce(np.ones(2))
+    sqrt_answer = dtypes.ufunc_method_dtype("test.sqrt", "float64")
+    assert isinstance(sqrt_answer, Refused) and sqrt_answer.refusal.kind == "ufunc-method"
+    assert sqrt_answer.refusal.raises == "ValueError"
+    with pytest.raises(ValueError, match=sqrt_answer.refusal.message.split(": ", 1)[1]):
+        np.sqrt.reduce(np.ones(2))
+    divmod_answer = dtypes.ufunc_method_dtype("test.divmod", "float64")
+    assert isinstance(divmod_answer, Refused) and divmod_answer.refusal.kind == "ufunc-method"
+    assert divmod_answer.refusal.raises == "Exception"
+    if np.lib.NumpyVersion(np.__version__) >= "2.6.0":
+        with pytest.raises(TypeError):
+            np.divmod.reduce(np.ones(2))
+    else:
+        with pytest.raises(ValueError, match=divmod_answer.refusal.message.split(": ", 1)[1]):
+            np.divmod.reduce(np.ones(2))
     # A table of two inputs and one output built without its methods says nothing of them.
     bare = dtypes.UfuncTable(2, 1, dtypes.ufunc_table(np.add).cells)
     dtypes.register_ufunc("test.bare", bare)

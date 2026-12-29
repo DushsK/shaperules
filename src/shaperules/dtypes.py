@@ -937,6 +937,16 @@ def ufunc_dtypes(name: str, *operands: DTypeLike, operator: bool = False) -> Out
         answer = _by_value(name, nout, position, cell, operands, answer, library, operator)
     if operator and library.power_operator_before_2_3 and name in _POWER_OPERATOR:
         return _power_before_2_3(name, operands, answer, library)
+    if (
+        library.positive_bool_before_2_6
+        and name == "positive"
+        and _input_key(operands[0], library.dtypes) == "bool"
+        and isinstance(answer, Known)
+    ):
+        return Unknown(
+            "positive of a bool array is a TypeError before NumPy 2.6, and bool from 2.6 on",
+            likely=answer,
+        )
     return answer
 
 
@@ -1487,10 +1497,12 @@ def ufunc_method_dtype(name: str, dtype: DTypeLike) -> Outcome[str]:
     Returns:
         The result type, for the method's default arguments (no
         `dtype=`). `Refused`, raising `TypeError`, where NumPy has no
-        such reduction, and `ValueError`, of the kind `ufunc-method`, for
-        a ufunc that is not of two inputs and one output, such as `divmod`
-        or `negative`, whatever the type: NumPy's, a registered one, and
-        JAX's `negative` (`Library.methods_refused`). `Unknown` where the three do not agree: NumPy's
+        such reduction, `ValueError`, of the kind `ufunc-method`, for a
+        non-binary ufunc such as `negative`, and `Exception`, of the kind
+        `ufunc-method`, for a binary ufunc returning multiple outputs such
+        as `divmod` (`ValueError` before NumPy 2.6, `TypeError` from 2.6
+        on), whatever the type: NumPy's, a registered one, and JAX's
+        `negative` (`Library.methods_refused`). `Unknown` where the three do not agree: NumPy's
         `ldexp.reduce` of an integer array is `float16` and its
         `accumulate` refuses, and JAX's `add.reduce` of `int8` is its
         default integer where `accumulate` keeps `int8`.
@@ -1519,8 +1531,12 @@ def ufunc_method_dtype(name: str, dtype: DTypeLike) -> Outcome[str]:
         else:
             return Unknown(f"ufunc {name!r} has no reduction that is covered")
         # The methods of a ufunc that is not of two inputs and one output are refused whatever the array.
-        return refused("ufunc-method", f"{name}.reduce: reduce only supported for "
-                       + ("functions returning a single value" if binary else "binary functions"))
+        return refused(
+            "ufunc-method",
+            f"{name}.reduce: reduce only supported for "
+            + ("functions returning a single value" if binary else "binary functions"),
+            "Exception" if binary else "ValueError",
+        )
     key = library.dtypes.canonical(dtype)
     if not isinstance(key, str):
         return Unknown(f"element type {_shown(dtype)} is not covered")

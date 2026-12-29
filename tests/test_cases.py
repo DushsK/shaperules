@@ -1092,16 +1092,19 @@ def test_reduction_and_function_cases() -> None:
     assert str(jtl.cases.valid) == "k >= 1"
     assert isinstance(jtl.cases.at({"n": 0, "k": 0}), Refused)
 
-    # repeat: single negative or formula count, and sequence of counts (length before sign).
+    # repeat: single negative or formula count (version-dependent on empty axis under NumPy 2.1–2.6),
+    # and sequence of counts (length before sign).
     rp1 = sr.repeat(("n", 3), -1, axis=0)
-    assert isinstance(rp1, Unknown) and rp1.cases is not None
-    assert str(rp1.cases.valid) == "n == 0" and rp1.cases.at({"n": 0}) == Known((0, 3))
-    assert isinstance(rp1.cases.at({"n": 1}), Refused)
+    assert isinstance(rp1, Unknown) and rp1.cases is None and "from NumPy 2.6" in rp1.reason
     rp_sym = sr.repeat(("n", 3), "k - 1", axis=0)
-    assert isinstance(rp_sym, Unknown) and rp_sym.cases is not None
-    assert str(rp_sym.cases.valid) == "k >= 1 or n == 0"
-    assert rp_sym.cases.at({"n": 0, "k": 0}) == Known((0, 3))
-    assert isinstance(rp_sym.cases.at({"n": 2, "k": 0}), Refused)
+    assert isinstance(rp_sym, Unknown) and rp_sym.cases is None and "from NumPy 2.6" in rp_sym.reason
+    jrp = jax.repeat(("n", 3), "k - 1", axis=0)
+    assert isinstance(jrp, Unknown) and jrp.cases is not None
+    assert str(jrp.cases.valid) == "k >= 1"
+    assert isinstance(jrp.cases.at({"n": 0, "k": 0}), Refused)
+    rp_pos = sr.repeat(("n", 3), "k - 1", axis=0, facts=sr.Facts().at_least("n", 1))
+    assert isinstance(rp_pos, Unknown) and rp_pos.cases is not None
+    assert str(rp_pos.cases.valid) == "k >= 1"
     rp_many = sr.repeat(("n",), [1, -3], axis=0)
     assert isinstance(rp_many, Unknown) and rp_many.cases is not None
     assert rp_many.cases.valid == FALSE

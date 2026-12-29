@@ -192,8 +192,16 @@ def test_every_ufunc_answer_is_numpys() -> None:
         if function is None:
             continue
         for args in itertools.product(operands, repeat=function.nin):
-            answer = proof(sr.ufunc_dtypes(name, *args))
+            raw = sr.ufunc_dtypes(name, *args)
             expected = real(name, args)
+            if isinstance(raw, Unknown) and "before NumPy 2.6" in raw.reason:
+                assert (name, args) == ("positive", ("bool",))
+                assert raw.likely == Known(("bool",))
+                want: object = ("bool",) if np.lib.NumpyVersion(np.__version__) >= "2.6.0" else TypeError
+                assert expected == want, (name, args, expected)
+                checked += 1
+                continue
+            answer = proof(raw)
             if expected is TypeError:
                 assert isinstance(answer, Refused), (name, args)
             else:
@@ -209,13 +217,19 @@ def test_every_ufunc_method_answer_is_numpys() -> None:
         if arity != (2, 1):
             # Issue #149: NumPy refuses the methods of any other ufunc, whatever the array.
             ufunc = getattr(np, name)
+            binary_multi = arity is not None and arity[0] == 2
+            raises_exc: type[Exception] = (
+                TypeError if binary_multi and np.lib.NumpyVersion(np.__version__) >= "2.6.0" else ValueError
+            )
+            match = None if raises_exc is TypeError else "only supported for"
             for method in ("reduce", "accumulate"):
-                with pytest.raises(ValueError, match="only supported for"):
+                with pytest.raises(raises_exc, match=match):
                     getattr(ufunc, method)(np.zeros(3, np.int8))
+            expected_class = "Exception" if binary_multi else "ValueError"
             for dtype in sr.DTYPES:
                 answer = dtypes.ufunc_method_dtype(name, dtype)
                 assert isinstance(answer, Refused) and answer.refusal.kind == "ufunc-method", (name, dtype)
-                assert answer.refusal.raises == "ValueError"
+                assert answer.refusal.raises == expected_class
             continue
         ufunc = getattr(np, name)
         for dtype in sr.DTYPES:

@@ -1471,9 +1471,13 @@ def measured_functions() -> Functions:
         sr.repeat((), 2, axis=True)
 
     empty = sr.repeat((0, 3), -1, axis=0)
-    repeat_negative = isinstance(empty, sr.Refused)
-    if repeat_negative:
+    repeat_negative = decided(empty)
+    if repeat_negative is Decision.REFUSE:
         assert kind(empty) == kind(sr.repeat((0,), -1)) == kind(sr.repeat(("n",), -1)) == "negative-size"
+    elif repeat_negative is Decision.DEPENDS:
+        assert isinstance(empty, sr.Unknown) and kind(cast(Any, empty.likely)) == "negative-size"
+        assert isinstance(sr.repeat((0,), -1), sr.Unknown)
+        assert isinstance(sr.repeat(("n",), -1), sr.Unknown)
     else:
         assert empty == sr.Known((0, 3)) and sr.repeat((0,), -1) == sr.Known((0,))
         assert isinstance(sr.repeat(("n",), -1), sr.Unknown)
@@ -1712,7 +1716,7 @@ def functions_variants() -> Iterator[Functions]:
         "repeat_scalar_axis": list(ScalarRepeat),
         "repeat_one_count": [False, True],
         "repeat_python_count": [False, True],
-        "repeat_negative_refused": [False, True],
+        "repeat_negative_refused": list(Decision),
         "tile_negative_refused": [False, True],
         "diff_needs_an_axis": [False, True],
         "diff_axis_first": [False, True],
@@ -1838,7 +1842,8 @@ def test_named_sizes_in_batched_searchsorted() -> None:
 
 
 def test_negative_counts_on_named_sizes() -> None:
-    assert kind(functions_under(repeat_negative_refused=True)(lambda: sr.repeat(("n",), -1))) == "negative-size"
+    refused = functions_under(repeat_negative_refused=Decision.REFUSE)(lambda: sr.repeat(("n",), -1))
+    assert kind(refused) == "negative-size"
     assert kind(functions_under(tile_negative_refused=True)(lambda: sr.tile(("n", 2), (-1, 1)))) == "negative-size"
 
 
@@ -2214,9 +2219,11 @@ def writers(answer: sr.Unknown[Any]) -> set[str]:
 
 def test_no_case_is_written_from_the_library() -> None:
     answers = list(unwritten(golden().GROUPS))
-    # The golden calls are NumPy's: torch's modes that pad the last axes write theirs in a piece of its own.
+    # The golden calls are NumPy's: torch's modes that pad the last axes write theirs in a piece of its own,
+    # and NumPy's `repeat` by `-1` is version-dependent across 2.1–2.6, so `k - 1` reaches `_repeat_one_split`.
     batched = functions_under(pad_last_axes=frozenset({"reflect"}), pad_negative=PadNegative.CROPS)
     answers.append(batched(lambda: sr.pad(("b", 3, "h"), ((0, 0), ("k", 0), (1, 1)), "reflect")))
+    answers.append(sr.repeat((3,), "k - 1"))
     reached = set().union(*(writers(answer) for answer in answers))
     assert reached >= PIECE_WRITERS, f"the golden calls no longer reach {sorted(PIECE_WRITERS - reached)}"
     written_unreadable(answers)

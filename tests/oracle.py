@@ -48,7 +48,7 @@ import sys
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pytest
@@ -488,26 +488,34 @@ UNKNOWN_BY_DESIGN: dict[str, tuple[str, ...]] = {
 
 _BEFORE_VERSION = re.compile(r"is an? (\w+) before NumPy (\d+)\.(\d+)")
 """A reason of NumPy's rules for an answer that differs by NumPy's version: `... is a ValueError before NumPy 2.5`."""
+_FROM_VERSION = re.compile(r"is an? (\w+) from NumPy (\d+)\.(\d+)")
+"""A reason of NumPy's rules for an answer that differs by NumPy's version: `... is a ValueError from NumPy 2.6`."""
 
 NUMPY_VERSION = tuple(int(part) for part in np.__version__.split(".")[:2])
 """The version of the NumPy installed, as `(major, minor)`."""
 
 
-def by_version(answer: object) -> tuple[str, tuple[int, ...]] | None:
-    """The exception and the version of an `Unknown` NumPy's rules give where NumPy's answer depends on its version.
+def by_version(answer: object) -> tuple[Literal["before", "from"], str, tuple[int, int]] | None:
+    """The direction, exception and version of an `Unknown` whose answer depends on NumPy's version.
 
     The rules answer for every NumPy supported, not the one installed
     (#125), so a call whose answer changed between versions is `Unknown`,
     with the newer answer as the likely reading, even for known sizes
-    (#229). The oracle holds it to the NumPy installed: the likely reading
-    from the version named, and the exception named before it.
+    (#229). The oracle holds it to the NumPy installed: for `"before"`,
+    the exception applies below the version named and the likely reading
+    from it on; for `"from"`, the exception applies from the version named
+    on and the call succeeds below it. `array-api-strict` delegates to
+    NumPy underneath, so it shares these version-dependent answers.
     """
-    if LIBRARY != "numpy" or not isinstance(answer, Unknown) or answer.likely is None:
+    if LIBRARY not in ("numpy", "array-api-strict") or not isinstance(answer, Unknown) or answer.likely is None:
         return None
     found = _BEFORE_VERSION.search(answer.reason)
-    if found is None:
-        return None
-    return found.group(1), (int(found.group(2)), int(found.group(3)))
+    if found is not None:
+        return "before", found.group(1), (int(found.group(2)), int(found.group(3)))
+    found = _FROM_VERSION.search(answer.reason)
+    if found is not None:
+        return "from", found.group(1), (int(found.group(2)), int(found.group(3)))
+    return None
 
 
 def by_design(answer: object) -> bool:
@@ -584,15 +592,20 @@ def check(
         elif isinstance(answer, Refused):
             assert refused_as(real, answer.refusal.raises), where
         elif versions is not None:
-            raises, since = versions
+            direction, raises, since = versions
             likely = answer.likely
-            if NUMPY_VERSION < since:
+            if direction == "before":
+                if NUMPY_VERSION < since:
+                    assert refused_as(real, raises), where
+                elif isinstance(likely, Refused):
+                    assert refused_as(real, likely.refusal.raises), where
+                else:
+                    assert isinstance(likely, Known) and not isinstance(real, BaseException), where
+                    assert matches(likely.value, sizes, real), where
+            elif NUMPY_VERSION >= since:
                 assert refused_as(real, raises), where
-            elif isinstance(likely, Refused):
-                assert refused_as(real, likely.refusal.raises), where
             else:
-                assert isinstance(likely, Known) and not isinstance(real, BaseException), where
-                assert matches(likely.value, sizes, real), where
+                assert not isinstance(real, BaseException), where
     if facts is not None and not facts.holds(LARGE):
         return
     if likely and isinstance(answer, Unknown) and answer.likely is not None and not _mentions_hidden(inputs):
@@ -657,6 +670,9 @@ def _check_likely(
     numpy_call: Callable[[list[tuple[int, ...]]], Any],
 ) -> None:
     """Hold the likely reading against NumPy where no name is small or equal to another."""
+    ver = by_version(answer)
+    if ver is not None and NUMPY_VERSION < ver[2]:
+        return
     actual = [at(shape, LARGE, limit=64) for shape in inputs]
     if any(shape is None for shape in actual):
         return

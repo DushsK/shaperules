@@ -192,7 +192,7 @@ FUNCTIONS = Functions(
     repeat_scalar_axis=ScalarRepeat.REFUSED,
     repeat_one_count=False,
     repeat_python_count=False,
-    repeat_negative_refused=True,
+    repeat_negative_refused=Decision.REFUSE,
     tile_negative_refused=False,
     diff_needs_an_axis=True,
     diff_axis_first=False,
@@ -255,6 +255,7 @@ TORCH = Library(
     # `add(2**64, 2**63)` raises `OverflowError`, `add(2**63, 2)` `RuntimeError` (#188).
     ints_converted_first=True,
     power_operator_before_2_3=False,
+    positive_bool_before_2_6=False,
     products_refuse_no_axes_first=False,
     no_axes_beside_number_tabulated=False,
     can_cast_as_numpy=None,

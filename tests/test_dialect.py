@@ -759,8 +759,9 @@ def test_every_rule_that_answers_a_shape_or_a_size_is_held_to_the_limits() -> No
 def test_a_count_that_may_be_negative_on_an_empty_axis() -> None:
     """torch and JAX refuse a negative count given alone even on an empty axis: one that may be is Unknown there."""
     k = sr.dims.sub(sr.sym("k"), 1)
-    assert sr.library("numpy").repeat((0,), "k-1", 0) == sr.Known((0,))
-    assert sr.library("numpy").repeat((0, 3), k) == sr.Known((0,))
+    for answer in (sr.library("numpy").repeat((0,), "k-1", 0), sr.library("numpy").repeat((0, 3), k)):
+        assert isinstance(answer, sr.Unknown) and "from NumPy 2.6" in answer.reason, answer
+        assert isinstance(answer.likely, sr.Known)
     for rules in (sr.library("torch"), sr.library("jax"), sr.library("jax", x64=True)):
         for answer in (rules.repeat((0,), "k-1", 0), rules.repeat((0, 3), k), rules.repeat((2, 0), k, 1)):
             assert isinstance(answer, sr.Unknown) and "may be negative" in answer.reason, (rules, answer)

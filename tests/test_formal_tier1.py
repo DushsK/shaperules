@@ -1117,7 +1117,7 @@ def _rule_outcomes() -> list[tuple[str, Any]]:
         ("reduce_shape", sr.reduce_shape("max", (a, b), axis=0)),
         ("diff", sr.diff((a, b), n=2, axis=-1)),
         ("tile", sr.tile((a, b), (dims.sub(c, 1), 2))),
-        ("repeat", sr.repeat((a, b), dims.sub(c, 1), axis=0)),
+        ("repeat", sr.repeat((a, b), dims.sub(c, 1), axis=0, facts=Facts().at_least("a", 1))),
         ("pad", sr.pad((a, b), (1, dims.sub(c, 1)))),
         ("index_int_slice", sr.index((a, b), (0, slice(2, 7, 2)))),
         ("index_sym_slice", sr.index((a,), slice(b, c, -2))),

@@ -168,7 +168,7 @@ FUNCTIONS = Functions(
     repeat_scalar_axis=ScalarRepeat.IGNORED,
     repeat_one_count=False,
     repeat_python_count=False,
-    repeat_negative_refused=True,
+    repeat_negative_refused=Decision.REFUSE,
     tile_negative_refused=True,
     diff_needs_an_axis=False,
     diff_axis_first=False,
@@ -238,6 +238,7 @@ def _jax(mode: str, exceptions: Mapping[tuple[str, str], str]) -> Library:
         bool_refused_with_numbers=frozenset({"ufunc_dtypes"}),
         ints_converted_first=False,
         power_operator_before_2_3=False,
+        positive_bool_before_2_6=False,
         # JAX refuses every operand with no axes of `matmul` and `vecdot`, as asked when its tables were made.
         products_refuse_no_axes_first=True,
         no_axes_beside_number_tabulated=False,
