@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import itertools
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from fractions import Fraction
 from functools import cached_property, lru_cache, reduce, wraps
 from itertools import islice
 from math import gcd, isqrt, lcm
@@ -904,31 +903,8 @@ def _difference(left: Dim | int, right: Dim | int) -> PolyForm | None:
 
 
 def _never_negative_quadratic(form: PolyForm) -> bool:
-    """Whether a floor-free quadratic is a sum of squares, so never negative: `n*n + m*m - 2*n*m`.
-
-    Exact, by elimination in the symmetric matrix of the form: every pivot is
-    positive, or zero with a row of zeros.
-    """
-    if forms.has_floor(form) or any(len(mono) > 2 for mono, _ in form.terms):
-        return False
-    index: dict[object, int] = {None: 0, **{name: i for i, name in enumerate(forms.names(form), 1)}}
-    if len(index) > 9:
-        return False
-    rows = [[Fraction(0)] * len(index) for _ in index]
-    for mono, coeff in form.terms:
-        i, j = (index[atom] for atom in (*mono, None, None)[:2])
-        rows[i][j] += Fraction(coeff, 2)
-        rows[j][i] += Fraction(coeff, 2)
-    # Names first, the constant last: a linear term alone then fails at its zero pivot.
-    while rows:
-        *rows, last = rows
-        pivot = last[-1]
-        if pivot < 0 or (pivot == 0 and any(last)):
-            return False
-        rows = [
-            [x - row[-1] * y / pivot if pivot else x for x, y in zip(row[:-1], last[:-1], strict=True)] for row in rows
-        ]
-    return True
+    """Whether a floor-free quadratic is a sum of squares, so never negative: `n*n + m*m - 2*n*m`."""
+    return forms.is_sos_quadratic(form)
 
 
 def _proved_by_squares(left: Dim | int, op: str, right: Dim | int) -> bool:
@@ -1292,22 +1268,7 @@ def prove_poly(
 
 def _poly_divides_residues(form: PolyForm, divisor: int) -> bool | None:
     """Exact, platform-independent divisibility check for a floor-free polynomial over all non-negative ints."""
-    if forms.has_floor(form):
-        return None
-    names = forms.names(form)
-    if not names or divisor ** len(names) > 64:
-        return None
-    saw_zero = False
-    saw_nonzero = False
-    for values in itertools.product(range(divisor), repeat=len(names)):
-        rem = forms.evaluate(form, dict(zip(names, values, strict=True))) % divisor
-        if rem == 0:
-            saw_zero = True
-        else:
-            saw_nonzero = True
-        if saw_zero and saw_nonzero:
-            return None
-    return saw_zero
+    return forms.poly_divides_residues(form, divisor)
 
 
 @lru_cache(maxsize=2048)

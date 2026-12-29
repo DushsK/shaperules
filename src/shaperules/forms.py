@@ -33,8 +33,9 @@ import re
 import secrets
 import weakref
 from collections.abc import Callable, Iterable, Mapping
+from fractions import Fraction
 from functools import lru_cache
-from math import gcd, inf, lcm
+from math import gcd, inf, isqrt, lcm
 from typing import Any, NoReturn, TypeAlias
 
 MAX_TERMS = 64
@@ -912,6 +913,279 @@ def has_floor(form: PolyForm) -> bool:
     return form._depth > 0
 
 
+def _univariate_quadratic(form: PolyForm) -> tuple[str, int, int, int] | None:
+    """Return `(name, a, b, c)` for floor-free `a*name^2 + b*name + c` with `a != 0`, else None."""
+    if form._depth > 0 or not form.terms:
+        return None
+    name: str | None = None
+    a = b = c = 0
+    for m, coeff in form.terms:
+        deg = len(m)
+        if deg == 0:
+            c = coeff
+        elif deg <= 2:
+            atom = m[0]
+            if not isinstance(atom, str):
+                return None
+            if name is None:
+                name = atom
+            elif atom != name:
+                return None
+            if deg == 2:
+                if m[1] != name:
+                    return None
+                a = coeff
+            else:
+                b = coeff
+        else:
+            return None
+    return None if name is None or a == 0 else (name, a, b, c)
+
+
+def _quadratic_bounds(
+    a: int, b: int, c: int, low: int = 0, high: int | None = None
+) -> tuple[int | None, int | None]:
+    """Exact `(least, greatest)` of `a*x^2 + b*x + c` over integers `low <= x <= high` (`+inf` when `high` is None)."""
+    if high is not None and low > high:
+        return None, None
+    if a < 0:
+        neg_low, neg_high = _quadratic_bounds(-a, -b, -c, low, high)
+        return (None if neg_high is None else -neg_high), (None if neg_low is None else -neg_low)
+    x0 = (-b) // (2 * a)
+    candidates = [low]
+    if high is not None:
+        candidates.append(high)
+    for x in (x0, x0 + 1):
+        if x >= low and (high is None or x <= high):
+            candidates.append(x)
+    least = min((a * x + b) * x + c for x in candidates)
+    if high is None:
+        return least, None
+    most = max((a * low + b) * low + c, (a * high + b) * high + c)
+    return least, most
+
+
+def _sos_residual(form: PolyForm) -> Fraction | None:
+    """Return rational `r` when floor-free quadratic `form` equals a sum of squares plus `r`, else None."""
+    if form._depth > 0 or any(len(m) > 2 for m, _ in form.terms):
+        return None
+    form_names = _form_names(form)
+    if len(form_names) > 8:
+        return None
+    index: dict[object, int] = {None: 0, **{name: i for i, name in enumerate(form_names, 1)}}
+    size = len(index)
+    rows = [[Fraction(0)] * size for _ in range(size)]
+    for mono, coeff in form.terms:
+        i, j = (index[a] for a in (*mono, None, None)[:2])
+        rows[i][j] += Fraction(coeff, 2)
+        rows[j][i] += Fraction(coeff, 2)
+    # Names first, the constant last: a linear term alone then fails at its zero pivot.
+    while len(rows) > 1:
+        *rows, last = rows
+        pivot = last[-1]
+        if pivot < 0 or (pivot == 0 and any(last)):
+            return None
+        if pivot:
+            rows = [
+                [x - row[-1] * y / pivot for x, y in zip(row[:-1], last[:-1], strict=True)]
+                for row in rows
+            ]
+    return rows[0][0]
+
+
+def is_sos_quadratic(form: PolyForm) -> bool:
+    """Whether a floor-free quadratic is a sum of squares, so never negative: `n*n + m*m - 2*n*m`."""
+    if form._depth > 0 or any(len(m) > 2 for m, _ in form.terms):
+        return False
+    rem = _sos_residual(form)
+    return rem is not None and rem >= 0
+
+
+def _quadratic_lower_bound(form: PolyForm) -> int | None:
+    """Exact or SOS-based lower bound for a floor-free degree-2 polynomial over non-negative names."""
+    if form._depth > 0:
+        return None
+    has_quad = False
+    for m, _ in form.terms:
+        deg = len(m)
+        if deg > 2:
+            return None
+        if deg == 2:
+            has_quad = True
+    if not has_quad:
+        return None
+    quad = _univariate_quadratic(form)
+    if quad is not None:
+        return _quadratic_bounds(quad[1], quad[2], quad[3])[0]
+    non_const = [(m, c) for m, c in form.terms if m]
+    parent: dict[str, str] = {}
+
+    def find(x: str) -> str:
+        while parent.get(x, x) != x:
+            parent[x] = parent.get(parent[x], parent[x])
+            x = parent[x]
+        return x
+
+    for m, _ in non_const:
+        first = m[0]
+        assert isinstance(first, str)
+        parent.setdefault(first, first)
+        if len(m) == 2:
+            second = m[1]
+            assert isinstance(second, str)
+            parent.setdefault(second, second)
+            rx, ry = find(first), find(second)
+            if rx != ry:
+                parent[rx] = ry
+    comps: dict[str, list[tuple[Monomial, int]]] = {}
+    for m, c in non_const:
+        first = m[0]
+        assert isinstance(first, str)
+        comps.setdefault(find(first), []).append((m, c))
+    total = constant(form)
+    for comp_terms in comps.values():
+        if all(c > 0 for _, c in comp_terms):
+            continue
+        comp_vars = {a for m, _ in comp_terms for a in m if isinstance(a, str)}
+        if len(comp_vars) == 1:
+            a = b = 0
+            for m, c in comp_terms:
+                if len(m) == 2:
+                    a = c
+                else:
+                    b = c
+            if a <= 0:
+                return None
+            low, _ = _quadratic_bounds(a, b, 0)
+            assert low is not None
+            total += low
+            continue
+        if len(comp_vars) > 8:
+            return None
+        comp_form = _build(dict(comp_terms))
+        rem = _sos_residual(comp_form)
+        if rem is None:
+            # Positive linear terms are >= 0 over non-negative names and can be dropped for a lower bound.
+            trimmed = [(m, c) for m, c in comp_terms if not (len(m) == 1 and c > 0)]
+            if len(trimmed) < len(comp_terms):
+                rem = _sos_residual(_build(dict(trimmed)))
+        if rem is None:
+            return None
+        total += -((-rem.numerator) // rem.denominator)
+    return total
+
+
+def poly_divides_residues(
+    form: PolyForm,
+    divisor: int,
+    var_divisors: Mapping[str, int] | None = None,
+    *,
+    limit: int = 64,
+) -> bool | None:
+    """Exact divisibility check for a floor-free polynomial via prime-power (CRT) residue checks.
+
+    Returns True when `divisor` divides `form` for every non-negative integer
+    assignment (respecting any `var_divisors` multiples), False when it never
+    divides `form`, and None when inconclusive within `limit` residue points
+    per prime-power factor.
+    """
+    if divisor == 1:
+        return True
+    if divisor <= 0 or form._depth > 0:
+        return None
+    form_names = _form_names(form)
+    if not form_names:
+        return constant(form) % divisor == 0
+    if var_divisors and any(var_divisors.get(n, 1) > 1 for n in form_names):
+        terms: list[tuple[Monomial, int]] = []
+        for m, c in form.terms:
+            scaled = c
+            for a in m:
+                assert isinstance(a, str)
+                d = var_divisors.get(a, 1)
+                if d > 1:
+                    scaled *= d
+            terms.append((m, scaled))
+    else:
+        terms = list(form.terms)
+    common = gcd(divisor, *(abs(c) for _, c in terms))
+    if common > 1:
+        divisor //= common
+        if divisor == 1:
+            return True
+        terms = [(m, c // common) for m, c in terms]
+    factors: list[tuple[int, bool]] = []
+    rem = divisor
+    all_small = True
+    p = 2
+    while p <= limit and p * p <= rem:
+        if rem % p == 0:
+            q = 1
+            while rem % p == 0:
+                rem //= p
+                q *= p
+            if q <= limit:
+                factors.append((q, True))
+            else:
+                all_small = False
+                cap = p
+                while cap * p <= limit:
+                    cap *= p
+                factors.append((cap, False))
+        p = 3 if p == 2 else p + 2
+    if rem > 1:
+        if rem <= limit:
+            factors.append((rem, True))
+        else:
+            all_small = False
+    all_always = True
+    for q, full_factor in factors:
+        reduced_terms: list[tuple[Monomial, int]] = []
+        const_mod = 0
+        active_set: set[str] = set()
+        for m, c in terms:
+            r = c % q
+            if r == 0:
+                continue
+            if not m:
+                const_mod = r
+            else:
+                reduced_terms.append((m, r))
+                active_set.update(m)  # type: ignore[arg-type]
+        if not active_set:
+            if const_mod != 0:
+                return False
+            continue
+        active = sorted(active_set)
+        if q ** len(active) > limit:
+            all_always = False
+            if full_factor:
+                all_small = False
+            continue
+        idx_map = {name: i for i, name in enumerate(active)}
+        eval_terms = [(tuple(idx_map[a] for a in m), r) for m, r in reduced_terms]  # type: ignore[index]
+        saw_zero = False
+        saw_nonzero = False
+        for values in itertools.product(range(q), repeat=len(active)):
+            total = const_mod
+            for idxs, r in eval_terms:
+                prod_val = r
+                for i in idxs:
+                    prod_val = (prod_val * values[i]) % q
+                total += prod_val
+            if total % q == 0:
+                saw_zero = True
+            else:
+                saw_nonzero = True
+            if saw_zero and saw_nonzero:
+                break
+        if not saw_zero:
+            return False
+        if saw_nonzero or not full_factor:
+            all_always = False
+    return True if all_small and all_always else None
+
+
 def lower_bound(form: PolyForm) -> int | None:
     """The least value a form takes over non-negative names, when it is proven.
 
@@ -919,14 +1193,15 @@ def lower_bound(form: PolyForm) -> int | None:
     whose terms have no negative coefficient is least where every name is
     0, at its constant. A form with terms of both signs and a floored
     division falls back to `relaxed`: `n - n//2` is at least
-    `(2*n - n)/2`, so 0.
+    `(2*n - n)/2`, so 0. A floor-free degree-2 form falls back to exact
+    univariate quadratic bounds or separable sums of squares.
 
     Args:
         form: A canonical form.
 
     Returns:
-        The bound, or None. Without the fallback the assignment of every
-        name 0 reaches it; with it, it need not be reached.
+        The bound, or None. Without a fallback the assignment of every
+        name 0 reaches it; with one, it need not be reached.
     """
     against = along = divided = False
     for m, c in form.terms:
@@ -939,8 +1214,12 @@ def lower_bound(form: PolyForm) -> int | None:
                 divided = True
     if not against:
         return constant(form)
+    if not along:
+        return None
     # Relaxed, a term keeps its sign: only a positive term can take away a negative one.
-    return _relaxed_bound(form, upper=False) if along and divided else None
+    if divided:
+        return _relaxed_bound(form, upper=False)
+    return _quadratic_lower_bound(form)
 
 
 def upper_bound(form: PolyForm) -> int | None:
@@ -949,13 +1228,15 @@ def upper_bound(form: PolyForm) -> int | None:
     A form whose terms have no positive coefficient is greatest where
     every name is 0. A form with terms of both signs and a floored division
     falls back to `relaxed`: `n//2 - n` is at most `(n - 2*n)/2`, so 0.
+    A floor-free degree-2 form falls back to exact univariate quadratic
+    bounds or separable sums of squares.
 
     Args:
         form: A canonical form.
 
     Returns:
-        The bound, or None. Without the fallback the assignment of every
-        name 0 reaches it; with it, it need not be reached.
+        The bound, or None. Without a fallback the assignment of every
+        name 0 reaches it; with one, it need not be reached.
     """
     against = along = divided = False
     for m, c in form.terms:
@@ -968,7 +1249,12 @@ def upper_bound(form: PolyForm) -> int | None:
                 divided = True
     if not against:
         return constant(form)
-    return _relaxed_bound(form, upper=True) if along and divided else None
+    if not along:
+        return None
+    if divided:
+        return _relaxed_bound(form, upper=True)
+    bound = _quadratic_lower_bound(neg(form))
+    return None if bound is None else -bound
 
 
 def _relaxed_bound(form: PolyForm, upper: bool) -> int | None:
@@ -1085,6 +1371,17 @@ def can_equal(form: PolyForm, value: int) -> bool:
             power = gcd(power, mono.count(a))
         # `c * x**power` for an integer `x` of 0 or more: `rest / c` must be a power of one.
         return power < 2 or is_power(rest // c, power)
+    quad = _univariate_quadratic(form)
+    if quad is not None:
+        _, qa, qb, qc = quad
+        disc = qb * qb - 4 * qa * (qc - value)
+        if disc < 0:
+            return False
+        root = isqrt(disc)
+        if root * root != disc:
+            return False
+        denom = 2 * qa
+        return any(top % denom == 0 and top // denom >= 0 for top in (-qb - root, -qb + root))
     return True
 
 
@@ -1150,7 +1447,20 @@ def provably_ne(
         return True
     if nonzero and _names_only(difference):
         signs = {c > 0 for _, c in difference.terms}
-        return len(signs) == 1
+        if len(signs) == 1:
+            return True
+        quad = _univariate_quadratic(difference)
+        if quad is not None:
+            _, a, b, c = quad
+            disc = b * b - 4 * a * c
+            if disc < 0:
+                return True
+            root = isqrt(disc)
+            if root * root != disc:
+                return True
+            denom = 2 * a
+            if not any(top % denom == 0 and top // denom >= 1 for top in (-b - root, -b + root)):
+                return True
     return False
 
 

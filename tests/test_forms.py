@@ -346,3 +346,53 @@ def test_deep_fibonacci_floor_dag_operations() -> None:
     assert forms.substitute(top, {"a": 100, "b": 150}) == forms.const(expected[-1])
     assert forms.substitute_bounded(top, {"a": 100, "b": 150}) == forms.const(expected[-1])
     assert forms.substitute_bounded(top, {"a": forms.atom("c"), "b": forms.atom("d")}) is None
+
+
+def test_poly_divides_residues_crt_and_var_divisors() -> None:
+    def p(text: str) -> forms.PolyForm:
+        value = dims.dim(text)
+        assert isinstance(value, forms.PolyForm)
+        return value
+
+    assert forms.poly_divides_residues(p("n*(n+1)"), 2) is True
+    assert forms.poly_divides_residues(p("(n+1)*(n+2)"), 2) is True
+    assert forms.poly_divides_residues(p("n*(n+1)*(n+2)"), 6) is True
+    assert forms.poly_divides_residues(p("n*(n+1)*(n+2)*(n+3)"), 24) is True
+    # 120 = 8 * 3 * 5 decomposes via CRT without exceeding limit=64.
+    assert forms.poly_divides_residues(p("n*(n+1)*(n+2)*(n+3)*(n+4)"), 120) is True
+    assert forms.poly_divides_residues(p("n*n + n + 1"), 2) is False
+    assert forms.poly_divides_residues(p("n*n + 1"), 3) is False
+    # Large prime factor cannot prove True, but a failing small factor still proves False.
+    assert forms.poly_divides_residues(p("n*n + n + 1"), 2 * 1_000_000_007) is False
+    assert forms.poly_divides_residues(p("n*(n+1)"), 2 * 1_000_000_007) is None
+    # Variable divisors restrict residues.
+    assert forms.poly_divides_residues(p("n*(n+1)"), 6, {"n": 3}) is True
+    assert forms.poly_divides_residues(p("a*(a+2)"), 8, {"a": 2}) is True
+    assert forms.poly_divides_residues(p("a*(a+2)"), 8) is None
+    # Floors are skipped.
+    assert forms.poly_divides_residues(p("(n+1)//2"), 2) is None
+
+
+def test_quadratic_bounds_sos_and_roots() -> None:
+    def f(text: str) -> forms.PolyForm:
+        value = dims._formula(text)
+        assert isinstance(value, forms.PolyForm)
+        return value
+
+    assert forms.lower_bound(f("n*n - 3*n + 2")) == 0
+    assert forms.upper_bound(f("n*n - 3*n + 2")) is None
+    assert forms.lower_bound(f("n*n - 4*n + 5")) == 1
+    assert forms.lower_bound(f("n*n - 2*n")) == -1
+    assert forms.lower_bound(f("n*n - 2*n*m + m*m")) == 0
+    assert forms.lower_bound(f("n*n - 2*n*m + m*m + k*k - 3*k + 2")) == 0
+    assert forms.lower_bound(f("n*n - 2*n*m + m*m + m + 1")) == 1
+    assert forms.lower_bound(f("n*n - 101*n + 2550")) == 0
+    assert forms.upper_bound(f("-n*n + 3*n - 3")) == -1
+    assert forms.never_size(f("-n*n + 3*n - 3")) is True
+    assert forms.can_equal(f("n*n - 2*n - 1"), 0) is False
+    assert forms.can_equal(f("n*n - 100*n - 1"), 0) is False
+    assert forms.can_equal(f("n*n - 3*n + 2"), 0) is True
+    assert forms.provably_ne(dims.dim("n*n"), dims.dim("2*n + 1")) is True
+    assert forms.provably_ne(dims.dim("n*n"), dims.dim("100*n + 1")) is True
+    assert forms.provably_ne(dims.dim("2*n*n"), dims.dim("n"), nonzero=True) is True
+    assert forms.provably_ne(dims.dim("2*n*n"), dims.dim("n"), nonzero=False) is False

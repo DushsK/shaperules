@@ -1143,3 +1143,52 @@ def test_witness_topological_evaluation_on_chains() -> None:
     assert pinned.simplify("x0") == 0
     with pytest.raises(Contradiction):
         pinned.at_least("x0", 1)
+
+
+def test_issue_264_zero_z3_and_reshape_fact_simplification(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    orig_decide = _smt._Question.decide
+
+    def spy(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        return orig_decide(self, *args, **kwargs)
+
+    monkeypatch.setattr(_smt._Question, "decide", spy)
+    _smt._prove_poly_cached.cache_clear()
+    _smt._prove_divides_cached.cache_clear()
+
+    assert dims.never_negative("n*n - 3*n + 2") is True
+    assert dims.never_negative("n*n - 2*n*m + m*m") is True
+    assert dims.never_negative("n*n - 101*n + 2550") is True
+    assert dims.never_negative("n*n - 2*n*m + m*m + k*k - 3*k + 2") is True
+    assert dims.unequal("n*n", "2*n + 1") is True
+    assert dims.unequal("n*n", "100*n + 1") is True
+    assert isinstance(sr.reshape(("n", "n+1"), (2, -1)), Known)
+    assert isinstance(sr.reshape(("n+1", "n+2"), (2, -1)), Known)
+    assert isinstance(sr.reshape(("n", "n+1", "n+2", "n+3", "n+4"), (120, -1)), Known)
+    assert isinstance(sr.reshape(("a", "a+2"), (8, -1), facts=Facts().multiple_of("a", 2)), Known)
+    assert cases._divides(dims.dim("n*(n+1)"), 6, Facts().multiple_of("n", 3)) is True
+    assert isinstance(sr.reshape(("n*n + n + 1",), (2, "m", -1)), Refused)
+    assert calls == []
+
+    # Fact-simplified factored reshape preserves likely shape and cases when rest may be 0.
+    r1 = sr.reshape(("n", "n"), (2, "m", -1), facts=Facts().equal("m", "n").multiple_of("n", 2))
+    assert isinstance(r1, Unknown)
+    assert r1.likely == Known((2, dims.sym("m"), dims.dim("m//2")))
+    assert r1.cases is not None
+    assert r1.cases.at({"m": 4}) == Known((2, 4, 2))
+    assert isinstance(r1.cases.at({"m": 0}), Refused)
+
+    r2 = sr.reshape(("a", "b"), (2, "c", -1), facts=Facts().equal("c", "b").multiple_of("a", 2))
+    assert isinstance(r2, Unknown)
+    assert r2.likely == Known((2, dims.sym("c"), dims.dim("a//2")))
+    assert r2.cases is not None
+    assert r2.cases.at({"a": 6, "c": 3}) == Known((2, 3, 3))
+    assert isinstance(r2.cases.at({"a": 6, "c": 0}), Refused)
+
+    r3 = sr.reshape(("n", "n+1"), (2, "m", -1), facts=Facts().equal("m", "n"))
+    assert isinstance(r3, Unknown)
+    assert r3.cases is not None
+    assert r3.cases.at({"m": 3, "n": 3}) == Known((2, 3, 2))
+    assert isinstance(r3.cases.at({"m": 2, "n": 2}), Refused)
+    assert isinstance(r3.cases.at({"m": 0, "n": 0}), Refused)

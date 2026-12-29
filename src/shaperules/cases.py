@@ -1076,6 +1076,10 @@ def _divides(size: Dim | int, divisor: int, facts: Facts) -> bool | None:
         shared = gcd(step, divisor)
         if shared > 1 and const % shared != 0:
             return False
+        if way._depth == 0 and any(len(m) > 1 for m, _ in way.terms):
+            verdict = forms.poly_divides_residues(way, divisor, facts._divisors or None)
+            if verdict is not None:
+                return verdict
     size = ways[0]
     low, high = facts.bounds(size)
     if low is not None and low == high:

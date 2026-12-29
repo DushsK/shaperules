@@ -578,3 +578,24 @@ def test_substitute_shape_runs_nfkc_and_validation() -> None:
             dims.substitute_shape(dims.as_shape(("n",)), {}, runs={"B": bad_val})  # type: ignore[dict-item]
     with pytest.raises(TypeError, match="runs is a mapping"):
         dims.substitute_shape(shape, {}, runs=[("B", (2, 3))])  # type: ignore[arg-type]
+
+
+def test_quadratic_bounds_parse_and_unequal() -> None:
+    for expr, want in [
+        ("n*n - 3*n + 2", (0, None)),
+        ("n*n - 4*n + 5", (1, None)),
+        ("n*n - 2*n*m + m*m", (0, None)),
+        ("n*n - 2*n*m + m*m + k*k - 3*k + 2", (0, None)),
+        ("n*n - 101*n + 2550", (0, None)),
+    ]:
+        assert dims.bounds(expr) == want
+        assert dims.bounds(expr, sr.Facts()) == want
+    bounded = sr.Facts().at_least("n", 3).at_most("n", 5)
+    assert dims.bounds("n*n - 3*n + 2", bounded) == (2, 12)
+    with pytest.raises(ValueError, match="always is"):
+        dims.parse("-n*n + 3*n - 3")
+    assert dims.never_negative("n*n - 101*n + 2550") is True
+    assert dims.never_negative("n*n - 2*n*m + m*m + k*k - 3*k + 2") is True
+    assert dims.unequal("n*n", "100*n + 1") is True
+    assert isinstance(sr.reshape(("n", "n"), ("100*n + 1",)), sr.Refused)
+    assert sr.index(("n*n - 101*n + 2551",), 0) == sr.Known(())
