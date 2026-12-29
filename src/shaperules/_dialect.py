@@ -37,7 +37,7 @@ from ._libraries.jax import JAX32, JAX64
 from ._libraries.mlx import MLX
 from ._libraries.torch import TORCH
 from ._raises import relabel
-from ._read import INTP, default_int_bound, is_bool, is_numpy_scalar, is_scalar_int, outside_int32
+from ._read import C_INT, INTP, default_int_bound, is_bool, is_numpy_scalar, is_scalar_int, outside_int32
 from .adapters import _synthesize_adapter_bound as _synthesize_adapter_bound
 from .adapters import synthesize_adapter as _synthesize_adapter
 from .chains import _requires_bound as _requires_bound
@@ -47,6 +47,7 @@ from .dims import (
     Dim,
     Run,
     Shape,
+    Sizes,
     as_shape,
     at_least,
     at_most,
@@ -56,6 +57,7 @@ from .dims import (
     fmt_shape,
     never_negative,
     normalize,
+    prod,
 )
 from .facts import Facts
 from .forms import PolyForm
@@ -409,6 +411,14 @@ def _relabel(answer: R, profile: Library, rule: str, args: tuple[Any, ...], kwar
     ):
         # `_operands_within` already names the `RuntimeError` past `Library.operand_axes`; `raises.py` has no entry.
         return answer
+    elif (
+        profile.name == "array-api-strict"
+        and isinstance(outcome, Refused)
+        and (rule, outcome.refusal.kind) in {("reshape", "shape-not-a-tuple"), ("repeat", "repeat-count-type")}
+        and outcome.refusal.raises == "TypeError"
+    ):
+        # Not in `compare_libraries.py`'s grid, so `raises.py` has no entry; verified by `tools/check_profile.py`.
+        return answer
     return cast(R, _RELABEL(outcome, profile, rule))
 
 
@@ -611,6 +621,15 @@ def _operands_within(
             return None
         written = [*args[:2], *(kwargs[key] for key in ("a", "b") if key in kwargs)]
         operands = [as_shape(shape) for shape in written]
+    elif rule == "clip":
+        a = args[0] if len(args) > 0 else kwargs.get("a")
+        a_min = args[1] if len(args) > 1 else kwargs.get("a_min")
+        a_max = args[2] if len(args) > 2 else kwargs.get("a_max")
+        if a_min is None and a_max is None:
+            return None
+        if isinstance(answer, Refused) and answer.refusal.kind != "broadcast":
+            return None
+        operands = [as_shape(shape) for shape in (a, a_min, a_max) if shape is not None]
     else:
         if isinstance(answer, Refused) and answer.refusal.kind != "broadcast":
             return None
@@ -1058,14 +1077,23 @@ def _pinned_int(value: object, facts: Facts | None) -> int | None:
     return None
 
 
-def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: bool) -> str | None:
-    """Signed `int64` slice-step overflow bug shared by JAX and torch in `index`.
+def _slice_step_overflow(
+    call: Call,
+    answer: Outcome[Any],
+    *,
+    bound: int = INTP,
+    negative_intp: bool = False,
+    negative_overflow: bool = False,
+) -> str | None:
+    """Signed integer slice-step overflow bug shared by JAX, torch, and MLX in `index`.
 
-    With a positive step whose `(stop - start) + step - 1` reaches `2**63`,
-    torch returns `(0,)` or raises `RuntimeError` and JAX raises
-    `RuntimeError` eagerly while `eval_shape` returns `(1,)`. With
-    `negative_intp=True`, JAX also raises `TypeError` eagerly on step
-    `-2**63` even on axes of size 0 or 1 while tracing succeeds.
+    With a positive step whose `(stop - start) + step - 1` reaches `bound`,
+    torch returns `(0,)` or raises `RuntimeError`, JAX raises `RuntimeError`
+    eagerly while `eval_shape` returns `(1,)`, and MLX (`bound=2**31`,
+    `negative_overflow=True`) silently returns shape `(0,)` or `(-1,)` for
+    both positive and negative steps. With `negative_intp=True`, JAX also
+    raises `TypeError` eagerly on step `-2**63` even on axes of size 0 or 1
+    while tracing succeeds.
     """
     if isinstance(answer, Refused):
         return None
@@ -1075,6 +1103,7 @@ def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: boo
         return None
     facts: Facts | None = call["facts"]
     operand = as_shape(call["shape"])
+    bits = bound.bit_length()
     for item, axis_size in _align_slices(items, operand):
         step = _pinned_int(item.step, facts)
         if step is None or step == 0:
@@ -1082,6 +1111,38 @@ def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: boo
         if step < 0:
             if negative_intp and step == -INTP:
                 return f"fails eagerly on a slice with step {-INTP} while tracing succeeds"
+            if not negative_overflow or step == -1:
+                continue
+            start = None if item.start is None else _pinned_int(item.start, facts)
+            stop = None if item.stop is None else _pinned_int(item.stop, facts)
+            size = None if axis_size is None else _pinned_int(axis_size, facts)
+            start_known = item.start is None or start is not None
+            stop_known = item.stop is None or stop is not None
+            if size is not None and start_known and stop_known:
+                s_start, s_stop, s_step = slice(start, stop, step).indices(size)
+                if s_start > s_stop and (s_start - s_stop) + (-s_step) - 1 >= bound:
+                    return (
+                        f"overflows signed {bits}-bit arithmetic in slice length for step {step} "
+                        f"over {s_start - s_stop} elements"
+                    )
+            elif -step >= bound // 2:
+                if size is not None and (size == 0 or (size == 1 and -step < bound)):
+                    continue
+                if (
+                    axis_size is not None
+                    and not isinstance(axis_size, AnyDim)
+                    and at_most(axis_size, bound - (-step), facts)
+                ):
+                    continue
+                if start_known and stop_known and start is not None and stop is not None:
+                    if start >= 0 and stop >= 0 and start <= stop:
+                        continue
+                    if start < 0 and stop < 0 and start <= stop:
+                        continue
+                return (
+                    f"may overflow signed {bits}-bit arithmetic in slice length for step {step} "
+                    f"on an axis whose size is not proven at most {bound - (-step)}"
+                )
             continue
         if step == 1:
             continue
@@ -1092,15 +1153,15 @@ def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: boo
         stop_known = item.stop is None or stop is not None
         if size is not None and start_known and stop_known:
             s_start, s_stop, s_step = slice(start, stop, step).indices(size)
-            if s_stop > s_start and (s_stop - s_start) + s_step - 1 >= INTP:
+            if s_stop > s_start and (s_stop - s_start) + s_step - 1 >= bound:
                 return (
-                    f"overflows signed 64-bit arithmetic in slice length for step {step} "
+                    f"overflows signed {bits}-bit arithmetic in slice length for step {step} "
                     f"over {s_stop - s_start} elements"
                 )
-        elif step >= INTP // 2:
-            if size is not None and size <= 1:
+        elif step >= bound // 2:
+            if size is not None and (size == 0 or (size == 1 and step < bound)):
                 continue
-            if axis_size is not None and not isinstance(axis_size, AnyDim) and at_most(axis_size, INTP - step, facts):
+            if axis_size is not None and not isinstance(axis_size, AnyDim) and at_most(axis_size, bound - step, facts):
                 continue
             if start_known and stop_known and start is not None and stop is not None:
                 if start >= 0 and stop >= 0 and stop <= start:
@@ -1108,8 +1169,8 @@ def _slice_step_overflow(call: Call, answer: Outcome[Any], *, negative_intp: boo
                 if start < 0 and stop < 0 and stop <= start:
                     continue
             return (
-                f"may overflow signed 64-bit arithmetic in slice length for step {step} "
-                f"on an axis whose size is not proven at most {INTP - step}"
+                f"may overflow signed {bits}-bit arithmetic in slice length for step {step} "
+                f"on an axis whose size is not proven at most {bound - step}"
             )
     return None
 
@@ -1180,12 +1241,96 @@ def _negative_int_beside_advanced(call: Call, answer: Outcome[Any]) -> str | Non
     )
 
 
+def _slice_step_past_int32_beside_advanced(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's bug in `index`: a slice step outside signed `int32` beside an index array or mask raises `OverflowError`.
+
+    In JAX 0.12.1 (both 32-bit and 64-bit modes, including under `eval_shape`),
+    indexing with an advanced index and a slice whose step leaves signed 32-bit
+    integers fails with `OverflowError`.
+    """
+    if isinstance(answer, Refused):
+        return None
+    key = call["key"]
+    if not isinstance(key, tuple) or not any(
+        is_bool(item) or isinstance(item, (IntArray, Mask, list, tuple)) for item in key
+    ):
+        return None
+    facts: Facts | None = call["facts"]
+    for item in key:
+        if type(item) is not slice or item.step is None:
+            continue
+        step = _pinned_int(item.step, facts)
+        if step is not None and not -C_INT <= step < C_INT:
+            return "refuses a slice step outside signed 32-bit int beside an index array or mask"
+        if isinstance(item.step, PolyForm) and (
+            at_least(item.step, C_INT, facts) or at_most(item.step, -C_INT - 1, facts)
+        ):
+            return "refuses a slice step outside signed 32-bit int beside an index array or mask"
+    return None
+
+
+def _narrow_numpy_int_overflow(
+    call: Call, answer: Outcome[Any], arg_name: str, *, flattens_without_axis: bool = False
+) -> str | None:
+    """JAX computes `repeat`/`pad` result sizes in the dtype of a narrow NumPy integer argument, which may overflow."""
+    if isinstance(answer, Refused):
+        return None
+    narrow = [
+        dt
+        for raw in functions._leaves(call[arg_name])[0]
+        if is_numpy_scalar(raw)
+        and (dt := getattr(raw, "dtype", None)) is not None
+        and dt.kind in ("i", "u")
+        and dt.itemsize < 8
+    ]
+    if not narrow:
+        return None
+    reason = "computes result sizes in the dtype of a narrow NumPy integer argument, which may overflow"
+    max_val = min(
+        (1 << (dt.itemsize * 8 - 1)) - 1 if dt.kind == "i" else (1 << (dt.itemsize * 8)) - 1
+        for dt in narrow
+    )
+    operand = as_shape(call["shape"])
+    if any(isinstance(d, (Run, AnyDim)) for d in operand):
+        return reason
+    sizes: list[Dim] = list(cast(Sizes, operand))
+    if flattens_without_axis and call.get("axis") is None and operand:
+        sizes.append(prod(cast(Sizes, operand)))
+    out_shape: Shape = (
+        answer.value
+        if isinstance(answer, Known)
+        else answer.likely.value
+        if isinstance(answer, Unknown) and isinstance(answer.likely, Known)
+        else ()
+    )
+    if any(isinstance(d, (Run, AnyDim)) for d in out_shape):
+        return reason
+    sizes.extend(cast(Sizes, out_shape))
+    facts: Facts | None = call["facts"]
+    if all(not isinstance(d, AnyDim) and at_most(d, max_val, facts) for d in sizes):
+        return None
+    return reason
+
+
 def _jax_index_bugs(call: Call, answer: Outcome[Any]) -> str | None:
-    """JAX's `index` bugs: boolean scalar with `None`, negative int beside advanced index, and slice-step overflow."""
+    """JAX's `index` bugs: boolean scalar with `None`, negative int, slice-step overflow, and `int32` step."""
     return (
         _boolean_scalar_key(call, answer)
         or _negative_int_beside_advanced(call, answer)
         or _slice_step_overflow(call, answer, negative_intp=True)
+        or _slice_step_past_int32_beside_advanced(call, answer)
+    )
+
+
+def _jax_pad_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's `pad` bugs: statistic of an empty axis, and narrow NumPy integer width overflow."""
+    return _statistic_of_nothing(call, answer) or _narrow_numpy_int_overflow(call, answer, "pad_width")
+
+
+def _jax_repeat_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """JAX's `repeat` bugs: negative counts in a sequence, and narrow NumPy integer count overflow."""
+    return _negative_counts(call, answer) or _narrow_numpy_int_overflow(
+        call, answer, "repeats", flattens_without_axis=True
     )
 
 
@@ -1209,8 +1354,8 @@ def _jax_tile_intp_neg(call: Call, answer: Outcome[Any]) -> str | None:
 JAX_BUGS: dict[str, Bug] = {
     "index": _jax_index_bugs,
     "moveaxis": _repeated_destination,
-    "pad": _statistic_of_nothing,
-    "repeat": _negative_counts,
+    "pad": _jax_pad_bugs,
+    "repeat": _jax_repeat_bugs,
     "tile": _jax_tile_intp_neg,
     "ufunc_dtype": _ufunc_bugs,
     "ufunc_dtypes": _ufunc_bugs,
@@ -1493,9 +1638,15 @@ def _mlx_like_numpy_scalar(call: Call, answer: Outcome[Any]) -> str | None:
     return None
 
 
+def _mlx_index_bugs(call: Call, answer: Outcome[Any]) -> str | None:
+    """MLX's bug in `index`: signed `int32` slice-step overflow silently gives size 0 or negative."""
+    return _slice_step_overflow(call, answer, bound=C_INT, negative_overflow=True)
+
+
 MLX_BUGS: dict[str, Bug] = {
     "broadcast": _broadcast_int32_overflow,
     "concatenate": _lone_operand,
+    "index": _mlx_index_bugs,
     "like": _mlx_like_numpy_scalar,
     "pad": _edge_of_nothing,
     "reduce_shape": _median_of_no_axes,

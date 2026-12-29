@@ -1004,3 +1004,40 @@ def test_jax_tile_intp_neg_is_unknown(x64: bool) -> None:
     )
     unbounded = jax.tile((), sym_rep)
     assert isinstance(unbounded, sr.Unknown) and unbounded != sr.Unknown(reason)
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_jax_slice_step_past_int32_beside_advanced_index(x64: bool) -> None:
+    """A slice step outside signed `int32` beside an index array or mask raises `OverflowError` in both modes (#438)."""
+    jax = sr.library("jax", x64=x64)
+    for key in (
+        (sr.IntArray((1,)), slice(None, None, 2**31)),
+        (sr.IntArray((1,)), slice(None, None, -(2**31) - 1)),
+        (sr.Mask((3,), 1), slice(None, None, 2**31)),
+    ):
+        ans = jax.index((3, 4), key)
+        assert isinstance(ans, sr.Unknown) and "32-bit" in ans.reason, (x64, key, ans)
+    assert jax.index((3, 4), (sr.IntArray((1,)), slice(None, None, 2**31 - 1))) == sr.Known((1, 1))
+    if x64:
+        assert jax.index((3, 4), (slice(None), slice(None, None, 2**31))) == sr.Known((3, 1))
+
+
+@pytest.mark.parametrize("x64", [False, True])
+def test_jax_repeat_and_pad_narrow_numpy_int_overflow(x64: bool) -> None:
+    """JAX computes `repeat`/`pad` result sizes in the dtype of narrow NumPy integer scalars (#438)."""
+    jax = sr.library("jax", x64=x64)
+    for ans in (
+        jax.repeat((100,), np.uint8(4), axis=0),
+        jax.repeat((130,), np.int8(1), axis=0),
+        jax.repeat((10, 20), np.int8(1)),
+        jax.pad((100,), np.int8(20)),
+        jax.repeat(("n",), np.uint8(4), axis=0),
+    ):
+        assert isinstance(ans, sr.Unknown) and "narrow NumPy integer" in ans.reason, (x64, ans)
+    assert jax.repeat(("n",), np.uint8(4), axis=0, facts=sr.Facts().at_most("n", 50)) == sr.Known(
+        (sr.dims.mul(4, "n"),)
+    )
+    assert jax.repeat((10,), np.uint8(4), axis=0) == sr.Known((40,))
+    assert jax.pad((10,), np.int8(20)) == sr.Known((50,))
+    refused = jax.repeat((100,), np.int8(-1), axis=0)
+    assert isinstance(refused, sr.Refused) and refused.refusal.kind == "negative-size"
