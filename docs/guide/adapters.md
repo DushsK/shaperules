@@ -71,7 +71,7 @@ True
 
 ```
 
-`complete` is False when `sr.requires` met too many cases and left some open. The pipeline below is a view wherever `b`, `d`, `f` and `h` are 1, but no such size is proven, so `guard` is `FALSE`. That is not a proven copy: `view` stays `Unknown`, and `zero_copy=True` keeps the pipeline.
+`complete` is False when `sr.requires` met too many cases and left some open, or when `synthesize_adapter` spent its shared 4,096-unit view-proof budget across the call's candidate proofs (each walk taking up to 3,072 units). Once spent, remaining undecided pipelines keep `guard` as `FALSE` and `complete` as False while staying sound and keeping `max_candidates=k` equal to the first `k` adapters. The pipeline below is a view wherever `b`, `d`, `f` and `h` are 1, but no such size is proven, so `guard` is `FALSE`. That is not a proven copy: `view` stays `Unknown`, and `zero_copy=True` keeps the pipeline.
 
 ```python
 >>> many = sr.synthesize_adapter(tuple("abcdefgh"), expect=("a*c*e*g", "b*d*f*h"))[0]

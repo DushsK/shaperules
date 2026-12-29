@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any, TypeVar, cast
 
 from ._context import ACTIVE
+from ._context import RanOut as RanOut
 from .cases import TRUE, Case, Cases, Condition, Split, _tidy
 from .dims import Dim, Run, Shape, Sizes
 from .outcome import Known, Outcome, Refused, Unknown
@@ -141,10 +142,6 @@ def holding(answer: Unknown[T], cases: Cases | str | Callable[[], Cases | str | 
     out: Unknown[T] = Unknown(answer.reason, answer.likely, answer.doubts, answer.partial)
     object.__setattr__(out, "_cases", cases)
     return out
-
-
-class RanOut(Exception):
-    """Raised by what writes a piece when its cases are too many: the message is the reason."""
 
 
 def _written(pieces: Sequence[Later]) -> Cases | str | None:

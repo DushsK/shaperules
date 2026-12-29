@@ -36,7 +36,7 @@ from . import axes as _axes
 from . import indexing as _indexing
 from . import reshaping as _reshaping
 from ._assemble import apart_when_large
-from ._context import ACTIVE, LIBRARY
+from ._context import ACTIVE, LIBRARY, charge_layout
 from ._gate import _allow_wide_shapes, _is_sequence, _shown, gated_layout, is_scalar_int, is_shape
 from ._libraries.records import SqueezeOther
 from ._read import _AxisInt
@@ -44,7 +44,9 @@ from .cases import (
     _LAYOUT_RLIMIT,
     FALSE,
     TRUE,
+    AllOf,
     Case,
+    Compare,
     Condition,
     Split,
     _reduce,
@@ -1894,6 +1896,7 @@ def _contiguous_condition(shape: Sizes, strides: tuple[Stride, ...]) -> Conditio
 
 
 def _layout_contiguous_cases(shape: Sizes, strides: tuple[Stride, ...]) -> Split | None:
+    charge_layout(1)
     cond = _contiguous_condition(shape, strides)
     if cond is None:
         return None
@@ -1905,6 +1908,7 @@ def _layout_contiguous_cases(shape: Sizes, strides: tuple[Stride, ...]) -> Split
 
 
 def _layout_ravel_cases(layout: Layout, shape_answer: Outcome[Shape]) -> Split | None:
+    charge_layout(1)
     if not isinstance(shape_answer, Known):
         return None
     target = cast(Sizes, shape_answer.value)
@@ -1922,12 +1926,51 @@ def _layout_ravel_cases(layout: Layout, shape_answer: Outcome[Shape]) -> Split |
     return Split((Case(cond, view), Case(~cond, copy)))
 
 
+def _expand_layout_products(when: Condition) -> Condition:
+    """Expand exact monomial-product constraints over non-negative name atoms."""
+    parts = when.parts if isinstance(when, AllOf) else (when,)
+    extra: list[Condition] = []
+    changed = False
+    for part in parts:
+        if (
+            isinstance(part, Compare)
+            and isinstance(part.left, PolyForm)
+            and isinstance(part.right, int)
+            and len(part.left.terms) == 1
+        ):
+            mono, coeff = part.left.terms[0]
+            if coeff >= 1 and len(mono) > 1 and all(isinstance(atom, str) for atom in mono):
+                if part.op == "==" and part.right == 1:
+                    if coeff > 1:
+                        return FALSE
+                    for name in dict.fromkeys(mono):
+                        assert isinstance(name, str)
+                        extra.append(compare(forms.atom(name), "==", 1))
+                    changed = True
+                    continue
+                if (part.op == "!=" and part.right == 0) or (part.op == ">=" and part.right == 1):
+                    for name in dict.fromkeys(mono):
+                        assert isinstance(name, str)
+                        extra.append(compare(forms.atom(name), ">=", 1))
+                    changed = True
+                    continue
+        extra.append(part)
+    return all_of(*extra) if changed else when
+
+
 def _carry_layout_pins(when: Condition) -> tuple[Condition, dict[str, int]]:
+    when = _expand_layout_products(when)
     if when == FALSE:
         return FALSE, {}
     pins: dict[str, int] = {}
     rest = when
-    while found := rest.pins():
+    while True:
+        rest = _expand_layout_products(rest)
+        if rest == FALSE:
+            return FALSE, {}
+        found = rest.pins()
+        if not found:
+            break
         for name, value in found.items():
             if name in pins and pins[name] != value:
                 return FALSE, {}
@@ -1936,7 +1979,7 @@ def _carry_layout_pins(when: Condition) -> tuple[Condition, dict[str, int]]:
         if rest == FALSE:
             return FALSE, {}
     if not pins:
-        return when, {}
+        return rest, {}
     rebuilt = all_of(rest, *(compare(forms.atom(name), "==", value) for name, value in pins.items()))
     return (FALSE, {}) if rebuilt == FALSE else (rebuilt, pins)
 
@@ -1963,6 +2006,7 @@ class _Reshaping:
 
     def place(self) -> None:
         """Count one more place of the tree."""
+        charge_layout(1)
         self.budget -= 1
         if self.budget < 0:
             raise _cases.RanOut(_RAN_OUT)
@@ -2014,6 +2058,8 @@ def _layout_reshape_cases(layout: Layout, shape_answer: Outcome[Shape], under: F
     else:
         assert isinstance(shape_answer, Unknown)
         if shape_answer.cases is None:
+            if isinstance(shape_answer._cases, str):
+                raise _cases.RanOut(shape_answer._cases)
             return None
         bounded = shape_answer.cases._expanded_bounded(_MAX_LAYOUT_CASES)
         if bounded is None:
@@ -2360,6 +2406,8 @@ def _layout_index_cases(layout: Layout, key: Any, shape_answer: Outcome[Shape]) 
     else:
         assert isinstance(shape_answer, Unknown)
         if shape_answer.cases is None:
+            if isinstance(shape_answer._cases, str):
+                raise _cases.RanOut(shape_answer._cases)
             return None
         bounded = shape_answer.cases._expanded_bounded(_MAX_LAYOUT_CASES)
         if bounded is None:
@@ -2397,8 +2445,10 @@ def _layout_index_cases(layout: Layout, key: Any, shape_answer: Outcome[Shape]) 
     choice_count = 1
     for _, opts in slice_choices:
         choice_count *= len(opts)
-    if choice_count * len(shape_cases) > _MAX_LAYOUT_CASES:
+    total_choices = choice_count * len(shape_cases)
+    if total_choices > _MAX_LAYOUT_CASES:
         raise _cases.RanOut(_RAN_OUT)
+    charge_layout(total_choices)
 
     out: list[Case[Any]] = []
     for sc in shape_cases:
@@ -2436,6 +2486,8 @@ def _layout_squeeze_cases(
         return None
     assert isinstance(shape_answer, Unknown)
     if shape_answer.cases is None:
+        if isinstance(shape_answer._cases, str):
+            raise _cases.RanOut(shape_answer._cases)
         return None
     rank = len(layout.shape)
     if axis is None:
@@ -2492,6 +2544,7 @@ def _layout_squeeze_cases(
         count *= len(opts)
     if count > _MAX_LAYOUT_CASES:
         raise _cases.RanOut(_RAN_OUT)
+    charge_layout(count)
 
     out: list[Case[Any]] = []
     for combo in itertools.product(*axis_choices):

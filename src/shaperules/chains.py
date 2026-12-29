@@ -38,6 +38,7 @@ from types import MappingProxyType
 from typing import Any, TypeAlias, cast
 
 from . import axes, elementwise, forms, functions, indexing, layout, products, reshaping
+from ._context import _WALK_LAYOUT_BUDGET, LAYOUT_BUDGET, LayoutBudget
 from ._gate import _allow_wide_shapes, gated, is_scalar_int
 from .cases import (
     FALSE,
@@ -519,8 +520,9 @@ class Open:
         reason: Why it stopped: the step's `Unknown.reason`, `"too many cases"`
             when the pass exceeded `max_paths`, `"too many comparisons"` when
             the conditions of its paths grew too long, `"too many layout cases"`
-            when the cases of one view did under `no_copy=True`, or a note about a
-            fresh size.
+            when one view exceeded 256 steps or the walk spent its shared
+            3,072-unit layout-case budget under `no_copy=True`, or a note about
+            a fresh size.
     """
 
     step: int
@@ -1792,6 +1794,7 @@ def _walk(
     keep_shapes: bool = False,
     known: _Known | None = None,
     unknown: frozenset[str] | None = None,
+    budget: LayoutBudget | None = None,
 ) -> tuple[list[_Route], list[Open]]:
     """Follow the chain forward: the paths that reach the end, and those left open.
 
@@ -1829,6 +1832,9 @@ def _walk(
     first_trails = (_Trail(TRUE, ()),) if keep_shapes else ()
     paths: list[_State] = [_State(TRUE, initial_shapes, base_facts, initial_layouts, first_trails)]
     opened: list[Open] = []
+    walk_budget: LayoutBudget | None = (
+        LayoutBudget(_WALK_LAYOUT_BUDGET, layout._RAN_OUT, parent=budget) if no_copy else None
+    )
     huge_cases = max(4096, max_paths * 16)
     longest = _PATH_LENGTH * max(256, max_paths)
     last_step = len(chain.steps) - 1
@@ -1924,7 +1930,17 @@ def _walk(
                 continue
 
             assert isinstance(answer, Unknown)
-            cases = answer.cases
+            if handled_view and walk_budget is not None and callable(answer._cases):
+                if walk_budget.exhausted():
+                    step_open.append(Open(step_index, state.when, layout._RAN_OUT))
+                    continue
+                token = LAYOUT_BUDGET.set(walk_budget)
+                try:
+                    cases = answer.cases
+                finally:
+                    LAYOUT_BUDGET.reset(token)
+            else:
+                cases = answer.cases
             if cases is None:
                 why = answer._cases if isinstance(answer._cases, str) else answer.reason
                 step_open.append(Open(step_index, state.when, why))
@@ -2095,8 +2111,9 @@ def _requires_impl(
     max_paths: int,
     dialect: Any | None,
     no_copy: bool = False,
+    budget: LayoutBudget | None = None,
 ) -> Precondition:
-    routes, opened = _walk(chain, facts, expect, max_paths, dialect, no_copy)
+    routes, opened = _walk(chain, facts, expect, max_paths, dialect, no_copy, budget=budget)
     out_paths = tuple(route.path for route in routes)
     out_open = tuple(opened)
     complete = not out_open
@@ -2181,9 +2198,11 @@ def requires(
             comparisons for each of `max_paths`, which counts as 256 at least.
         no_copy: When True, also requires that every `reshape` and `ravel` in
             the chain keeps its buffer (no copy), carrying layouts through
-            `shaperules.layout`. The memory order of an `IntArray` in an
-            index is not known, so a guard holds for every order of it.
-            NumPy only: raises `ValueError` on other libraries.
+            `shaperules.layout`. Each view stops after 256 search steps, and
+            one walk shares a 3,072-unit budget across all its views (1 per
+            step or expanded case and 4 per Z3 question). The memory order of
+            an `IntArray` in an index is not known, so a guard holds for every
+            order of it. NumPy only: raises `ValueError` on other libraries.
 
     Returns:
         A `Precondition` holding `guard`, `necessary`, `paths`, `open` and
