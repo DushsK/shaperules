@@ -2561,3 +2561,97 @@ def test_repair_graph_fed_and_step_sentinels_coexist_with_guarded_inputs() -> No
     assert found[0].shapes[step_name] == (2, 1)
     assert found[0].shapes["x"] == (3, 2)
     assert found[0].result == (2, 3)
+
+
+def test_non_tuple_reshape_prefers_same_tuple_and_preserves_axes() -> None:
+    """A non-tuple `reshape` shape ranks the same shape as a tuple first and never puts `(m, n)` before `(n, m)`."""
+    strict = sr.library("array-api-strict")
+
+    list_chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), ["n", 1, "m"])])
+    list_repairs = strict.repair_graph(list_chain)
+    list_results = [sr.fmt_shape(r.result) for r in list_repairs]
+    assert isinstance(list_repairs[0].edits[0], StepEdit)
+    assert list_repairs[0].edits[0].after == Step("reshape", Ref("x"), ("n", 1, "m"))
+    assert str(list_repairs[0]) == "node 0 (reshape): newshape [n, 1, m] -> (n, 1, m)"
+    assert list_results[0] == "(n, 1, m)"
+    assert list_results.index("(n, m)") < list_results.index("(m, n)")
+
+    hole_chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), [-1, "m"])])
+    hole_repairs = strict.repair_graph(hole_chain)
+    hole_results = [sr.fmt_shape(r.result) for r in hole_repairs]
+    assert isinstance(hole_repairs[0].edits[0], StepEdit)
+    assert hole_repairs[0].edits[0].after == Step("reshape", Ref("x"), (sr.dim("n"), "m"))
+    assert hole_results[0] == "(n, m)"
+    assert hole_results.index("(n, m)") < hole_results.index("(m, n)")
+
+    hole_positive = strict.repair_graph(hole_chain, facts=sr.Facts().at_least("m", 1))
+    hole_positive_results = [sr.fmt_shape(r.result) for r in hole_positive]
+    assert isinstance(hole_positive[0].edits[0], StepEdit)
+    assert hole_positive[0].edits[0].after == Step("reshape", Ref("x"), (-1, "m"))
+    assert hole_positive_results[0] == "(n, m)"
+    assert hole_positive_results.index("(n, m)") < hole_positive_results.index("(m, n)")
+
+    hole_lit_chain = Chain({"x": ("n", 3)}, [Step("reshape", Ref("x"), [-1, 3])])
+    hole_lit = strict.repair_graph(hole_lit_chain)
+    hole_lit_results = [sr.fmt_shape(r.result) for r in hole_lit]
+    assert isinstance(hole_lit[0].edits[0], StepEdit)
+    assert hole_lit[0].edits[0].after == Step("reshape", Ref("x"), (-1, 3))
+    assert hole_lit_results[0] == "(n, 3)"
+    assert hole_lit_results.index("(n, 3)") < hole_lit_results.index("(3, n)")
+
+    hole_unit_chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), [-1, 1, "m"])])
+    hole_unit = strict.repair_graph(hole_unit_chain)
+    assert sr.fmt_shape(hole_unit[0].result) == "(n, 1, m)"
+    hole_unit_pos = strict.repair_graph(hole_unit_chain, facts=sr.Facts().at_least("m", 1))
+    assert isinstance(hole_unit_pos[0].edits[0], StepEdit)
+    assert hole_unit_pos[0].edits[0].after == Step("reshape", Ref("x"), (-1, 1, "m"))
+    assert sr.fmt_shape(hole_unit_pos[0].result) == "(n, 1, m)"
+
+    int_chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), -1)])
+    for lib_name in ("array-api-strict", "torch", "mlx"):
+        int_repairs = sr.library(lib_name).repair_graph(int_chain)
+        int_results = [sr.fmt_shape(r.result) for r in int_repairs]
+        assert isinstance(int_repairs[0].edits[0], StepEdit), lib_name
+        assert int_repairs[0].edits[0].after == Step("reshape", Ref("x"), (-1,)), lib_name
+        assert int_results[0] == "(m*n,)", lib_name
+        assert int_results.index("(n, m)") < int_results.index("(m, n)"), lib_name
+
+    six_chain = Chain({"x": (2, 3)}, [Step("reshape", Ref("x"), 6)])
+    for lib_name in ("array-api-strict", "torch", "mlx"):
+        six_repairs = sr.library(lib_name).repair_graph(six_chain)
+        six_results = [sr.fmt_shape(r.result) for r in six_repairs]
+        assert isinstance(six_repairs[0].edits[0], StepEdit), lib_name
+        assert six_repairs[0].edits[0].after == Step("reshape", Ref("x"), (6,)), lib_name
+        assert six_results[0] == "(6,)", lib_name
+        assert six_results.index("(2, 3)") < six_results.index("(3, 2)"), lib_name
+
+    swapped_list_chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), ["m", "n"])])
+    swapped_list = strict.repair_graph(swapped_list_chain)
+    assert isinstance(swapped_list[0].edits[0], StepEdit)
+    assert swapped_list[0].edits[0].after == Step("reshape", Ref("x"), ("m", "n"))
+    assert sr.fmt_shape(swapped_list[0].result) == "(m, n)"
+
+    for scalar_input in ((), (1,)):
+        empty_list = strict.repair_graph(Chain({"x": scalar_input}, [Step("reshape", Ref("x"), [])]))
+        assert isinstance(empty_list[0].edits[0], StepEdit)
+        assert empty_list[0].edits[0].after == Step("reshape", Ref("x"), ())
+        assert empty_list[0].result == ()
+
+
+def test_reshape_repair_order_keeps_input_axes_before_mixing() -> None:
+    """For an invalid tuple reshape on `(n, m)`, `(n, m)` ranks before axis-mixing `(m, n)`."""
+    chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), ("a", "b"))])
+    found = sr.repair_graph(chain)
+    results = [sr.fmt_shape(r.result) for r in found]
+    assert results.index("(n, m)") < results.index("(m, n)")
+
+
+def test_non_tuple_reshape_allow_guarded_keeps_plain_repairs_first() -> None:
+    """With `allow_guarded=True`, plain repairs stay at the front in the same order."""
+    strict = sr.library("array-api-strict")
+    for shape in (["n", 1, "m"], [-1, "m"], -1):
+        chain = Chain({"x": ("n", "m")}, [Step("reshape", Ref("x"), shape)])
+        plain = strict.repair_graph(chain)
+        guarded = strict.repair_graph(chain, allow_guarded=True)
+        assert [str(r) for r in guarded[:len(plain)]] == [str(r) for r in plain]
+        assert [sr.fmt_shape(r.result) for r in guarded[:len(plain)]] == [sr.fmt_shape(r.result) for r in plain]

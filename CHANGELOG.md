@@ -10,6 +10,7 @@ All notable changes to shaperules are recorded in this file. The format follows 
 
 ### Fixed
 
+- Fixed `repair_graph` ranking for `reshape` (and `broadcast_to`) repairs (#437): non-tuple shapes such as lists, lists with `-1`, and single integers now rank the tuple of the same shape first (with `_solve_reshape` emitting the tuple wrapper and single-hole solution, `_format_shape_arg` preserving `[...]` for lists, and `_distance` preferring tuple-only rewrites), and `reshape` edits that mix axes (such as `(m, n)` for input `(n, m)`) now rank after ones that keep them.
 - Fixed five non-associativity bugs in `shaperules._demand` (`EXACT`, `BCAST`, `RANGE`, `numels`, and `FIXED ⊓ SUFFIX`) by replacing single-kind `SlotDemand` with a normalized conjunctive representation `(lo, hi, exact, bcast, bot)` via `_norm_slot`, keeping `numels` as a `frozenset[Dim]`, and preserving `unit_dims` from `FIXED ⊓ SUFFIX` implicit leading-1 equalities while keeping existing constructors and properties backward compatible.
 
 ### Internal
