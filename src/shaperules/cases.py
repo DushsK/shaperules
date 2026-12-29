@@ -64,7 +64,7 @@ from .dims import (
     substitute,
     unequal,
 )
-from .facts import Contradiction, Facts, _solve_unit, _stated
+from .facts import _CHECK_UNIQUE, Contradiction, Facts, _solve_unit, _stated
 from .forms import PolyForm
 from .outcome import Known, Refused
 
@@ -166,6 +166,13 @@ class Condition:
     def _facts_part(self, facts: Facts) -> Facts:
         found = self.as_facts(facts)
         return facts if found is None else found
+
+    def _facts_part_light(self, facts: Facts) -> Facts:
+        token = _CHECK_UNIQUE.set(False)
+        try:
+            return self._facts_part(facts)
+        finally:
+            _CHECK_UNIQUE.reset(token)
 
     def pins(self) -> dict[str, int]:
         """The names the condition fixes to one integer: `n == 3`, or one among parts joined by "and".
@@ -472,6 +479,9 @@ class AllOf(Condition):
     def _facts_part(self, facts: Facts) -> Facts:
         return _facts_part_iter(self, facts)
 
+    def _facts_part_light(self, facts: Facts) -> Facts:
+        return _facts_part_iter(self, facts, check_unique=False)
+
     def _pins(self, out: dict[str, int]) -> None:
         _pins_iter(self, out)
 
@@ -520,6 +530,9 @@ class AnyOf(Condition):
     def _facts_part(self, facts: Facts) -> Facts:
         return _facts_part_iter(self, facts)
 
+    def _facts_part_light(self, facts: Facts) -> Facts:
+        return _facts_part_iter(self, facts, check_unique=False)
+
     def _pins(self, out: dict[str, int]) -> None:
         _pins_iter(self, out)
 
@@ -534,9 +547,9 @@ class AnyOf(Condition):
 
 
 @functools.lru_cache(maxsize=1 << 12)
-def _stated_with(part: Condition, facts: Facts) -> tuple[tuple[str, str, Dim], ...]:
+def _stated_with(part: Condition, facts: Facts, check_unique: bool = True) -> tuple[tuple[str, str, Dim], ...]:
     """The facts, and those of one part of a condition. Kept: a longer condition is most often a kept one and a part."""
-    return part._facts_part(facts)._stated
+    return (part._facts_part(facts) if check_unique else part._facts_part_light(facts))._stated
 
 
 def _conjuncts(condition: AllOf | AnyOf) -> Iterator[Condition]:
@@ -564,16 +577,18 @@ def _as_facts_iter(condition: AllOf | AnyOf, facts: Facts | None) -> Facts | Non
     return out
 
 
-def _facts_part_iter(condition: AllOf | AnyOf, facts: Facts) -> Facts:
+def _facts_part_iter(condition: AllOf | AnyOf, facts: Facts, *, check_unique: bool = True) -> Facts:
     """Add every fact-convertible leaf part of a conjunction without recursing into `_stated_with`."""
     # Each leaf is read by itself, and what the facts imply together is then worked out once, not once a part.
     given = set(facts._stated)
     found: list[tuple[str, str, Dim]] = []
     for part in _conjuncts(condition):
         if not isinstance(part, AnyOf):
-            found.extend(_stated_with(part, facts))
+            found.extend(_stated_with(part, facts, check_unique))
     new = dict.fromkeys(fact for fact in found if fact not in given)
-    return _stated((*facts._stated, *new), _points.narrowed(facts._seen, new)) if new else facts
+    if not new:
+        return facts
+    return _stated((*facts._stated, *new), _points.narrowed(facts._seen, new), check_unique=check_unique)
 
 
 def _pins_iter(condition: AllOf | AnyOf, out: dict[str, int]) -> None:

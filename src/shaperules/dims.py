@@ -798,7 +798,7 @@ def equal(a: DimLike, b: DimLike, facts: Facts | None = None) -> bool:
     low, high = known.bounds(a)
     if low is not None and low == high and known.bounds(b) == (low, high):
         return True
-    if _smt.needs_smt(diff, known):
+    if _smt.needs_smt(diff, known, equality=True):
         return _points.prove_poly(known, diff, "==", 0) is True
     return False
 

@@ -1686,12 +1686,13 @@ class _Known:
     compared pair by pair, so the same condition comes back many times.
     """
 
-    __slots__ = ("facts", "_equal", "_held", "_ways")
+    __slots__ = ("facts", "_equal", "_held", "_light", "_ways")
 
     def __init__(self, facts: Facts) -> None:
         self.facts = facts
         self._equal: dict[tuple[Dim, Dim], bool] = {}
         self._held: dict[Condition, Facts | None] = {}
+        self._light: dict[Condition, Facts | None] = {}
         self._ways: dict[Condition, tuple[Condition, ...]] = {}
 
     def where(self, when: Condition) -> Facts | None:
@@ -1702,6 +1703,17 @@ class _Known:
             except Contradiction:
                 self._held[when] = None
         return self._held[when]
+
+    def where_light(self, when: Condition) -> Facts | None:
+        """The facts where `when` holds without the Z3 unique-value search, or None where they contradict it."""
+        if when in self._held:
+            return self._held[when]
+        if when not in self._light:
+            try:
+                self._light[when] = when._facts_part_light(self.facts)
+            except Contradiction:
+                self._light[when] = None
+        return self._light[when]
 
     def equal(self, a: Dim, b: Dim) -> bool:
         """Whether the facts prove two sizes equal, with no condition added."""

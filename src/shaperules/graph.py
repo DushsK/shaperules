@@ -382,7 +382,8 @@ def repair_graph(
             guard is returned with no edit. A repair is left out where fewer
             of its edits, or none, are proven to do at every size its guard
             allows. The check splits `"or"` parts inside the guard into up to
-            32 cases (2 levels deep); past that limit it keeps the repair.
+            32 cases (2 levels deep), with a budget of 512 non-syntactic cases
+            across one call; past either limit it keeps the repair.
         max_candidates: Maximum number of ranked repairs returned.
 
     Returns:
@@ -501,6 +502,7 @@ class _Search:
         self._unfed: dict[_Node, _Node] = {}
         self._sub_shapes: dict[tuple[Shape, tuple[tuple[str, int], ...]], Shape | None] = {}
         self._walks = [0, 0]
+        self._implies_budget: list[int] = [_MAX_IMPLIES_CASES]
         self.user: Draft = tuple(self.node(index, step) for index, step in enumerate(chain.steps))
         # A run in `expect` may have one axis more than any shape of the chain has.
         most = 1 + max(map(len, self.run(self.user).values.values()), default=0)
@@ -923,7 +925,7 @@ class _Search:
             plain = [] if draft == self.user else [
                 guard for guard, gives in as_written if self.wanted is not None or gives[-1] == shapes[-1]
             ]
-            if verdict is False or _implies(when, (*fewer, *plain), self.known):
+            if verdict is False or _implies(when, (*fewer, *plain), self.known, budget=self._implies_budget):
                 continue
             values = dict(around)
             values.update(enumerate(shapes))
@@ -1242,6 +1244,9 @@ def _interferes(draft: Draft, blame: int, reach: Sequence[frozenset[int]]) -> bo
 _MAX_CASES = 32
 """Maximum number of cases `_cases_of` splits a guard into when checking implication."""
 
+_MAX_IMPLIES_CASES = 512
+"""Maximum number of non-syntactic implication cases checked across one `repair_graph` call."""
+
 
 def _cases_of(when: Condition, depth: int = 2, limit: int = _MAX_CASES) -> tuple[Condition, ...]:
     """Split `AnyOf` parts anywhere inside an `AllOf` into cases, up to `limit` cases.
@@ -1284,13 +1289,29 @@ def _cases_of(when: Condition, depth: int = 2, limit: int = _MAX_CASES) -> tuple
     return tuple(item for _, item in current)
 
 
-def _implies(when: Condition, guards: Sequence[Condition], known: _Known) -> bool:
+def _implies(
+    when: Condition,
+    guards: Sequence[Condition],
+    known: _Known,
+    *,
+    budget: list[int] | None = None,
+) -> bool:
     """Whether one of `guards` is known to hold wherever `when` and the facts do, one for each case of `when`."""
-    return all(_way_implies(when, way, guards, known.where) for way in _cases_of(when))
+    if not guards or (budget is not None and budget[0] <= 0):
+        return False
+    return all(
+        _way_implies(when, way, guards, known.where_light, budget=budget)
+        for way in _cases_of(when)
+    )
 
 
 def _way_implies(
-    when: Condition, way: Condition, guards: Sequence[Condition], where: Callable[[Condition], Facts | None]
+    when: Condition,
+    way: Condition,
+    guards: Sequence[Condition],
+    where: Callable[[Condition], Facts | None],
+    *,
+    budget: list[int] | None = None,
 ) -> bool:
     """`_implies` for `way`, one case of `when`."""
     if not guards:
@@ -1298,6 +1319,10 @@ def _way_implies(
     stated = (*_parts(when), *_parts(way))
     if any(all(part in stated for part in _parts(guard)) for guard in guards):
         return True
+    if budget is not None:
+        if budget[0] <= 0:
+            return False
+        budget[0] -= 1
     known = where(way)
     if known is None:
         return True

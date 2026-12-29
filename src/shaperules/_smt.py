@@ -674,14 +674,18 @@ def is_nonlinear(form: PolyForm) -> bool:
     return any(len(mono) > 1 for mono, _ in form.terms)
 
 
-def needs_smt(expr: Dim | int, known: Facts | None, *, check_frobenius: bool = False) -> bool:
+def needs_smt(
+    expr: Dim | int, known: Facts | None, *, check_frobenius: bool = False, equality: bool = False
+) -> bool:
     """Whether `expr` under `known` requires the SMT proof layer."""
     if not isinstance(expr, PolyForm):
         return False
     if is_nonlinear(expr) or forms.has_floor(expr):
         return True
-    if known is not None and known._complex_names and any(n in known._complex_names for n in forms.names(expr)):
-        return True
+    if known is not None:
+        coupled = known._eq_complex_names if equality else known._complex_names
+        if coupled and any(n in coupled for n in forms.names(expr)):
+            return True
     return check_frobenius and frobenius_candidate(expr)
 
 
