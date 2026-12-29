@@ -1072,6 +1072,39 @@ def test_numpys_power_operator_is_unknown_where_its_versions_differ(name: str) -
         assert rules.ufunc_dtype(name, base, 2) == Known("int64"), base
 
 
+def test_numpys_positive_of_bool_is_unknown_across_versions() -> None:
+    """NumPy 2.1 to 2.5 refuse `np.positive(bool)` with `TypeError`; NumPy 2.6 returns `bool` (#451)."""
+    if LIBRARY != "numpy":
+        pytest.skip("NumPy's versions only")
+    import numpy
+
+    is_2_6 = numpy.lib.NumpyVersion(numpy.__version__) >= "2.6.0"
+    for operand in ("bool", bool, True, False, ZeroD("bool")):
+        one = rules.ufunc_dtype("positive", operand)
+        many = rules.ufunc_dtypes("positive", operand)
+        assert isinstance(one, Unknown) and one.likely == Known("bool") and "before NumPy 2.6" in one.reason
+        assert isinstance(many, Unknown) and many.likely == Known(("bool",)) and "before NumPy 2.6" in many.reason
+        value = operand if isinstance(operand, bool) else (
+            numpy.array(True) if isinstance(operand, ZeroD) else numpy.ones(1, dtype="bool")
+        )
+        if is_2_6:
+            assert numpy.asarray(numpy.positive(value)).dtype.name == "bool"
+        else:
+            with pytest.raises(TypeError):
+                numpy.positive(value)
+    for operand in ("bool", ZeroD("bool")):
+        one = rules.ufunc_dtype("positive", operand, operator=True)
+        many = rules.ufunc_dtypes("positive", operand, operator=True)
+        assert isinstance(one, Unknown) and one.likely == Known("bool") and "before NumPy 2.6" in one.reason
+        assert isinstance(many, Unknown) and many.likely == Known(("bool",)) and "before NumPy 2.6" in many.reason
+        value = numpy.array(True) if isinstance(operand, ZeroD) else numpy.ones(1, dtype="bool")
+        if is_2_6:
+            assert numpy.asarray(+value).dtype.name == "bool"
+        else:
+            with pytest.raises(TypeError):
+                _ = +value
+
+
 @pytest.mark.skipif(not LIBRARY.startswith("jax"), reason="JAX's bug")
 @pytest.mark.parametrize("name", ["power", "pow"])
 def test_jax_answers_an_integer_exponent_with_no_axes_by_whether_it_is_traced(name: str) -> None:

@@ -1963,6 +1963,8 @@ def _first_refusal(rules: sr.Dialect, chain: Chain, sizes: dict[str, int]) -> tu
         answer = _step_lookup(rules)(step.rule)(*_resolve(step.args, values), **kwargs)
         if isinstance(answer, sr.Refused):
             return index, answer.refusal.kind
+        if isinstance(answer, sr.Unknown) and "from NumPy 2.6" in answer.reason:
+            return index, "version-dependent"
         assert isinstance(answer, sr.Known), (chain, index, sizes, answer)
         values[index] = answer.value
     return None

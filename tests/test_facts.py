@@ -662,11 +662,18 @@ def test_a_size_the_facts_fix_settles_the_answer() -> None:
         assert isinstance(answer, Refused) and answer.refusal.kind == "reduce-empty", answer
     with pytest.raises(ValueError):
         np.max(np.empty((0, 3)), axis=0)
-    assert sr.repeat(("n",), -1, facts=empty_n) == Known((0,))
-    assert sr.repeat(("n", 3), "k - 1", axis=0, facts=empty_n) == Known((0, 3))
+    rep_neg = sr.repeat(("n",), -1, facts=empty_n)
+    assert isinstance(rep_neg, Unknown) and isinstance(rep_neg.likely, Refused)
+    assert rep_neg.likely.refusal.kind == "negative-size"
+    rep_sym = sr.repeat(("n", 3), "k - 1", axis=0, facts=empty_n)
+    assert isinstance(rep_sym, Unknown) and rep_sym.likely == Known((0, 3))
     assert sr.tile(("n",), (-1,), facts=empty_n) == Known((0,))
     assert sr.tile(("n", 2), ("k - 1", 1), facts=empty_n) == Known((0, 2))
-    assert np.repeat(np.empty(0), -1).shape == (0,)
+    if np.lib.NumpyVersion(np.__version__) >= "2.6.0":
+        with pytest.raises(ValueError):
+            np.repeat(np.empty(0), -1)
+    else:
+        assert np.repeat(np.empty(0), -1).shape == (0,)
     assert np.tile(np.empty((0, 2)), (-1, 1)).shape == (0, 2)
 
 

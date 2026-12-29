@@ -30,7 +30,7 @@ from ._assemble import (
 from ._cases import Later, either, holding, split, with_cases
 from ._context import LIBRARY
 from ._gate import gated
-from ._libraries.records import PadNegative, ScalarRepeat
+from ._libraries.records import Decision, PadNegative, ScalarRepeat
 from ._read import (
     INTP,
     _AxisInt,
@@ -961,7 +961,7 @@ def repeat(
             operand = operand or (1,)
         found = _normalize_axis(axis, len(operand))
         if isinstance(found, Refused):
-            if not operand and functions.repeat_negative_refused and _one_count(repeats):
+            if not operand and functions.repeat_negative_refused is Decision.REFUSE and _one_count(repeats):
                 # A library that refuses every axis of an array with no axes checks the counts first, as torch does.
                 count = _count(repeats)
                 if at_most(count, -1):
@@ -980,26 +980,37 @@ def repeat(
     negative = refused("negative-size", f"repeat: a negative count in {_written(repeats)}")
     if len(counts) == 1:
         count = counts[0]
-        always_refused = functions.repeat_negative_refused and _one_count(repeats)
+        always_refused = functions.repeat_negative_refused is Decision.REFUSE and _one_count(repeats)
+        depends_empty = functions.repeat_negative_refused is Decision.DEPENDS
         if at_most(count, -1) and always_refused:
             return negative
         answer: Known[Shape] = Known(before + (mul(size, count),) + after)
-        # NumPy reads a count once for each element repeated: none for an empty axis. A library
-        # that refuses a negative count given alone wherever it is written reads it there too.
-        unread = at_most(size, 0) and not always_refused
+        # NumPy before 2.6 reads a count once for each element repeated: none for an empty axis. NumPy 2.6
+        # refuses a negative count on an empty axis too. A library that refuses a negative count given alone
+        # wherever it is written reads it there too.
+        unread = at_most(size, 0) and not always_refused and not depends_empty
         if isinstance(count, AnyDim) or never_negative(count):
             return answer
         if unread:
             # The facts may hold a size to 0 that is a name: the result is 0 whatever the count.
             return Known(before + (0,) + after)
         if not at_most(count, -1):
+            if depends_empty and not at_least(size, 1):
+                likely_bad = below_when_large(count, 0)
+                empty_answer = Known(before + (0,) + after) if at_most(size, 0) else answer
+                return Unknown(
+                    f"repeat: the count {fmt(count)} may be negative, which on an empty axis is a ValueError "
+                    "from NumPy 2.6 and passes before it",
+                    negative if likely_bad else empty_answer,
+                )
             # A size such as `n - 1`: refused where it is negative, which a size is not likely to be.
             # A count such as `1 - n` is negative wherever no name is 0 or 1: likely refused,
             # unless the library accepts it on an empty axis and the axis is empty when large.
-            likely_bad = below_when_large(count, 0) and (always_refused or not below_when_large(size, 1))
+            refuses_empty = always_refused or depends_empty
+            likely_bad = below_when_large(count, 0) and (refuses_empty or not below_when_large(size, 1))
             return with_cases(
                 Unknown(f"repeat: the count {fmt(count)} may be negative", negative if likely_bad else answer),
-                [partial(_repeat_one_split, before, size, after, count, always_refused, negative)],
+                [partial(_repeat_one_split, before, size, after, count, refuses_empty, negative)],
             )
         if casts():
             overflowed = _numpy_repeat_overflow(size, count)
@@ -1007,6 +1018,18 @@ def repeat(
                 return overflowed
         if at_least(size, 1):
             return negative
+        if depends_empty:
+            if at_most(size, 0):
+                return Unknown(
+                    f"repeat: a negative count in {_written(repeats)} on an empty axis is a ValueError from "
+                    "NumPy 2.6, and passes before it",
+                    negative,
+                )
+            return Unknown(
+                f"repeat: a negative count in {_written(repeats)} is refused on a non-empty axis, and on an "
+                "empty axis is a ValueError from NumPy 2.6 and passes before it",
+                negative,
+            )
         return with_cases(
             doubted_empty(
                 (size,),

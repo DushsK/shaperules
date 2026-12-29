@@ -9,7 +9,7 @@ of `CAN_CAST` is the strictest of `CASTINGS`, the casting rules the
 library's `can_cast` takes, under which it casts the first type to the
 second, by its character in `codes.CASTINGS`; `-` where none allows it.
 
-Checked against 2.5.5 before it was written: the kind-ordered fold of `PROMOTION`
+Checked against 2.6.0 before it was written: the kind-ordered fold of `PROMOTION`
 equals the library's own on each of 16,369 sets of two or more types
 whose every pair it promotes,
 and with Python numbers on 1,080 mixes.
@@ -51,7 +51,7 @@ __all__ = [
     "PROMOTION", "REDUCTIONS", "UFUNC_METHODS", "UNARY", "VERSION", "WEAK", "WEAK_DEFAULT",
 ]
 
-VERSION = '2.5.5'
+VERSION = '2.6.0'
 
 NAMES: tuple[str, ...] = ('bool', 'int8', 'int16', 'int32', 'int64', 'uint8', 'uint16', 'uint32', 'uint64', 'float16', 'float32', 'float64', 'complex64', 'complex128')
 

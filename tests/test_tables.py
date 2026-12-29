@@ -30,10 +30,15 @@ def test_tables_match_this_numpy() -> None:
         (_tables.UNARY, unary), (_tables.BINARY, binary), (_tables.REDUCTIONS, reductions),
         (_tables.UFUNC_METHODS, methods), (_tables.PRODUCTS, products),
     )
+    old_numpy = np.lib.NumpyVersion(np.__version__) < "2.6.0"
     for shipped, fresh in pairs:
         common = set(shipped) & set(fresh)
         assert len(common) >= len(_tables.PRODUCTS)
         different = sorted(name for name in common if shipped[name] != fresh[name])
+        if old_numpy and shipped is _tables.UNARY and different == ["positive"]:
+            assert shipped["positive"] == (1, "?bhiqBHIQefdFDqdD")
+            assert fresh["positive"] == (1, "!bhiqBHIQefdFDqdD")
+            continue
         assert not different, f"tables differ from NumPy {np.__version__} for {different}"
     assert generator.INT_PROBES == _tables.INT_PROBES  # type: ignore[attr-defined]
 
@@ -56,7 +61,11 @@ def test_tables_match_this_numpy() -> None:
     assert len(names) >= 22
     rows = generator.operator_tables(names)  # type: ignore[attr-defined]
     different = sorted(name for name in names if rows[name] != _tables.OPERATORS[name])
-    assert not different, f"operators differ from NumPy {np.__version__} for {different}"
+    if old_numpy and different == ["positive"]:
+        assert _tables.OPERATORS["positive"] == "?bhiqBHIQefdFD---"
+        assert rows["positive"] == "!bhiqBHIQefdFD---"
+    else:
+        assert not different, f"operators differ from NumPy {np.__version__} for {different}"
     profiles, cells = generator.value_tables(names, operator=True)  # type: ignore[attr-defined]
     different = sorted(
         name for name in names

@@ -23,7 +23,7 @@ import shaperules as sr
 
 VERSION = tuple(int(part) for part in np.__version__.split(".")[:2])
 """The NumPy under test, as (major, minor)."""
-NEWEST = VERSION >= (2, 5)
+NEWEST = VERSION >= (2, 6)
 """The rules answer as the newest NumPy: an `Unknown`'s likely reading is held only against it."""
 
 BIG = 2**16

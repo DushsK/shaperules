@@ -127,6 +127,7 @@ ARRAY_API_STRICT = Library(
     bool_refused_with_numbers=frozenset({"product_dtype"}),
     ints_converted_first=False,
     power_operator_before_2_3=False,
+    positive_bool_before_2_6=False,
     products_refuse_no_axes_first=False,
     no_axes_beside_number_tabulated=False,
     can_cast_as_numpy=None,

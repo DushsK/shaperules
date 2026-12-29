@@ -144,9 +144,9 @@ Known(value=(0,))
 - **`transpose` brings every axis into range first**: `(0, 0, 5)` of a 3-axis array is refused for axis 5, `ValueError`, where NumPy names the axis given twice. An axis given twice alone is JAX's `TypeError`.
 
 ```python
->>> jax.repeat((0,), -1).refusal.kind
+>>> jax.tile((0,), -1).refusal.kind
 'negative-size'
->>> sr.repeat((0,), -1)
+>>> sr.tile((0,), -1)
 Known(value=(0,))
 >>> jax.pad((3, 4), ((1,), (2,))).refusal.raises
 'ValueError'

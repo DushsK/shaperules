@@ -7,7 +7,7 @@ NumPy refuses with `TypeError`; `#` is a result this library does not cover.
 """
 from __future__ import annotations
 
-NUMPY_VERSION = '2.5.5'
+NUMPY_VERSION = '2.6.0'
 
 CODES: dict[str, str] = {'bool': '?', 'int8': 'b', 'int16': 'h', 'int32': 'i', 'int64': 'q', 'uint8': 'B', 'uint16': 'H', 'uint32': 'I', 'uint64': 'Q', 'float16': 'e', 'float32': 'f', 'float64': 'd', 'complex64': 'F', 'complex128': 'D'}
 
@@ -57,7 +57,7 @@ UNARY: dict[str, tuple[int, str]] = {
     'logical_not': (1, '?????????????????'),
     'modf': (2, 'eeeeffddddeeffddddeeffdd!!!!dddd!!'),
     'negative': (1, '!bhiqBHIQefdFDqdD'),
-    'positive': (1, '!bhiqBHIQefdFDqdD'),
+    'positive': (1, '?bhiqBHIQefdFDqdD'),
     'rad2deg': (1, 'eefddefddefd!!dd!'),
     'radians': (1, 'eefddefddefd!!dd!'),
     'reciprocal': (1, 'bbhiqBHIQefdFDqdD'),
@@ -1109,7 +1109,7 @@ OPERATORS: dict[str, str] = {
     'bitwise_not': '?bhiqBHIQ!!!!!---',
     'invert': '?bhiqBHIQ!!!!!---',
     'negative': '!bhiqBHIQefdFD---',
-    'positive': '!bhiqBHIQefdFD---',
+    'positive': '?bhiqBHIQefdFD---',
     'add': (
         '?bhiqBHIQefdFDqdD'
         'bbhiqhiqdefdFDbdD'

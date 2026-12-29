@@ -257,7 +257,7 @@ A few ufuncs return two arrays. [`ufunc_dtypes`][shaperules.dtypes.ufunc_dtypes]
 
 ### Which ufuncs
 
-Every element-wise ufunc of one or two inputs in NumPy's main namespace is in the tables, under every public name it has. `divide` and `true_divide` are both there, and so are `abs` and `absolute`. `shaperules.dtypes.ufunc_names()` lists them. The tables shipped were generated from NumPy 2.5.5 and hold 102 names.
+Every element-wise ufunc of one or two inputs in NumPy's main namespace is in the tables, under every public name it has. `divide` and `true_divide` are both there, and so are `abs` and `absolute`. `shaperules.dtypes.ufunc_names()` lists them. The tables shipped were generated from NumPy 2.6.0 and hold 102 names.
 
 ```python
 >>> names = sr.dtypes.ufunc_names()

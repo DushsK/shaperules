@@ -469,7 +469,9 @@ def test_repeat_negative_count_intp_overflow() -> None:
         ((1,), -intp, 0),
     ):
         assert _kind(strict.repeat(shape, repeats, axis)) == "negative-size"
-    assert strict.repeat((0,), -intp, 0) == sr.Known((0,))
+    empty_rep = strict.repeat((0,), -intp, 0)
+    assert isinstance(empty_rep, sr.Unknown) and isinstance(empty_rep.likely, sr.Refused)
+    assert empty_rep.likely.refusal.kind == "negative-size"
 
 
 def test_index_0d_mask_beside_run_checks_min_paired_length() -> None:
