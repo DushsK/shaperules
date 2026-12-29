@@ -33,6 +33,7 @@ from .chains import Ref, Step, _resolve
 from .dims import AnyDim, Dim, Run, Shape, as_shape, equal, exact_div, prod, run_at, unequal
 from .facts import Facts
 from .reshaping import _one_size, _text_integer
+from .rules import Rule
 
 
 def _shape_at(arg: Any, known: Mapping[str | int, Shape]) -> Shape | None:
@@ -98,31 +99,31 @@ def _solve_one(
     """`solve_step_edits` for a demand on the axes, or for none."""
     rule = step.rule
     first_shape = _first_operand_shape(step, values)
-    if rule in ("reduce", "reduce_shape", "arg_reduce"):
+    if rule in (Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.ARG_REDUCE):
         cands = _solve_reduce(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "transpose":
+    elif rule is Rule.TRANSPOSE:
         cands = _solve_transpose(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "swapaxes":
+    elif rule is Rule.SWAPAXES:
         cands = _solve_swapaxes(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "moveaxis":
+    elif rule is Rule.MOVEAXIS:
         cands = _solve_moveaxis(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "squeeze":
+    elif rule is Rule.SQUEEZE:
         cands = _solve_squeeze(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "expand_dims":
+    elif rule is Rule.EXPAND_DIMS:
         cands = _solve_expand_dims(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "reshape":
+    elif rule is Rule.RESHAPE:
         cands = _solve_reshape(step, first_shape, out_demand, facts, max_solutions)
-    elif rule == "broadcast_to":
+    elif rule is Rule.BROADCAST_TO:
         cands = _solve_broadcast_to(step, out_demand, facts, max_solutions)
-    elif rule == "index":
+    elif rule is Rule.INDEX:
         cands = _solve_index(step, first_shape, out_demand, facts, max_solutions)
-    elif rule in ("concatenate", "stack"):
+    elif rule in (Rule.CONCATENATE, Rule.STACK):
         cands = _solve_join(step, values, out_demand, facts, max_solutions)
-    elif rule in ("matmul", "dot", "inner"):
+    elif rule in (Rule.MATMUL, Rule.DOT, Rule.INNER):
         cands = _solve_exchange(step)
-    elif rule == "tensordot":
+    elif rule is Rule.TENSORDOT:
         cands = _solve_tensordot(step, values, out_demand, facts, max_solutions)
-    elif rule == "vecdot":
+    elif rule is Rule.VECDOT:
         cands = _solve_vecdot(step, values, out_demand, facts, max_solutions)
     else:
         return []
@@ -136,7 +137,7 @@ def _first_operand_shape(step: Step, values: Mapping[str | int, Shape]) -> Shape
     arg = None if name is None else _argument(step, name)
     if arg is None:
         return None
-    if step.rule in ("concatenate", "stack"):
+    if step.rule in (Rule.CONCATENATE, Rule.STACK):
         try:
             listed = _resolve(arg, values)
         except KeyError:
@@ -363,7 +364,7 @@ def _solve_reduce(
     """Solve `(axis, keepdims)` via DP subsequence alignment for any rank."""
     keepdims = bool(_argument(step, "keepdims", False))
     # An arg reduction takes one axis or all of them, never a tuple.
-    one_axis = step.rule == "arg_reduce"
+    one_axis = step.rule is Rule.ARG_REDUCE
     edits: list[Step] = []
     edits.append(_replace_fields(step, ("keepdims", not keepdims)))
     if in_shape is None or run_at(in_shape) is not None:
@@ -772,7 +773,7 @@ def _solve_join(
     first = _first_operand_shape(step, values)
     if first is None or run_at(first) is not None:
         return []
-    rank = len(first) + (1 if step.rule == "stack" else 0)
+    rank = len(first) + (1 if step.rule is Rule.STACK else 0)
     edits: list[Step] = []
     for axis in range(-rank, rank):
         edits.append(_replace_fields(step, ("axis", axis)))

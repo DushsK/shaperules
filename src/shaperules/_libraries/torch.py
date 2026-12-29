@@ -25,6 +25,8 @@ from dataclasses import replace
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from . import generated, raises
 from .numpy import INDEXING as NUMPY_INDEXING
 from .numpy import REDUCTIONS as NUMPY_REDUCTIONS
@@ -87,37 +89,56 @@ INDEXING = Indexing(
     slice_bounds=None,
 )
 
-_ONE_AXIS = frozenset({"max", "min", "prod", "median", "nanmedian", "quantile", "nanquantile", "percentile",
-                       "nanpercentile", "argmax", "argmin"})
+_ONE_AXIS = frozenset({
+    ReductionName.MAX, ReductionName.MIN, ReductionName.PROD, ReductionName.MEDIAN, ReductionName.NANMEDIAN,
+    ReductionName.QUANTILE, ReductionName.NANQUANTILE, ReductionName.PERCENTILE, ReductionName.NANPERCENTILE,
+    ReductionName.ARGMAX, ReductionName.ARGMIN,
+})
 """The reductions whose torch function takes one dim, not a tuple."""
 
-_EVERY_AXIS = frozenset({"sum", "nansum", "mean", "nanmean", "std", "var", "amax", "amin", "count_nonzero"})
+_EVERY_AXIS = frozenset({
+    ReductionName.SUM, ReductionName.NANSUM, ReductionName.MEAN, ReductionName.NANMEAN, ReductionName.STD,
+    ReductionName.VAR, ReductionName.AMAX, ReductionName.AMIN, ReductionName.COUNT_NONZERO,
+})
 """The reductions that reduce every axis for `dim=()`; `any` and `all` reduce none."""
 
-_NEEDS_ELEMENTS = frozenset({"max", "min", "amax", "amin", "argmax", "argmin"})
+_NEEDS_ELEMENTS = frozenset({
+    ReductionName.MAX, ReductionName.MIN, ReductionName.AMAX, ReductionName.AMIN,
+    ReductionName.ARGMAX, ReductionName.ARGMIN,
+})
 """The reductions torch refuses over axes that hold no element."""
 
-_ON_AN_AXIS = frozenset({"median", "nanmedian"})
+_ON_AN_AXIS = frozenset({ReductionName.MEDIAN, ReductionName.NANMEDIAN})
 """The reductions torch refuses over an axis given that holds no element, and that give NaN over every axis."""
 
-_ANY_EMPTY = frozenset({"quantile", "nanquantile", "percentile", "nanpercentile"})
+_ANY_EMPTY = frozenset({
+    ReductionName.QUANTILE, ReductionName.NANQUANTILE, ReductionName.PERCENTILE, ReductionName.NANPERCENTILE,
+})
 """The reductions torch refuses for an array that holds no element, whatever the axes."""
 
-_KEEPDIMS_NEED_AN_AXIS = frozenset({"max", "min", "median", "nanmedian", "prod"})
+_KEEPDIMS_NEED_AN_AXIS = frozenset({
+    ReductionName.MAX, ReductionName.MIN, ReductionName.MEDIAN, ReductionName.NANMEDIAN, ReductionName.PROD,
+})
 """The reductions whose torch function takes `keepdim` only beside `dim`."""
 
-_RANGE_FIRST = frozenset({"sum", "any", "all", "mean", "nanmean", "amax", "amin", "count_nonzero"})
+_RANGE_FIRST = frozenset({
+    ReductionName.SUM, ReductionName.ANY, ReductionName.ALL, ReductionName.MEAN, ReductionName.NANMEAN,
+    ReductionName.AMAX, ReductionName.AMIN, ReductionName.COUNT_NONZERO,
+})
 """The reductions that bring every axis into range before they look for one named twice; `std`, `var` and
 `nansum` look first, as torch's axes say."""
 
-_NO_KEEPDIMS = frozenset({"count_nonzero"})
+_NO_KEEPDIMS = frozenset({ReductionName.COUNT_NONZERO})
 """The reductions whose torch function has no `keepdim`."""
 
-_MISSING = frozenset({"average", "nanargmax", "nanargmin", "nanmax", "nanmin", "nanprod", "nanstd", "nanvar", "ptp"})
+_MISSING = frozenset({
+    ReductionName.AVERAGE, ReductionName.NANARGMAX, ReductionName.NANARGMIN, ReductionName.NANMAX,
+    ReductionName.NANMIN, ReductionName.NANPROD, ReductionName.NANSTD, ReductionName.NANVAR, ReductionName.PTP,
+})
 """NumPy's reductions torch has no counterpart for."""
 
 
-def _reduction(name: str) -> Reduction:
+def _reduction(name: ReductionName) -> Reduction:
     """torch's record of one reduction."""
     rule = NUMPY_REDUCTIONS[name]
     return replace(
@@ -240,7 +261,7 @@ TORCH = Library(
     python_int_words=None,
     ints_in_object_arrays=False,
     methods_refused=frozenset(),
-    operand_axes={"vecdot": 64},
+    operand_axes={Rule.VECDOT: 64},
     arguments=ARGUMENTS,
     raises=raises.TORCH,
 )

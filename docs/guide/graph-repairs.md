@@ -63,7 +63,7 @@ Edits name your own chain: `step`, `consumer` and every `Ref` in an edit are ste
 node 0 (matmul): args (Ref(to='x'), Ref(to='w')) -> (Ref(to='w'), Ref(to='x'))
 edge w -> node 0[0]: swapaxes(0, 1)
 >>> [step.rule for step in repair.chain.steps]
-['swapaxes', 'matmul']
+[<Rule.SWAPAXES: 'swapaxes'>, <Rule.MATMUL: 'matmul'>]
 
 ```
 

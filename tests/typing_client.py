@@ -5,6 +5,7 @@ import numpy as np
 
 import shaperules as sr
 from shaperules import cases, dims, layout
+from shaperules.chains import Chain, Ref, Step
 
 
 def main() -> None:
@@ -51,6 +52,18 @@ def main() -> None:
     assert str(sr.Facts().at_least("n", i1)) == "Facts(n >= 1)"
     assert str(sr.Facts().multiple_of("n", i2)) == "Facts(n % 2 == 0)"
     assert str(sr.Facts().rank_at_least("B", i1)) == "Facts(len(*B) >= 1)"
+
+    # 4. Enum vocabularies work wherever rule and operation names are accepted.
+    assert sr.Rule.MATMUL.value == "matmul"
+    assert sr.AdapterOp.RESHAPE.value == sr.Rule.RESHAPE.value
+    assert sr.Product.MATMUL.value == sr.Rule.MATMUL.value
+    assert sr.reduce_shape(sr.Reduction.SUM, (2, 3), i0) == sr.Known((3,))
+    assert sr.reduce_dtype(sr.Reduction.SUM, "int8") == sr.Known("int64")
+    assert sr.product_dtype(sr.Product.MATMUL, "int8", "uint8") == sr.Known("int16")
+    assert sr.product_dtype(sr.Rule.MATMUL, "int8", "uint8") == sr.Known("int16")
+    assert sr.fmt_shape(sr.repairs(sr.Rule.MATMUL, [("n", "k"), ("n", "k")], expect=("n", "n"))[0].result) == "(n, n)"
+    chain = Chain({"x": (2, 3)}, [Step(sr.Rule.TRANSPOSE, Ref("x"))])
+    assert sr.requires(chain).guard == cases.TRUE
 
 
 if __name__ == "__main__":

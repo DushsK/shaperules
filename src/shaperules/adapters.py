@@ -25,7 +25,6 @@ import math
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import StrEnum
 from operator import itemgetter
 from typing import Any, NamedTuple, Self, TypeAlias, cast
 
@@ -58,6 +57,7 @@ from .forms import PolyForm
 from .layout import Layout, Reshaped, Stride
 from .outcome import Known, Outcome, Unknown
 from .reshaping import reshape
+from .rules import AdapterOp, Rule
 
 _MAX_PLANS = 256
 """Most transport plans explored in one pass of the search."""
@@ -102,32 +102,6 @@ FactoredMode: TypeAlias = tuple[int, Counter[PolyForm]]
 """Uniform content-primitive factorization `(integer_content, symbolic_factor_counts)`."""
 
 
-class AdapterOp(StrEnum):
-    """Canonical view operations an adapter step can call.
-
-    Each member matches the corresponding `shaperules` shape rule name and
-    `Chain` step rule name.
-    """
-
-    TRANSPOSE = "transpose"
-    """Permute axes by an explicit axes tuple."""
-
-    SWAPAXES = "swapaxes"
-    """Exchange two axes."""
-
-    MOVEAXIS = "moveaxis"
-    """Move one axis to a new position."""
-
-    SQUEEZE = "squeeze"
-    """Remove axes proven to have size 1."""
-
-    EXPAND_DIMS = "expand_dims"
-    """Insert axes of size 1."""
-
-    RESHAPE = "reshape"
-    """Split or merge axes into a new shape."""
-
-
 @dataclass(frozen=True, slots=True, init=False)
 class AdapterStep:
     """One library-neutral view operation in an adapter pipeline.
@@ -140,7 +114,7 @@ class AdapterStep:
     op: AdapterOp
     args: tuple[Any, ...] = ()
 
-    def __init__(self, op: AdapterOp | str, args: Sequence[Any] = ()) -> None:
+    def __init__(self, op: AdapterOp | Rule | str, args: Sequence[Any] = ()) -> None:
         """Normalize `op` to an `AdapterOp` and `args` to a tuple.
 
         Raises:
@@ -156,7 +130,7 @@ class AdapterStep:
 
     def to_step(self, operand: Ref) -> Step:
         """Convert this step into a `shaperules.chains.Step` consuming `operand`."""
-        return Step(self.op.value, operand, *self.args)
+        return Step(Rule(self.op), operand, *self.args)
 
     def __str__(self) -> str:
         """Format this step in library-neutral syntax."""

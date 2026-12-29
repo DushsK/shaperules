@@ -39,10 +39,11 @@ from ._libraries.records import SeveralAxes
 from .dims import AnyDim, Run
 from .forms import PolyForm
 from .outcome import UnsupportedArgument
+from .rules import AdapterOp, Product, Reduction, Rule
 
 P = ParamSpec("P")
 R = TypeVar("R")
-
+_K = TypeVar("_K", bound=str)
 C_INT = 2**31
 """Axis, rank and small-count integer bound: `[-2**31, 2**31 - 1]`."""
 
@@ -311,9 +312,19 @@ def is_text(value: object) -> bool:
     return type(value) is str
 
 
+def is_reduction_name(value: object) -> bool:
+    """A reduction name, as a `Reduction` or exact `str`."""
+    return type(value) is str or type(value) is Reduction
+
+
+def is_product_name(value: object) -> bool:
+    """A product name, as a `Product`, `Rule`, or exact `str`."""
+    return type(value) is str or type(value) is Product or type(value) is Rule
+
+
 def is_rule(value: object) -> bool:
-    """A rule, by its name as text or as the function."""
-    return type(value) is str or callable(value)
+    """A rule, by a `Rule`, `AdapterOp`, its name as exact text, or as the function."""
+    return type(value) is str or type(value) is Rule or type(value) is AdapterOp or callable(value)
 
 
 def is_chain(value: object) -> bool:
@@ -440,7 +451,9 @@ INDEX_KEY = Kind(
 SLICE = Kind("slice", "a slice whose start, stop and step are None, integers in intp, forms or ANY", _is_slice)
 MASK = Kind("mask", "a Mask", is_mask)
 NAME = Kind("name", "a str", is_text)
-RULE = Kind("rule", "a rule's name as a str, or the rule itself", is_rule)
+REDUCTION_NAME = Kind("reduction name", "a Reduction or str", is_reduction_name)
+PRODUCT_NAME = Kind("product name", "a Product, Rule or str", is_product_name)
+RULE = Kind("rule", "a Rule, a rule's name as a str, or the rule itself", is_rule)
 CHAIN = Kind("chain", "a Chain", is_chain)
 LIMIT = Kind("int", "an int", _is_python_int)
 DTYPE = Kind(
@@ -465,64 +478,64 @@ SETTINGS = Kind(
 _SHAPED = {"shape": SHAPE, "facts": FACTS}
 _TWO = {"a": SHAPE, "b": SHAPE, "facts": FACTS}
 
-TABLE: dict[str, dict[str, Kind]] = {
+TABLE: dict[Rule, dict[str, Kind]] = {
     # Axes.
-    "arg_reduce": {**_SHAPED, "axis": AXES, "keepdims": KEEPDIMS},
-    "cumulative": {**_SHAPED, "axis": AXES},
-    "expand_dims": {**_SHAPED, "axis": AXES},
-    "moveaxis": {**_SHAPED, "source": AXES, "destination": AXES},
-    "normalize_axes": {"axis": AXES, "rank": INTEGER},
-    "normalize_axis": {"axis": AXES, "rank": INTEGER},
-    "reduce": {**_SHAPED, "axis": REDUCED_AXES, "keepdims": KEEPDIMS, "needs_elements": BOOL, "scalar_axis": BOOL},
-    "reduce_shape": {"name": NAME, **_SHAPED, "axis": REDUCED_AXES, "keepdims": KEEPDIMS},
-    "reduce_shape_names": {},
-    "squeeze": {**_SHAPED, "axis": AXES},
-    "swapaxes": {**_SHAPED, "axis1": AXES, "axis2": AXES},
-    "transpose": {**_SHAPED, "axes": TRANSPOSE_AXES},
+    Rule.ARG_REDUCE: {**_SHAPED, "axis": AXES, "keepdims": KEEPDIMS},
+    Rule.CUMULATIVE: {**_SHAPED, "axis": AXES},
+    Rule.EXPAND_DIMS: {**_SHAPED, "axis": AXES},
+    Rule.MOVEAXIS: {**_SHAPED, "source": AXES, "destination": AXES},
+    Rule.NORMALIZE_AXES: {"axis": AXES, "rank": INTEGER},
+    Rule.NORMALIZE_AXIS: {"axis": AXES, "rank": INTEGER},
+    Rule.REDUCE: {**_SHAPED, "axis": REDUCED_AXES, "keepdims": KEEPDIMS, "needs_elements": BOOL, "scalar_axis": BOOL},
+    Rule.REDUCE_SHAPE: {"name": REDUCTION_NAME, **_SHAPED, "axis": REDUCED_AXES, "keepdims": KEEPDIMS},
+    Rule.REDUCE_SHAPE_NAMES: {},
+    Rule.SQUEEZE: {**_SHAPED, "axis": AXES},
+    Rule.SWAPAXES: {**_SHAPED, "axis1": AXES, "axis2": AXES},
+    Rule.TRANSPOSE: {**_SHAPED, "axes": TRANSPOSE_AXES},
     # Broadcasting and the matrix product.
-    "broadcast": {"shapes": OPERAND, "facts": FACTS},
-    "broadcast_arrays": {"shapes": OPERAND, "facts": FACTS},
-    "broadcast_pair": {"a": SIZE, "b": SIZE, "facts": FACTS},
-    "broadcast_to": {**_SHAPED, "target": NEW_SHAPE},
-    "clip": {"a": SHAPE, "a_min": SHAPE_OR_NONE, "a_max": SHAPE_OR_NONE, "facts": FACTS},
-    "match_pair": {"a": SIZE, "b": SIZE, "facts": FACTS},
-    "matmul": _TWO,
-    "where": {"condition": SHAPE, "x": SHAPE, "y": SHAPE, "facts": FACTS},
+    Rule.BROADCAST: {"shapes": OPERAND, "facts": FACTS},
+    Rule.BROADCAST_ARRAYS: {"shapes": OPERAND, "facts": FACTS},
+    Rule.BROADCAST_PAIR: {"a": SIZE, "b": SIZE, "facts": FACTS},
+    Rule.BROADCAST_TO: {**_SHAPED, "target": NEW_SHAPE},
+    Rule.CLIP: {"a": SHAPE, "a_min": SHAPE_OR_NONE, "a_max": SHAPE_OR_NONE, "facts": FACTS},
+    Rule.MATCH_PAIR: {"a": SIZE, "b": SIZE, "facts": FACTS},
+    Rule.MATMUL: _TWO,
+    Rule.WHERE: {"condition": SHAPE, "x": SHAPE, "y": SHAPE, "facts": FACTS},
     # Other products.
-    "dot": _TWO,
-    "inner": _TWO,
-    "outer": _TWO,
-    "tensordot": {**_TWO, "axes": TENSORDOT_AXES},
-    "vecdot": {**_TWO, "axis": AXES},
+    Rule.DOT: _TWO,
+    Rule.INNER: _TWO,
+    Rule.OUTER: _TWO,
+    Rule.TENSORDOT: {**_TWO, "axes": TENSORDOT_AXES},
+    Rule.VECDOT: {**_TWO, "axis": AXES},
     # Reshaping and joining.
-    "column_stack": {"shapes": SHAPES, "facts": FACTS},
-    "concatenate": {"shapes": SHAPES, "axis": AXES, "facts": FACTS},
-    "dstack": {"shapes": SHAPES, "facts": FACTS},
-    "hstack": {"shapes": SHAPES, "facts": FACTS},
-    "reshape": {**_SHAPED, "newshape": NEW_SHAPE},
-    "stack": {"shapes": SHAPES, "axis": AXES, "facts": FACTS},
-    "vstack": {"shapes": SHAPES, "facts": FACTS},
+    Rule.COLUMN_STACK: {"shapes": SHAPES, "facts": FACTS},
+    Rule.CONCATENATE: {"shapes": SHAPES, "axis": AXES, "facts": FACTS},
+    Rule.DSTACK: {"shapes": SHAPES, "facts": FACTS},
+    Rule.HSTACK: {"shapes": SHAPES, "facts": FACTS},
+    Rule.RESHAPE: {**_SHAPED, "newshape": NEW_SHAPE},
+    Rule.STACK: {"shapes": SHAPES, "axis": AXES, "facts": FACTS},
+    Rule.VSTACK: {"shapes": SHAPES, "facts": FACTS},
     # Other functions.
-    "argpartition": {**_SHAPED, "kth": KTH, "axis": AXES},
-    "diff": {**_SHAPED, "n": INTEGER, "axis": AXES, "prepend": SHAPE_OR_NONE, "append": SHAPE_OR_NONE},
-    "function_shape": {"name": NAME, "operands": Kind("operand or size", f"{SHAPE.forms}, or {SIZE.forms}",
-                                                      lambda value: is_shape(value) or is_size(value)),
-                       "settings": SETTINGS, "facts": FACTS},
-    "like": {**_SHAPED, "new_shape": NEW_SHAPE_OR_NONE},
-    "pad": {**_SHAPED, "pad_width": PAD_WIDTH, "mode": NAME},
-    "partition": {**_SHAPED, "kth": KTH, "axis": AXES},
-    "repeat": {**_SHAPED, "repeats": COUNTS, "axis": AXES},
-    "searchsorted": {"a": SHAPE, "v": SHAPE, "facts": FACTS},
-    "tile": {**_SHAPED, "reps": COUNTS},
+    Rule.ARGPARTITION: {**_SHAPED, "kth": KTH, "axis": AXES},
+    Rule.DIFF: {**_SHAPED, "n": INTEGER, "axis": AXES, "prepend": SHAPE_OR_NONE, "append": SHAPE_OR_NONE},
+    Rule.FUNCTION_SHAPE: {"name": NAME, "operands": Kind("operand or size", f"{SHAPE.forms}, or {SIZE.forms}",
+                                                         lambda value: is_shape(value) or is_size(value)),
+                          "settings": SETTINGS, "facts": FACTS},
+    Rule.LIKE: {**_SHAPED, "new_shape": NEW_SHAPE_OR_NONE},
+    Rule.PAD: {**_SHAPED, "pad_width": PAD_WIDTH, "mode": NAME},
+    Rule.PARTITION: {**_SHAPED, "kth": KTH, "axis": AXES},
+    Rule.REPEAT: {**_SHAPED, "repeats": COUNTS, "axis": AXES},
+    Rule.SEARCHSORTED: {"a": SHAPE, "v": SHAPE, "facts": FACTS},
+    Rule.TILE: {**_SHAPED, "reps": COUNTS},
     # Indexing.
-    "argwhere": {"mask": MASK, "facts": FACTS},
-    "flatnonzero": {"mask": MASK, "facts": FACTS},
-    "index": {**_SHAPED, "key": INDEX_KEY},
-    "nonzero": {"mask": MASK, "facts": FACTS},
-    "slice_length": {"size": SIZE, "item": SLICE, "facts": FACTS},
+    Rule.ARGWHERE: {"mask": MASK, "facts": FACTS},
+    Rule.FLATNONZERO: {"mask": MASK, "facts": FACTS},
+    Rule.INDEX: {**_SHAPED, "key": INDEX_KEY},
+    Rule.NONZERO: {"mask": MASK, "facts": FACTS},
+    Rule.SLICE_LENGTH: {"size": SIZE, "item": SLICE, "facts": FACTS},
     # Repairs and chains.
-    "repairs": {"rule": RULE, "operands": SHAPES, "expect": SHAPE_OR_NONE, "axis": AXES, "facts": FACTS},
-    "repair_graph": {
+    Rule.REPAIRS: {"rule": RULE, "operands": SHAPES, "expect": SHAPE_OR_NONE, "axis": AXES, "facts": FACTS},
+    Rule.REPAIR_GRAPH: {
         "chain": CHAIN,
         "expect": SHAPE_OR_NONE,
         "facts": FACTS,
@@ -531,8 +544,8 @@ TABLE: dict[str, dict[str, Kind]] = {
         "allow_guarded": BOOL,
         "max_candidates": LIMIT,
     },
-    "requires": {"chain": CHAIN, "facts": FACTS, "expect": SHAPE_OR_NONE, "max_paths": LIMIT, "no_copy": BOOL},
-    "synthesize_adapter": {
+    Rule.REQUIRES: {"chain": CHAIN, "facts": FACTS, "expect": SHAPE_OR_NONE, "max_paths": LIMIT, "no_copy": BOOL},
+    Rule.SYNTHESIZE_ADAPTER: {
         "source": SHAPE,
         "expect": SHAPE,
         "facts": FACTS,
@@ -541,17 +554,17 @@ TABLE: dict[str, dict[str, Kind]] = {
         "max_candidates": LIMIT,
     },
     # Element types.
-    "can_cast": {"source": DTYPE, "target": DTYPE, "casting": CASTING},
-    "product_dtype": {"name": DTYPE_NAME, "a": DTYPE, "b": DTYPE},
-    "reduce_dtype": {"name": DTYPE_NAME, "dtype": DTYPE},
-    "result_type": {"operands": DTYPE},
-    "ufunc_dtype": {"name": DTYPE_NAME, "operands": DTYPE, "operator": BOOL},
-    "ufunc_dtypes": {"name": DTYPE_NAME, "operands": DTYPE, "operator": BOOL},
-    "ufunc_method_dtype": {"name": DTYPE_NAME, "dtype": DTYPE},
-    "ufunc_names": {},
-    "ufunc_arity": {"name": DTYPE_NAME},
-    "reduction_names": {},
-    "product_names": {},
+    Rule.CAN_CAST: {"source": DTYPE, "target": DTYPE, "casting": CASTING},
+    Rule.PRODUCT_DTYPE: {"name": PRODUCT_NAME, "a": DTYPE, "b": DTYPE},
+    Rule.REDUCE_DTYPE: {"name": REDUCTION_NAME, "dtype": DTYPE},
+    Rule.RESULT_TYPE: {"operands": DTYPE},
+    Rule.UFUNC_DTYPE: {"name": DTYPE_NAME, "operands": DTYPE, "operator": BOOL},
+    Rule.UFUNC_DTYPES: {"name": DTYPE_NAME, "operands": DTYPE, "operator": BOOL},
+    Rule.UFUNC_METHOD_DTYPE: {"name": DTYPE_NAME, "dtype": DTYPE},
+    Rule.UFUNC_NAMES: {},
+    Rule.UFUNC_ARITY: {"name": DTYPE_NAME},
+    Rule.REDUCTION_NAMES: {},
+    Rule.PRODUCT_NAMES: {},
 }
 """Each public rule's parameters, by name, and the kind of each: what the gate takes for it."""
 
@@ -647,7 +660,7 @@ def narrowing(library: Library) -> Mapping[Kind, Kind]:
         narrower[TRANSPOSE_AXES] = _restricted(
             TRANSPOSE_AXES, f"None, or a tuple or list of integers ({_AXIS_INT})", _not_one_axis,
         )
-    if "broadcast" not in library.functions.int_as_shape:
+    if Rule.BROADCAST not in library.functions.int_as_shape:
         forms = f"a shape (a tuple or list of {_SIZES}, or text), or an int in [-2**63, 2**63 - 1]"
         narrower[OPERAND] = _restricted(OPERAND, forms, _shape_or_int)
     return MappingProxyType(narrower)
@@ -669,7 +682,7 @@ class _Layout:
     keywords: frozenset[str]
 
 
-def _layout(rule: str, function: Callable[..., Any], table: Mapping[str, Mapping[str, Kind]] = TABLE) -> _Layout:
+def _layout(rule: _K, function: Callable[..., Any], table: Mapping[_K, Mapping[str, Kind]]) -> _Layout:
     kinds = table[rule]
     positional: list[tuple[int, str]] = []
     keywords: set[str] = set()
@@ -728,12 +741,13 @@ class Gate:
     """
 
     def __init__(
-        self, rule: str, function: Callable[..., Any], table: Mapping[str, Mapping[str, Kind]] = TABLE,
+        self, rule: _K, function: Callable[..., Any], table: Mapping[_K, Mapping[str, Kind]],
         label: str | None = None,
     ) -> None:
-        self.rule = rule
-        self._label = rule if label is None else label
-        self._table = table
+        self.rule: str = rule.value if isinstance(rule, Rule) else rule
+        self._key = rule
+        self._label = self.rule if label is None else label
+        self._table: Mapping[Any, Mapping[str, Kind]] = table
         self._layout = _layout(rule, function, table)
         self.made: dict[Library, Check] = {}
         self.base = self.of(NUMPY)
@@ -743,7 +757,7 @@ class Gate:
         found = self.made.get(library)
         if found is None:
             narrower = narrowing(library)
-            row = self._table[self.rule]
+            row = self._table[self._key]
             kinds = {argument: narrower.get(kind, kind) for argument, kind in row.items()}
             suffix = "" if library is NUMPY else f" under {library.name}"
             where = {argument: suffix for argument, kind in kinds.items() if kind is not row[argument]}
@@ -755,15 +769,15 @@ class Gate:
         self.of(library)(args, kwargs)
 
 
-def checker(rule: str, function: Callable[..., Any]) -> Gate:
+def checker(rule: Rule | str, function: Callable[..., Any]) -> Gate:
     """The gate of `rule`, whose signature is `function`'s: see `Gate`."""
-    return Gate(rule, function)
+    return Gate(Rule(rule), function, TABLE)
 
 
 def _decorate(
-    function: Callable[P, R], table: Mapping[str, Mapping[str, Kind]], label: str | None = None
+    key: _K, function: Callable[P, R], table: Mapping[_K, Mapping[str, Kind]], label: str | None = None
 ) -> Callable[P, R]:
-    gate = Gate(function.__name__, function, table, label=label)
+    gate = Gate(key, function, table, label=label)
     made, base, get = gate.made, gate.base, LIBRARY.get
 
     @functools.wraps(function)
@@ -778,12 +792,12 @@ def _decorate(
 
 def gated(function: Callable[P, R]) -> Callable[P, R]:
     """Put the gate in front of a public rule: each call's arguments are checked before the rule is asked."""
-    return _decorate(function, TABLE)
+    return _decorate(Rule(function.__name__), function, TABLE)
 
 
 def gated_layout(function: Callable[P, R]) -> Callable[P, R]:
     """Put the gate in front of a public function of `shaperules.layout`."""
-    return _decorate(function, LAYOUT_TABLE, label=f"layout.{function.__name__}")
+    return _decorate(function.__name__, function, LAYOUT_TABLE, label=f"layout.{function.__name__}")
 
 
 def gate_of(function: Callable[..., Any]) -> Gate | None:

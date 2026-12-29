@@ -58,6 +58,8 @@ from .dims import (
 )
 from .facts import Facts, uses_facts
 from .outcome import Known, Outcome, Refused, Unknown, refused
+from .rules import Reduction as ReductionName
+from .rules import Rule
 
 if TYPE_CHECKING:
     Axis: TypeAlias = _AxisInt | Sequence[_AxisInt] | None
@@ -197,22 +199,24 @@ def reduce(
         TypeError: When an axis is not an integer. A bool is not one.
     """
     library = LIBRARY.get()
-    spelled = several_axes("reduce", axis)
+    spelled = several_axes(Rule.REDUCE, axis)
     if spelled is not None:
         return spelled
     # NumPy's reductions written in C convert `keepdims` before the axes.
-    kept = keepdims_read("reduce", keepdims)
+    kept = keepdims_read(Rule.REDUCE, keepdims)
     if isinstance(kept, (Refused, Unknown)):
         return kept
     in_turn = library.axes.reduce_repeated_axis is not RepeatedAxisOrder.RANGE_FIRST
-    wide = wide_axes("reduce", axis, _rank(shape, axis), in_turn)
+    wide = wide_axes(Rule.REDUCE, axis, _rank(shape, axis), in_turn)
     if wide is not None:
         return wide
     keepdims = kept
     return _family(library, False, shape, axis, keepdims, _reduce(shape, axis, keepdims, needs_elements, scalar_axis))
 
 
-_ARG_REDUCTIONS = frozenset({"argmax", "argmin", "nanargmax", "nanargmin"})
+_ARG_REDUCTIONS: frozenset[ReductionName] = frozenset({
+    ReductionName.ARGMAX, ReductionName.ARGMIN, ReductionName.NANARGMAX, ReductionName.NANARGMIN,
+})
 """The reductions `arg_reduce` stands for; `reduce` stands for the others."""
 
 
@@ -377,12 +381,12 @@ def arg_reduce(
     """
     if axis is not None and not _is_one_axis(axis):
         return refused("axis-not-integer", "argmax and argmin take one axis", "TypeError")
-    if ravelled("arg_reduce", axis):
+    if ravelled(Rule.ARG_REDUCE, axis):
         axis = None
-    wide = wide_axes("arg_reduce", axis)
+    wide = wide_axes(Rule.ARG_REDUCE, axis)
     if wide is not None:
         return wide
-    kept = keepdims_read("arg_reduce", keepdims)
+    kept = keepdims_read(Rule.ARG_REDUCE, keepdims)
     if isinstance(kept, (Refused, Unknown)):
         return kept
     keepdims = kept
@@ -402,13 +406,14 @@ def reduce_shape_names() -> tuple[str, ...]:
     Returns:
         The names, sorted.
     """
-    return tuple(sorted(current().reductions))
+    return tuple(sorted(str(name) for name in current().reductions))
 
 
 @gated
 @uses_facts
 def reduce_shape(
-    name: str, shape: ShapeLike | str, axis: Axis = None, keepdims: bool = False, *, facts: Facts | None = None
+    name: ReductionName | str, shape: ShapeLike | str, axis: Axis = None, keepdims: bool = False,
+    *, facts: Facts | None = None,
 ) -> Outcome[Shape]:
     """The shape of a reduction, by the name NumPy gives it.
 
@@ -454,14 +459,15 @@ def reduce_shape(
         'reduce-empty'
     """
     library = LIBRARY.get()
+    raw = str(name)
     plans = _PLANS.get(library)
-    plan = (_plans(library) if plans is None else plans).get(name)
+    plan = (_plans(library) if plans is None else plans).get(raw)
     if plan is None:
-        return Unknown(f"reduction {name!r} is not covered")
-    rule = f"reduce_shape:{name}"
-    answer = _reduce_shape(name, plan, rule, shape, axis, keepdims)
+        return Unknown(f"reduction {raw!r} is not covered")
+    rule = f"{Rule.REDUCE_SHAPE}:{raw}"
+    answer = _reduce_shape(raw, plan, rule, shape, axis, keepdims)
     if rule in library.arguments.empty_in_c:
-        return _empty_in_c(name, shape, axis, keepdims, answer)
+        return _empty_in_c(raw, shape, axis, keepdims, answer)
     return answer
 
 
@@ -555,7 +561,7 @@ def _reduce_shape(
     return answer if plan.plain else _after(name, plan, shape, axis, keepdims, answer)
 
 
-_IN_C = "reduce_shape:nanmean"
+_IN_C = f"{Rule.REDUCE_SHAPE}:{ReductionName.NANMEAN}"
 """The reduction NumPy's `nanmedian` and the `nan` quantiles hand an empty array to (`Arguments.empty_in_c`)."""
 
 
@@ -666,7 +672,7 @@ _PLANS: dict[Library, dict[str, _Plan]] = {}
 def _plans(library: Library) -> dict[str, _Plan]:
     plans = _PLANS.get(library)
     if plans is None:
-        plans = _PLANS[library] = {name: _plan(rule) for name, rule in library.reductions.items()}
+        plans = _PLANS[library] = {str(name): _plan(rule) for name, rule in library.reductions.items()}
     return plans
 
 
@@ -810,11 +816,11 @@ def cumulative(shape: ShapeLike | str, axis: _AxisInt | None = None, *, facts: F
         The operand's shape with an axis, else one axis holding every element.
     """
     operand = ranked(shape)
-    if ravelled("cumulative", axis):
+    if ravelled(Rule.CUMULATIVE, axis):
         axis = None
     if axis is None:
         return Known((prod(operand),))
-    wide = one_axis("cumulative", axis) or wide_axes("cumulative", axis)
+    wide = one_axis(Rule.CUMULATIVE, axis) or wide_axes(Rule.CUMULATIVE, axis)
     if wide is not None:
         return wide
     if not operand:
@@ -911,12 +917,12 @@ def swapaxes(shape: ShapeLike | str, axis1: _AxisInt, axis2: _AxisInt, *, facts:
     operand = list(as_shape(shape))
     converts = LIBRARY.get().arguments.c_integers is not None
     for axis in (axis1, axis2):
-        wide = one_axis("swapaxes", axis, allow_none=False)
+        wide = one_axis(Rule.SWAPAXES, axis, allow_none=False)
         if wide is None and converts:
             # NumPy converts both axes to a C int, in turn, before it brings either into range: a float raises
             # TypeError there.
             _index(axis)
-        wide = wide or wide_axes("swapaxes", axis)
+        wide = wide or wide_axes(Rule.SWAPAXES, axis)
         if wide is not None:
             return wide
     if not operand and LIBRARY.get().axes.zero_d is ZeroDAxis.RANK_ONE:
@@ -966,13 +972,13 @@ def moveaxis(
         return refused(
             "moveaxis-alike", "moveaxis: source and destination are both one axis or both sequences", "TypeError"
         )
-    spelled = several_axes("moveaxis", source) or several_axes("moveaxis", destination)
+    spelled = several_axes(Rule.MOVEAXIS, source) or several_axes(Rule.MOVEAXIS, destination)
     if spelled is not None:
         return spelled
     at = run_at(operand)
     one_axis_read = not operand and library_axes.zero_d is ZeroDAxis.RANK_ONE
     if at is not None or one_axis_read:
-        wide = wide_axes("moveaxis", source) or wide_axes("moveaxis", destination)
+        wide = wide_axes(Rule.MOVEAXIS, source) or wide_axes(Rule.MOVEAXIS, destination)
         if wide is not None:
             return wide
     if one_axis_read:
@@ -998,12 +1004,12 @@ def moveaxis(
     # destinations.
     if source is None:
         return refused("axis-not-integer", "moveaxis takes an integer or sequence of axes, not NoneType", "TypeError")
-    sources = wide_axes("moveaxis", source, len(operand)) or _normalize_axes(_listed(source), len(operand))
+    sources = wide_axes(Rule.MOVEAXIS, source, len(operand)) or _normalize_axes(_listed(source), len(operand))
     if isinstance(sources, Refused):
         return sources
     if destination is None:
         return refused("axis-not-integer", "moveaxis takes an integer or sequence of axes, not NoneType", "TypeError")
-    targets = wide_axes("moveaxis", destination, len(operand)) or _normalize_axes(_listed(destination), len(operand))
+    targets = wide_axes(Rule.MOVEAXIS, destination, len(operand)) or _normalize_axes(_listed(destination), len(operand))
     if isinstance(targets, Refused):
         return targets
     if len(sources) != len(targets):
@@ -1061,7 +1067,7 @@ def squeeze(shape: ShapeLike | str, axis: Axis = None, *, facts: Facts | None = 
         listing = ", ".join(fmt(d) for d in doubtful)
         answer = Unknown(f"an axis is removed only when its size is 1: {listing}", Known(tuple(kept)))
         return later(answer, pieces)
-    spelled = several_axes("squeeze", axis) or wide_axes("squeeze", axis, len(operand), True)
+    spelled = several_axes(Rule.SQUEEZE, axis) or wide_axes(Rule.SQUEEZE, axis, len(operand), True)
     if spelled is not None:
         return spelled
     wanted = axis if operand else _no_axes(axis, True)
@@ -1154,11 +1160,11 @@ def expand_dims(
         return refused(
             "axis-not-integer", "expand_dims takes an integer or sequence of axes, not NoneType", "TypeError"
         )
-    spelled = several_axes("expand_dims", axis)
+    spelled = several_axes(Rule.EXPAND_DIMS, axis)
     if spelled is None:
         # The axes are counted in the result, of as many more axes as are named.
         rank = None if run_at(operand) is not None else len(operand) + len(axes_listed(axis))
-        spelled = wide_axes("expand_dims", axis, rank)
+        spelled = wide_axes(Rule.EXPAND_DIMS, axis, rank)
     if spelled is not None:
         return spelled
     answer = _expand_dims(operand, axis)
