@@ -1443,8 +1443,8 @@ def test_expanded_bounded_matches_and_stops_at_limit() -> None:
 def test_index_always_negative_formula_never_produces_empty_split(
     sl: slice, given: sr.Facts | None
 ) -> None:
-    # Issue #316: `a - 5 - a*a` is negative for every `a`, so `_tidy` drops all slice cases.
-    answer = sr.index(("a - 5 - a*a",), sl, facts=given)
+    # Issue #316: `a - 5 - a*a*a` is negative for every `a`, so `_tidy` drops all slice cases.
+    answer = sr.index(("a - 5 - a*a*a",), sl, facts=given)
     if isinstance(answer, Unknown) and answer.cases is not None:
         assert all(part.cases for part in answer.cases.splits)
 
@@ -1459,7 +1459,7 @@ def test_split_and_cases_under_reject_or_guard_empty_splits() -> None:
     empty = Cases((Split(()),))
     assert empty.under(sr.Facts()) == empty
     # Non-empty case list whose entries all fail `_tidy` falls back to the first answer.
-    impossible = Case(compare("a - 5 - a*a", ">=", 0), Known((sr.dim("a"),)))
+    impossible = Case(compare("a - 5 - a*a*a", ">=", 0), Known((sr.dim("a"),)))
     assert split((impossible,)) == Known((sr.dim("a"),))
 
 

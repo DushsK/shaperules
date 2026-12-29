@@ -570,6 +570,25 @@ class Facts:
                 low = orig_low
             if orig_high is not None and (high is None or orig_high < high):
                 high = orig_high
+        if isinstance(value, PolyForm) and value._depth == 0:
+            quad = forms._univariate_quadratic(value)
+            if quad is not None:
+                q_low, q_high = forms._quadratic_bounds(
+                    quad[1], quad[2], quad[3], self._low.get(quad[0], 0), self._high.get(quad[0])
+                )
+                if q_low is not None and (low is None or q_low > low):
+                    low = q_low
+                if q_high is not None and (high is None or q_high < high):
+                    high = q_high
+            else:
+                if low is None:
+                    q_low = forms._quadratic_lower_bound(value)
+                    if q_low is not None:
+                        low = q_low
+                if high is None:
+                    neg_low = forms._quadratic_lower_bound(forms.neg(value))
+                    if neg_low is not None:
+                        high = -neg_low
         if isinstance(value, PolyForm) and within:
             for swapped in _swaps(value, within, lower=True):
                 found, _, _ = _interval(swapped, self._low, self._high)

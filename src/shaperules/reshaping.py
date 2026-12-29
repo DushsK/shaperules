@@ -261,6 +261,15 @@ def _reshape(operand: Sizes, asked: Sequence[Dim | None], wanted: str) -> Outcom
         # value. NumPy raises either way.
         return Refused(mismatch)
     reduced = None if isinstance(rest, int) else _reduce_quotient(total, rest)
+    if reduced is None and not isinstance(rest, int) and known is not None and known._fixed:
+        allowed = {*names(total), *names(rest)}
+        for fixed_total, fixed_rest in known._ways(total, rest):
+            if isinstance(fixed_total, AnyDim) or isinstance(fixed_rest, (AnyDim, int)):
+                continue
+            cand = _reduce_quotient(fixed_total, fixed_rest)
+            if cand is not None and set(names(cand[0])) <= allowed and set(names(cand[1])) <= allowed:
+                reduced = cand
+                break
     if reduced is not None and _never_divides(reduced[1], reduced[2]):
         # After cancelling a common factor, the remaining integer divisor never divides the numerator:
         # `(6, b)` into `(4, b, -1)` gives `3 / 2` where `b >= 1`, and refuses `b == 0` too.
@@ -270,7 +279,14 @@ def _reshape(operand: Sizes, asked: Sequence[Dim | None], wanted: str) -> Outcom
         if factored is False:
             return Refused(mismatch)
         if factored is not None:
-            return Known(filled(factored))
+            hole, positive = factored
+            if positive:
+                return Known(filled(hole))
+            pos_check = exact_div(rest, _content(rest)) or rest
+            return with_cases(
+                Unknown(f"reshape: {fmt(rest)} must not be 0 for -1 to have a value", Known(filled(hole))),
+                [partial(_two_cases, compare, (pos_check, ">=", 1), Known(filled(hole)), Refused(mismatch))],
+            )
     reason = f"reshape: {fmt(total)} elements must divide by {fmt(rest)}"
     if _fewer_when_large(total, rest):
         # Fewer elements than the other sizes hold, and some, wherever no name is 0 or 1: 1 element into
@@ -314,9 +330,15 @@ def _reduce_quotient(total: Dim, rest: Dim) -> tuple[Dim, Dim, int] | None:
     return base, q, k
 
 
-def _factored_reshape(total: Dim, rest: Dim, known: Facts) -> Dim | Literal[False] | None:
-    """Resolve `-1` when `rest` is `k * base` and `known`'s divisors or equalities settle `total / rest`."""
+def _factored_reshape(total: Dim, rest: Dim, known: Facts) -> tuple[Dim, bool] | Literal[False] | None:
+    """Resolve `-1` when `rest` is `k * base` and `known`'s divisors or equalities settle `total / rest`.
+
+    Returns `(hole, True)` when `rest >= 1` is proven, `(hole, False)` when the
+    quotient is valid wherever `rest >= 1` but `rest` may be 0, `False` when
+    the reshape is never valid, or None when unresolved.
+    """
     allowed = {*names(total), *names(rest)}
+    pending: Dim | None = None
     for num, den in dict.fromkeys(((total, rest), *known._ways(total, rest))):
         if isinstance(num, AnyDim) or isinstance(den, AnyDim):
             continue
@@ -334,11 +356,14 @@ def _factored_reshape(total: Dim, rest: Dim, known: Facts) -> Dim | Literal[Fals
         verdict = _divides(q, k, known)
         if verdict is False:
             return False
-        if verdict is True and at_least(den, 1) and (isinstance(q, AnyDim) or never_negative(q)):
+        if verdict is True and (isinstance(q, AnyDim) or never_negative(q)):
             hole = floordiv(q, k)
             if not isinstance(hole, AnyDim) and set(names(hole)) <= allowed:
-                return hole
-    return None
+                if at_least(den, 1):
+                    return hole, True
+                if pending is None:
+                    pending = hole
+    return None if pending is None else (pending, False)
 
 
 def _two_cases(
@@ -556,7 +581,10 @@ def _never_divides(total: Dim, divisor: int) -> bool:
     if isinstance(total, int):
         return total % divisor != 0
     if isinstance(total, PolyForm):
-        return all(c % divisor == 0 for m, c in total.terms if m) and forms.constant(total) % divisor != 0
+        if all(c % divisor == 0 for m, c in total.terms if m) and forms.constant(total) % divisor != 0:
+            return True
+        if divisor > 1 and total._depth == 0 and any(len(m) > 1 for m, _ in total.terms):
+            return forms.poly_divides_residues(total, divisor) is False
     return False
 
 
