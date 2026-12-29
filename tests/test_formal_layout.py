@@ -471,10 +471,10 @@ def test_tier2_coprime_strides() -> None:
     c = L.Layout((2,), (3,), 0)
     d = L.Layout((2,), (5,), 2)
     assert L.overlap(c, d) == Known(False)
-    # {0, 3} vs {1, 3}: overlap at 3 -> must NOT prove disjoint.
+    # {0, 3} vs {1, 3}: overlap at 3 -> must NOT prove disjoint; Diophantine solver proves Known(True).
     e = L.Layout((2,), (2,), 1)
     assert _smt.prove_layouts_disjoint(c, e) is False
-    assert isinstance(L.overlap(c, e), Unknown)
+    assert L.overlap(c, e) == Known(True)
     # Symbolic with upper bound: {0, 3, ..., 3*(n-1)} vs {1, 6, ..., 1+5*(n-1)}.
     # Disjoint for n <= 2 ({0, 3} vs {1, 6}), overlap at n = 3 (6 == 6).
     sym_a = L.Layout(("n",), (3,), 0)
