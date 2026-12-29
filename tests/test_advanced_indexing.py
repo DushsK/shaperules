@@ -464,6 +464,102 @@ def test_a_slice_whose_bound_is_a_size_reads_it_as_numpy_does() -> None:
 
 
 @numpy_only
+def test_slices_between_two_sizes_434() -> None:
+    # Issue #434: distinct non-axis names do not tie to 0, and products of names do not collide with the axis size.
+    m, k, b = sr.dim("m"), sr.dim("k"), sr.dim("b")
+    ordered = sr.Facts().at_most("m", "k")
+    for item, expected in (
+        (slice(m, k), "k - m"),
+        (slice(m, k, 2), "(k - m + 1)//2"),
+        (slice(m, k, 3), "(k - m + 2)//3"),
+        (slice(k, m, -1), "k - m"),
+        (slice(k, m, -2), "(k - m + 1)//2"),
+    ):
+        answer = sr.index(("n",), item, facts=ordered)
+        want = sr.dim(expected)
+        assert isinstance(answer, Unknown) and answer.likely == Known((want,)), (item, answer)
+        assert sr.fmt(want) in answer.reason and "is long enough" in answer.reason, answer
+        for sizes in ({"n": 100, "m": 3, "k": 60}, {"n": 100, "m": 10, "k": 17}):
+            real = slice(
+                _bound_value(item.start, sizes),
+                _bound_value(item.stop, sizes),
+                item.step,
+            )
+            assert np.empty(sizes["n"])[real].shape == (_bound_value(want, sizes),), (item, sizes)
+
+    bounded = ordered.at_most("k", "n")
+    assert sr.index(("n",), slice(m, k), facts=bounded) == Known((sr.dim("k - m"),))
+    assert sr.index(("n",), slice(m, k, 2), facts=bounded) == Known((sr.dim("(k - m + 1)//2"),))
+
+    for item, expected in (
+        (slice(sr.dim("i*b"), sr.dim("(i+1)*b")), "b"),
+        (slice(sr.dim("i*b"), sr.dim("(i+1)*b"), 2), "(b + 1)//2"),
+        (slice(sr.dim("i*b"), sr.dim("(i+1)*b"), 3), "(b + 2)//3"),
+        (slice(sr.dim("(i+1)*b"), sr.dim("i*b"), -1), "b"),
+        (slice(sr.dim("(i+1)*b"), sr.dim("i*b"), -2), "(b + 1)//2"),
+        (slice(sr.dim("i*h*w"), sr.dim("(i+1)*h*w")), "h*w"),
+    ):
+        answer = sr.index(("n",), item)
+        want = sr.dim(expected)
+        assert isinstance(answer, Unknown) and answer.likely == Known((want,)), (item, answer)
+        assert sr.fmt(want) in answer.reason and "is long enough" in answer.reason, answer
+        sizes = {"n": 1000, "i": 3, "b": 17, "h": 4, "w": 5}
+        real = slice(_bound_value(item.start, sizes), _bound_value(item.stop, sizes), item.step)
+        assert np.empty(sizes["n"])[real].shape == (_bound_value(want, sizes),), (item, sizes)
+
+    # Without facts comparing the bounds, there is no single likely reading (not (0,) and not "long enough").
+    for shape, item in (
+        (("n",), slice(m, k)),
+        (("n",), slice(k, m)),
+        (("n",), slice(sr.dim("2*m"), k)),
+        (("n",), slice(sr.dim("2*m"), sr.dim("3*k"))),
+        (("n",), slice(sr.dim("3*m"), sr.dim("2*k"))),
+        (("n",), slice(m, k, 2)),
+        (("n",), slice(k, m, -1)),
+        (("n",), slice(k, m, -2)),
+        (("n + m",), slice(sr.dim("n"), m)),
+        (("n",), slice(sr.dim("k - m"), None)),
+        (("n",), slice(None, sr.dim("k - m"))),
+    ):
+        answer = sr.index(shape, item)
+        assert isinstance(answer, Unknown), (shape, item, answer)
+        assert answer.likely is None and answer.best() is None, (shape, item, answer)
+        assert "selects 0" not in answer.reason and "long enough" not in answer.reason, answer
+        assert "depends on how its bounds compare" in answer.reason, answer
+
+    assert sr.index(("n",), slice(sr.dim("k - m"), sr.dim("k - m"))) == Known((0,))
+    shifted = sr.index(("n",), slice(sr.dim("k - m"), None), facts=ordered)
+    assert isinstance(shifted, Unknown) and shifted.likely == Known((sr.dim("n + m - k"),)), shifted
+
+    # Bounded names still determine sign when one side is capped below the other.
+    ans_low_m = sr.index(("n",), slice(m, k), facts=sr.Facts().at_most("m", 5))
+    assert isinstance(ans_low_m, Unknown) and ans_low_m.likely == Known((sr.dim("k - m"),)), ans_low_m
+    ans_low_k = sr.index(("n",), slice(m, k), facts=sr.Facts().at_most("k", 5))
+    assert isinstance(ans_low_k, Unknown) and ans_low_k.likely == Known((0,)), ans_low_k
+    ans_both = sr.index(("n",), slice(m, k), facts=sr.Facts().at_most("m", 5).at_most("k", 5))
+    assert isinstance(ans_both, Unknown) and ans_both.likely is None, ans_both
+    ans_5_k = sr.index(("n",), slice(5, k))
+    assert isinstance(ans_5_k, Unknown) and ans_5_k.likely == Known((sr.dim("k - 5"),)), ans_5_k
+    ans_k_5 = sr.index(("n",), slice(k, 5))
+    assert isinstance(ans_k_5, Unknown) and ans_k_5.likely == Known((0,)), ans_k_5
+
+    # layout.index propagates undecided bounds and settled batch slices consistently.
+    lay = sr.layout.c_order(("n",))
+    lay_batch = sr.layout.index(lay, slice(sr.dim("i*b"), sr.dim("(i+1)*b")))
+    assert isinstance(lay_batch, Unknown) and lay_batch.likely == Known(
+        sr.layout.Layout((b,), (1,), sr.dim("i*b"))
+    )
+    lay_ordered = sr.layout.index(lay, slice(m, k), facts=ordered)
+    assert isinstance(lay_ordered, Unknown) and lay_ordered.likely == Known(
+        sr.layout.Layout((sr.dim("k - m"),), (1,), m)
+    )
+    lay_open = sr.layout.index(lay, slice(m, k))
+    assert isinstance(lay_open, Unknown) and lay_open.likely is None
+    lay_either = sr.layout.index(lay, slice(sr.dim("k - m"), None))
+    assert isinstance(lay_either, Unknown) and lay_either.likely is None
+
+
+@numpy_only
 def test_a_bound_past_intp_is_unsupported() -> None:
     with pytest.raises(sr.UnsupportedArgument):
         sr.partition(("n",), 2**63)

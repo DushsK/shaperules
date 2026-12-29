@@ -12,7 +12,7 @@ integer form.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from . import forms
 from ._cases import split
@@ -36,6 +36,9 @@ from .dims import (
 )
 from .forms import PolyForm
 from .outcome import Known, Outcome, Refused, Unknown
+
+if TYPE_CHECKING:
+    from .facts import Facts
 
 
 def one_axis(item: object) -> int:
@@ -107,31 +110,138 @@ def slice_count(size: int, item: slice) -> int:
     return (start - stop - step - 1) // -step if start > stop else 0
 
 
-def on_a_long_axis(value: Dim, size: Dim) -> int:
-    """The value of a formula where the axis is long: its size's names far larger than the other names."""
-    if not isinstance(value, PolyForm):
-        return value if isinstance(value, int) else 1
+def _max_floor_div(form: PolyForm) -> int:
+    """The largest divisor among the floored divisions inside `form`, or 1 when there are none."""
+    best = 1
+    for mono, _ in form.terms:
+        for atom in mono:
+            if isinstance(atom, forms.Floor):
+                best = max(best, atom.div, _max_floor_div(atom.inner))
+    return best
+
+
+def _align(value: int, name: str, facts: Facts | None, *, high: int | None = None) -> int:
+    """Move `value` to a nearby integer satisfying `name`'s lower, upper, divisor and excluded facts."""
+    if facts is None:
+        return value
+    low = facts._low.get(name, 0)
+    step = facts._divisors.get(name, 1)
+    excluded = facts._excluded.get(name, ())
+    if high is not None and value > high:
+        candidate = high - (high % step)
+        while candidate >= low and candidate in excluded:
+            candidate -= step
+        return candidate if candidate >= low else low
+    candidate = max(value, low)
+    if step > 1 and candidate % step != 0:
+        candidate += step - (candidate % step)
+    while candidate in excluded:
+        candidate += step
+    if high is not None and candidate > high:
+        candidate = high - (high % step)
+        while candidate >= low and candidate in excluded:
+            candidate -= step
+        return candidate if candidate >= low else low
+    return candidate
+
+
+def _long_axis_sign(value: Dim, size: Dim, *, zero_positive: bool = False) -> int | None:
+    """The sign of `value` where the axis is long, or None when it is not settled.
+
+    Returns 1 when `value` is positive on a long axis (or non-negative when
+    `zero_positive=True`), -1 when it is at most 0 (or negative when
+    `zero_positive=True`), and None when the probes disagree or cannot
+    satisfy the active facts. Axis names sit far above products of other
+    names so `i*b` does not collide with `n`, and distinct free names are
+    probed asymmetrically so `k - m` does not cancel to 0.
+    """
+    if isinstance(value, AnyDim):
+        return None
+    if isinstance(value, int):
+        return 1 if (value >= 0 if zero_positive else value > 0) else -1
+    if zero_positive:
+        if never_negative(value):
+            return 1
+        if never_positive(add(value, 1)):
+            return -1
+    else:
+        if never_positive(value):
+            return -1
+        if never_negative(value):
+            return 1
     facts = ACTIVE.get()
     if facts is not None:
         simplified = facts.simplify(value)
-        if not isinstance(simplified, PolyForm):
-            return simplified if isinstance(simplified, int) else 1
+        if isinstance(simplified, AnyDim):
+            return None
+        if isinstance(simplified, int):
+            return 1 if (simplified >= 0 if zero_positive else simplified > 0) else -1
         value = simplified
     axis = set(forms.names(size))
-    values: dict[str, int] = {}
+    max_const = max((abs(c) for _, c in value.terms), default=1)
+    max_div = _max_floor_div(value)
+    max_deg = min(max((len(mono) for mono, _ in value.terms), default=1), 4)
+    bounded: list[tuple[str, int, int]] = []
+    axis_free: list[tuple[str, int]] = []
+    other_free: list[tuple[str, int]] = []
     for name in forms.names(value):
-        wanted = 1 << 20 if name in axis else 1 << 10
-        if facts is not None:
-            low = facts._low.get(name, 0)
-            high = facts._high.get(name)
-            wanted = max(wanted, low)
-            if high is not None:
-                wanted = min(wanted, high)
-        values[name] = wanted
-    return forms.evaluate(value, values)
+        low = 0 if facts is None else facts._low.get(name, 0)
+        high = None if facts is None else facts._high.get(name)
+        if high is not None:
+            bounded.append((name, low, high))
+        elif name in axis:
+            axis_free.append((name, low))
+        else:
+            other_free.append((name, low))
+    const_scale = max_const * max_div
+    boost = max(1 << 10, const_scale << 2)
+    max_bounded_high = max((h for _, _, h in bounded), default=0)
+    max_other_low = max((lo for _, lo in other_free), default=0)
+    other_base = max(1 << 10, max_other_low, max_bounded_high << 10, const_scale << 10)
+    other_high = (other_base ** max_deg) * boost
+    other_peak = other_high if len(other_free) >= 2 else other_base
+    max_axis_low = max((lo for _, lo in axis_free), default=0)
+    axis_base = max(
+        1 << 60,
+        max_axis_low,
+        ((other_peak ** max_deg) * boost) if other_free else (other_base * boost),
+    )
+    axis_high = (axis_base ** max_deg) * boost
+    base: dict[str, int] = {}
+    for name, _ in axis_free:
+        base[name] = _align(axis_base, name, facts)
+    for name, _ in other_free:
+        base[name] = _align(other_base, name, facts)
+    for name, _, high in bounded:
+        base[name] = _align(high, name, facts, high=high)
+    probes: list[dict[str, int]] = [base]
+    if len(axis_free) >= 2:
+        for name, _ in axis_free:
+            probes.append({**base, name: _align(axis_high, name, facts)})
+    if len(other_free) >= 2:
+        for name, _ in other_free:
+            probes.append({**base, name: _align(other_high, name, facts)})
+    if bounded:
+        for name, low, high in bounded:
+            probes.append({**base, name: _align(low, name, facts, high=high)})
+        if len(bounded) >= 2:
+            probes.append({**base, **{name: _align(low, name, facts, high=high) for name, low, high in bounded}})
+    signs: set[int] = set()
+    for probe in probes:
+        if facts is not None and not facts.holds(probe):
+            continue
+        evaluated = forms.evaluate(value, probe)
+        signs.add((1 if evaluated >= 0 else -1) if zero_positive else ((evaluated > 0) - (evaluated < 0)))
+        if 1 in signs and -1 in signs:
+            return None
+    if 1 in signs:
+        return 1
+    if -1 in signs:
+        return -1
+    return None
 
 
-def bound_at(size: Dim, bound: Dim | None, forward: bool, default: Dim) -> tuple[Dim, bool]:
+def bound_at(size: Dim, bound: Dim | None, forward: bool, default: Dim) -> tuple[Dim | None, bool]:
     """Where a start or a stop falls on an axis of `size`, and whether that formula holds at every size.
 
     A positive step clamps the bound to `[0, size]`, a negative one to
@@ -139,7 +249,8 @@ def bound_at(size: Dim, bound: Dim | None, forward: bool, default: Dim) -> tuple
     first)` below. `default` is where a bound of None falls. A bound that
     is a formula of either sign, such as `n - 1` or `-k`, is read with the
     sign it has on a long axis, and is not certain; so is one whose clamp
-    depends on the size.
+    depends on the size. Where that sign is not settled on a long axis,
+    the bound is None.
     """
     if bound is None:
         return default, True
@@ -152,23 +263,41 @@ def bound_at(size: Dim, bound: Dim | None, forward: bool, default: Dim) -> tuple
         if never_positive(room):
             return upper, True
         # Past the end of the axis where the bound's names are large beside it, as `m` is for an axis of 3.
-        return (upper if on_a_long_axis(room, size) < 0 else bound), False
+        room_sign = _long_axis_sign(room, size, zero_positive=True)
+        if room_sign is None:
+            return None, False
+        return (upper if room_sign < 0 else bound), False
     moved = add(size, bound)
     below = sub(moved, lower)
     if never_positive(bound) and never_positive(below):
         # At the first place, or before the start of the axis, as `-2*n` is for `n`: clamped there either way.
         return lower, True
     either = not never_positive(add(bound, 1))
-    if either and on_a_long_axis(bound, size) >= 0:
-        # Of either sign, and not negative on a long axis, `k - 1`: read as it is there, clamped to the axis.
-        return (upper if on_a_long_axis(sub(upper, bound), size) < 0 else bound), False
+    if either:
+        bound_sign = _long_axis_sign(bound, size, zero_positive=True)
+        if bound_sign is None:
+            return None, False
+        if bound_sign > 0:
+            # Of either sign, and not negative on a long axis, `k - 1`: read as it is there, clamped to the axis.
+            room = sub(upper, bound)
+            if never_negative(room):
+                return bound, False
+            if never_positive(room):
+                return upper, False
+            room_sign = _long_axis_sign(room, size, zero_positive=True)
+            if room_sign is None:
+                return None, False
+            return (upper if room_sign < 0 else bound), False
     # Negative, or of either sign and negative on a long axis, `-k` or `1 - k`: counted from the end.
     if never_negative(below):
         return moved, not either
     if never_positive(below):
         return lower, not either
     # Before the start of a long axis, as `-n` of `n - 1` is, the bound is clamped to the first place.
-    return (lower if on_a_long_axis(below, size) < 0 else moved), False
+    below_sign = _long_axis_sign(below, size, zero_positive=True)
+    if below_sign is None:
+        return None, False
+    return (lower if below_sign < 0 else moved), False
 
 
 def length(size: Dim, item: slice) -> Outcome[Dim]:
@@ -203,6 +332,11 @@ def length(size: Dim, item: slice) -> Outcome[Dim]:
     if first_sure and first == (size if forward else -1):
         # The start is past the axis at every size, as `a` of at least 1 is for an axis of 1.
         return Known(0)
+    if first is None or last is None:
+        one = _sized_split(size, start, stop, stride)
+        if isinstance(one, Known):
+            return Known(one.value[0])
+        return Unknown(f"the slice of an axis of size {fmt(size)} depends on how its bounds compare", None)
     span = sub(last, first) if forward else sub(first, last)
     if isinstance(span, AnyDim):
         return Unknown(f"the slice of an axis of size {fmt(size)} has no formula", Known(ANY))
@@ -214,7 +348,13 @@ def length(size: Dim, item: slice) -> Outcome[Dim]:
             return Known(count)
         if never_positive(span):
             return Known(0)
-    crossed = never_positive(span) or on_a_long_axis(span, size) <= 0
+    span_sign = _long_axis_sign(span, size)
+    if span_sign is None:
+        one = _sized_split(size, start, stop, stride)
+        if isinstance(one, Known):
+            return Known(one.value[0])
+        return Unknown(f"the slice of an axis of size {fmt(size)} depends on how its bounds compare", None)
+    crossed = span_sign < 0
     if crossed or isinstance(count, int):
         # One length at every size is likely here, as for a start past the end: the cases say whether.
         one = _sized_split(size, start, stop, stride)
@@ -484,6 +624,8 @@ def _crossed(start: Dim | None, stop: Dim | None, stride: int) -> bool:
     """
     if start is None or stop is None:
         return False
+    if start == stop and not isinstance(start, AnyDim):
+        return True
     if not never_positive(sub(stop, start) if stride > 0 else sub(start, stop)):
         return False
     if never_negative(start) and never_negative(stop):
