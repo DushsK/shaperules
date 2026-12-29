@@ -1650,8 +1650,9 @@ def _first(size: Dim, item: slice, step: Dim) -> Outcome[Stride]:
         return Known(add(size, start))
     where, sure = _slices.bound_at(size, start, forward, 0 if forward else add(size, -1))
     if sure:
+        assert where is not None
         return Known(where)
-    if not forward and where == -1:
+    if where is not None and not forward and where == -1:
         # Before the start of a long axis read backward: nothing is selected, and NumPy places that at 0.
         where = 0
     assert start is not None
@@ -1661,7 +1662,7 @@ def _first(size: Dim, item: slice, step: Dim) -> Outcome[Stride]:
         reason = f"the slice starts at {fmt(add(size, start))} only when that is not negative"
     else:
         reason = f"the slice starts at {fmt(start)} only when that is not negative"
-    return Unknown(reason, Known(where))
+    return Unknown(reason, None if where is None else Known(where))
 
 
 def _moved(layout: Layout, rule: Callable[[Sizes], Outcome[Shape]]) -> Outcome[Layout]:
