@@ -2118,6 +2118,32 @@ def test_the_shape_of_an_inverted_mask_is_the_callers() -> None:
         assert pre.complete and pre.guard == compare(sr.dims.mul("d", "h"), "==", p)
 
 
+def test_mask_with_fresh_length_keeps_its_guard() -> None:
+    """A `Mask` given an explicit `sr.fresh` length closes `requires` instead of staying open (#438)."""
+    rows = sr.fresh("rows")
+    explicit = sr.Mask(("p",), rows)
+    unnamed = sr.Mask(("p",))
+    for mask, should_close in (
+        (explicit, True),
+        (copy.copy(explicit), True),
+        (copy.deepcopy(explicit), True),
+        (pickle.loads(pickle.dumps(explicit)), True),
+        (unnamed, False),
+        (~unnamed, False),
+        (copy.copy(unnamed), False),
+        (copy.deepcopy(unnamed), False),
+        (pickle.loads(pickle.dumps(unnamed)), False),
+        (pickle.loads(pickle.dumps(~unnamed)), False),
+    ):
+        chain = Chain({"x": ("p", "d")}, [Step("index", Ref("x"), mask)])
+        pre = sr.requires(chain, expect=(3, "d"))
+        assert pre.complete is should_close
+        if should_close:
+            assert pre.open == () and pre.guard == compare(rows, "==", 3)
+        else:
+            assert pre.open and pre.guard == FALSE
+
+
 def test_dataclasses_replace_on_step() -> None:
     # Issue #361: dataclasses.replace passed args= and kwargs= as rule keywords.
     step = Step("matmul", Ref("x"), Ref("w"))

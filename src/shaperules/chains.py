@@ -652,7 +652,8 @@ def _minted(chain: Chain) -> frozenset[str]:
         name
         for step in chain.steps
         for mask in _masks((step.args, *step.kwargs.values()))
-        for name in set(names(mask.length)).difference(*map(names, mask.shape)) if "#" in name
+        if mask._minted
+        for name in set(names(mask.length)).difference(*map(names, mask.shape))
     }
     return frozenset(lengths.difference(*(names(shape) for shape in chain.inputs.values()))) if lengths else frozenset()
 

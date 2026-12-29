@@ -349,6 +349,19 @@ def test_broadcast_to_with_runs() -> None:
     apart = sr.broadcast_to(("*B", 2), ("*C", 3))
     assert isinstance(apart, Unknown) and apart.likely.refusal.kind == "broadcast-to"  # type: ignore[union-attr]
     assert sr.broadcast_to(("*B", 2), ("*B", 3)).refusal.kind == "broadcast-to"  # type: ignore[union-attr]
+    # Axes before a trailing run that cannot stretch at any valid length (#438).
+    for src, dst, facts in (
+        ((3, "*B"), (1,), None),
+        ((3, 4, "*B"), (5, 6), None),
+        ((3, "*B"), (2, 4), None),
+        (("n", "*B"), ("n+1",), None),
+        ((3, "*B", 5), (2, 3, 5), sr.Facts().rank_at_least("B", 1)),
+    ):
+        ans = sr.broadcast_to(src, dst, facts=facts)
+        assert isinstance(ans, Unknown) and isinstance(ans.likely, Refused), (src, dst, ans)
+        assert ans.likely.refusal.kind == "broadcast-to-rank", (src, dst, ans)
+    assert sr.broadcast_to((3, "*B"), (2, 3)).likely == Known((2, 3))
+    assert sr.broadcast_to((3, "*B"), (3,)).likely == Known((3,))
 
 
 @numpy_only
@@ -498,6 +511,10 @@ def _zeros(shapes: list[tuple[int, ...]]) -> list[np.ndarray[Any, Any]]:
     (lambda s: sr.broadcast_to(s[0], (1, 1)), lambda s: np.broadcast_to(*_zeros(s), (1, 1)), [("*B", 0, 5)],
      "broadcast-to-rank"),
     (lambda s: sr.broadcast_to(s[0], (3, 1, 1)), lambda s: np.broadcast_to(*_zeros(s), (3, 1, 1)), [("*B", 0, 5)],
+     "broadcast-to-rank"),
+    (lambda s: sr.broadcast_to(s[0], (1,)), lambda s: np.broadcast_to(*_zeros(s), (1,)), [(3, "*B")],
+     "broadcast-to-rank"),
+    (lambda s: sr.broadcast_to(s[0], (5, 6)), lambda s: np.broadcast_to(*_zeros(s), (5, 6)), [(3, 4, "*B")],
      "broadcast-to-rank"),
     # The target's run: too many axes for a short one, sizes that never stretch for a long one.
     (lambda s: sr.broadcast_to(s[0], s[1]), lambda s: np.broadcast_to(np.zeros(s[0]), s[1]), [(5, 2), ("*T", 3)],
