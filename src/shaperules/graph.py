@@ -49,7 +49,7 @@ from ._demand import (
     solve_step_edits,
 )
 from ._gate import gated
-from .adapters import Adapter, _shapes_equal, _synthesize_adapter_bound
+from .adapters import Adapter, _reshape_mixes_axes, _shapes_equal, _synthesize_adapter_bound
 from .axes import normalize_axes
 from .cases import FALSE, TRUE, AllOf, AnyOf, Condition, all_of, any_of
 from .chains import (
@@ -74,6 +74,7 @@ from .dims import (
     AnyDim,
     Dim,
     Run,
+    RunNotModelled,
     Shape,
     ShapeLike,
     Sizes,
@@ -95,6 +96,7 @@ from .indexing import IntArray, Mask
 from .layout import Layout, c_order
 from .outcome import Known, Outcome, Unknown
 from .repairs import _fits, _matches, _one_spelling, _ones, _open_run
+from .reshaping import _asked, _one_size
 
 _MAX_STATES = 512
 """Maximum number of drafts expanded in one search."""
@@ -120,7 +122,7 @@ _LEADING_PATHS = 4
 Edit: TypeAlias = "StepEdit | EdgeEdit"
 """One repair edit: an in-place argument change or an edge-adapter insertion."""
 
-RepairOrder: TypeAlias = tuple["_Proof", bool, int, bool, bool, int, bool, int, int, bool, int, str]
+RepairOrder: TypeAlias = tuple["_Proof", bool, int, bool, int, bool, int, bool, int, int, bool, int, str]
 """Deterministic sort key for a `GraphRepair`."""
 
 ShapeList: TypeAlias = tuple[Shape, ...]
@@ -385,13 +387,14 @@ def repair_graph(
 
     Returns:
         Repairs sorted by: proven before conditional, fewer edits, `StepEdit`
-        before `EdgeEdit`, adapters that keep the axes before those that mix
-        them (`Adapter.mixes_axes`), adapter view class (`Known(True)` before
-        `Unknown` before `Known(False)`), input-name preservation, minimal
-        node disturbance, no extra size-1 axes, earliest edited step index,
-        and canonical edit text. Of the conditional repairs of one candidate,
-        the first 4 are ranked so, and the others come after those of every
-        other candidate.
+        before `EdgeEdit`, edits keeping the shape asked for by `reshape` or
+        `broadcast_to`, adapters and `reshape` edits that keep the axes before
+        those that mix them (`Adapter.mixes_axes`), adapter view class
+        (`Known(True)` before `Unknown` before `Known(False)`), input-name
+        preservation, minimal node disturbance, no extra size-1 axes, earliest
+        edited step index, and canonical edit text. Of the conditional repairs
+        of one candidate, the first 4 are ranked so, and the others come after
+        those of every other candidate.
 
     Raises:
         TypeError: When `chain` is not a `Chain`, or `facts` is neither `Facts`
@@ -1041,7 +1044,7 @@ class _Search:
         shapes = (*self.chain.inputs.values(), *(() if self.wanted is None else (self.wanted,)))
         input_names = {n for shape in self.chain.inputs.values() for n in (*names(shape), *run_names(shape))}
         most_ones = max(map(_ones, shapes), default=0)
-        nearest: dict[tuple[Any, ...], tuple[tuple[int, int, str], _Found]] = {}
+        nearest: dict[tuple[Any, ...], tuple[tuple[int, int, int, str], _Found]] = {}
         for one in found:
             changes = self.changes(one.draft)
             key = (
@@ -1053,7 +1056,9 @@ class _Search:
             ])
             if key not in nearest or distance < nearest[key][0]:
                 nearest[key] = distance, one
-        order = functools.partial(_repair_order, user=self.user, input_names=input_names, most_ones=most_ones)
+        order = functools.partial(
+            _repair_order, user=self.user, input_names=input_names, most_ones=most_ones, facts=self.facts
+        )
         serial = itertools.count()
         heap: list[tuple[RepairOrder, int, _Found | GraphRepair]] = [
             (order(one, self.changes(one.draft), ()), next(serial), one) for _, one in nearest.values()
@@ -1600,32 +1605,78 @@ def _with_item(value: Any, path: tuple[int | str, ...], new_ref: Ref | Shape) ->
     return tuple(items) if isinstance(value, tuple) else items
 
 
+def _asked_shape(step: Step) -> tuple[Dim | None, ...] | None:
+    """The shape `step` asks for (`reshape` or `broadcast_to`), with `None` for `-1`, or `None` if unavailable."""
+    if step.rule == "reshape":
+        newshape = _argument(step, "newshape", _MISSING)
+        if newshape is _MISSING or newshape is None:
+            return None
+        try:
+            return tuple(_asked(newshape))
+        except (RunNotModelled, TypeError, ValueError):
+            return None
+    if step.rule == "broadcast_to":
+        target = _argument(step, "target", _MISSING)
+        if target is _MISSING or target is None:
+            return None
+        try:
+            parsed = as_shape((target,) if _one_size(target) else target)
+        except (TypeError, ValueError):
+            return None
+        return None if run_at(parsed) is not None else cast("tuple[Dim, ...]", parsed)
+    return None
+
+
+def _matches_asked(out_shape: Shape, asked: Sequence[Dim | None], facts: Facts | None) -> bool:
+    """Whether `out_shape` matches `asked`, letting a single `None` (`-1`) match any non-run size."""
+    if len(out_shape) != len(asked) or asked.count(None) > 1:
+        return False
+    return all(
+        want is None or (not isinstance(got, Run) and equal(got, want, facts))
+        for got, want in zip(out_shape, asked, strict=True)
+    )
+
+
 def _repair_order(
-    found: _Found, changes: Sequence[_Change], edits: Sequence[Edit], user: Draft, input_names: set[str], most_ones: int
+    found: _Found,
+    changes: Sequence[_Change],
+    edits: Sequence[Edit],
+    user: Draft,
+    input_names: set[str],
+    most_ones: int,
+    facts: Facts | None = None,
 ) -> RepairOrder:
     """The rank of the repair of `found` that makes `edits`, or without them a rank none of its repairs is before."""
     adapters = [edit.adapter for edit in edits if isinstance(edit, EdgeEdit)]
-    # An adapter that mixes axes has the right shape and other elements in it, so it may hide the fault.
+    # An adapter or reshape that mixes axes has the right shape and other elements in it, so it may hide the fault.
     mixes_axes = any(adapter.mixes_axes for adapter in adapters)
     views = [adapter.view for adapter in adapters]
     edge_view_rank = max([(0 if view.value else 2) if isinstance(view, Known) else 1 for view in views], default=0)
+    other_shape = 0
     lost = 0
     rank_change = 0
     for change in changes:
         if change.fed is not None:
+            other_shape += 1
             continue
+        before = user[change.step].step
         reads = user[change.step].reads
         in_shape = found.values.get(reads[0][1].to, ()) if reads else ()
         out_shape = found.values[change.step]
+        asked = _asked_shape(before)
+        if asked is None or not _matches_asked(out_shape, asked, facts):
+            other_shape += 1
+        if before.rule == "reshape" and _reshape_mixes_axes(in_shape, out_shape, facts):
+            mixes_axes = True
         lost += len(set(_shape_names(in_shape)) - set(_shape_names(out_shape)))
-        rank_change += abs(len(out_shape) - len(in_shape))
+        rank_change += abs(len(out_shape) - (len(in_shape) if asked is None else len(asked)))
     result = found.values[len(user) - 1]
     kept = input_names <= {*names(result), *run_names(result)}
     # Paths past the first few of a candidate come last, so that one candidate cannot fill `max_candidates`.
     crowded = found.position >= _LEADING_PATHS
     return (
-        found.proof, crowded, len(changes), any(change.fed is not None for change in changes), mixes_axes,
-        edge_view_rank, not kept, lost, rank_change, _ones(result) > most_ones,
+        found.proof, crowded, len(changes), any(change.fed is not None for change in changes), other_shape,
+        mixes_axes, edge_view_rank, not kept, lost, rank_change, _ones(result) > most_ones,
         min((change.step for change in changes), default=0), "; ".join(map(str, edits)),
     )
 
@@ -1777,25 +1828,39 @@ def _format_key_arg(value: Any) -> str:
     return repr(value)
 
 
-def _distance(steps: Sequence[tuple[Step, Step]]) -> tuple[int, int, str]:
+def _only_tuple(old: Any, new: Any) -> bool:
+    """Whether `new` is `old` rewritten only as a tuple (from a list or a single size)."""
+    if not isinstance(new, tuple):
+        return False
+    if isinstance(old, list) and _text(tuple(old)) == _text(new):
+        return True
+    return _one_size(old) and len(new) == 1 and _text(old) == _text(new[0])
+
+
+def _distance(steps: Sequence[tuple[Step, Step]]) -> tuple[int, int, int, str]:
     """How far edited calls are from what the user wrote, to choose between two ways to write the same calls.
 
-    Fewer changed arguments are nearer, then those in the user's own style:
-    no axis from the end and no -1 where he wrote none, and no None for an
-    argument he gave.
+    Fewer changed arguments are nearer, then keeping the values written (turning
+    only a list or a single size into a tuple), then those in the user's own
+    style: no axis from the end and no -1 where he wrote none, and no None for
+    an argument he gave.
     """
     changed = [field for before, after in steps for field in _changed_fields(before, after)]
+    reworded = sum(not _only_tuple(old, new) for _, old, new in changed)
     foreign = sum(
         (new is None and old is not None) + ("-" in _text(new) and "-" not in _text(old)) for _, old, new in changed
     )
-    return len(changed), foreign, "; ".join(_text(new) for _, _, new in changed)
+    return len(changed), reworded, foreign, "; ".join(_text(new) for _, _, new in changed)
 
 
 def _format_shape_arg(value: Any) -> str:
     """Format a shape-like step argument cleanly without exposing raw `PolyForm`, `Run`, or `AnyDim` reprs."""
     if isinstance(value, (tuple, list)):
         try:
-            return fmt_shape(as_shape(value))
+            shape = as_shape(value)
         except (TypeError, ValueError):
             return _format_arg(value)
+        if isinstance(value, list):
+            return "[" + ", ".join(fmt(d) for d in shape) + "]"
+        return fmt_shape(shape)
     return _format_arg(value)
