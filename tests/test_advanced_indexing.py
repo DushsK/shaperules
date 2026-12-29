@@ -807,3 +807,75 @@ def test_a_bool_selects_one_element_or_none_beside_index_arrays() -> None:
     assert isinstance(answer, Unknown) and answer.likely == Known((2, 5)), answer
     assert numpy_answer((5, 5), (sr.IntArray((2,)), sr.Mask((), 1))) == (2, 5)
     assert isinstance(numpy_answer((5, 5), (sr.IntArray((2,)), sr.Mask((), 0))), IndexError)
+
+
+@numpy_only
+def test_facts_pinned_and_symbolic_slice_steps_265() -> None:
+    dims = sr.dims
+    Facts = sr.Facts
+    # Pinned symbolic step (reproducer #1).
+    assert sr.index(("n",), slice(None, None, dims.sym("k")), facts=Facts().equal("k", 2)) == Known(
+        (dims.parse("(n+1)//2"),)
+    )
+    assert sr.index(("n",), slice(None, None, dims.sym("k")), facts=Facts().at_least("k", 2).at_most("k", 2)) == Known(
+        (dims.parse("(n+1)//2"),)
+    )
+    assert sr.index(("n",), slice(None, None, dims.sub("a", "b")), facts=Facts().equal("a", dims.add("b", 2))) == Known(
+        (dims.parse("(n+1)//2"),)
+    )
+    # Pinned zero step refuses in index and raises ValueError in slice_length.
+    zero_step = sr.index(("n",), slice(None, None, dims.sym("k")), facts=Facts().equal("k", 0))
+    assert isinstance(zero_step, Refused) and zero_step.refusal.kind == "slice-step-zero"
+    with pytest.raises(ValueError, match="slice step cannot be zero"):
+        sr.slice_length("n", slice(None, None, dims.sym("k")), facts=Facts().equal("k", 0))
+    # Pinned negative step in index and layout.index.
+    assert sr.index(("n",), slice(None, None, dims.neg("k")), facts=Facts().equal("k", 1)) == Known((dims.sym("n"),))
+    lay = sr.layout.c_order(("n",))
+    neg_lay = sr.layout.index(lay, slice(None, None, dims.neg("k")), facts=Facts().equal("k", 1))
+    assert isinstance(neg_lay, Known) and neg_lay.value.shape == (dims.sym("n"),)
+    assert neg_lay.value.strides == (-1,)
+    # Provable symbolic steps (reproducer #2 and divmod cases).
+    assert sr.index(("n",), slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 1)) == Known((1,))
+    assert sr.index(("2*n",), slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 1)) == Known((2,))
+    assert sr.index(("m*n",), slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 1)) == Known(
+        (dims.sym("m"),)
+    )
+    assert sr.index(("2*n + 1",), slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 1)) == Known((3,))
+    assert sr.index(("2*n - 1",), slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 2)) == Known((2,))
+    assert sr.index(("3*n",), slice(None, None, dims.dim("2*n")), facts=Facts().at_least("n", 1)) == Known((2,))
+    assert sr.index(("n*n",), slice(None, None, dims.dim("n + 1"))) == Known((dims.sym("n"),))
+    assert sr.index(("2*n",), slice(None, None, dims.neg("n")), facts=Facts().at_least("n", 1)) == Known((2,))
+    # layout.index inherits Known for provable positive symbolic steps.
+    lay2 = sr.layout.c_order(("2*n",))
+    sym_lay = sr.layout.index(lay2, slice(None, None, dims.sym("n")), facts=Facts().at_least("n", 1))
+    assert isinstance(sym_lay, Known) and sym_lay.value.shape == (2,)
+    assert sym_lay.value.strides == (dims.sym("n"),)
+    # Soundness guard: step that may be 0 must remain Unknown even on an empty axis.
+    assert isinstance(sr.index((0,), slice(None, None, dims.sym("k"))), Unknown)
+    assert sr.index((0,), slice(None, None, dims.sym("k")), facts=Facts().at_least("k", 1)) == Known((0,))
+    assert sr.index((0,), slice(None, None, dims.sym("k")), facts=Facts().not_equal("k", 0)) == Known((0,))
+    assert isinstance(sr.index(("n",), slice(None, None, dims.sym("n"))), Unknown)
+    assert isinstance(sr.index(("n",), slice(1, None, dims.sym("n")), facts=Facts().at_least("n", 1)), Unknown)
+
+
+@numpy_only
+def test_divisor_and_excluded_slice_bounds_265() -> None:
+    Facts = sr.Facts
+    # Reproducer #3: parity-constrained even axis sizes.
+    assert sr.index(("2*n",), slice(-1, 1)) == Known((0,))
+    assert sr.index(("n",), slice(-1, 1), facts=Facts().multiple_of("n", 2)) == Known((0,))
+    # Related divisor, backward-slice, excluded-value, and power cases.
+    assert sr.index(("3*n",), slice(-1, 2)) == Known((0,))
+    assert sr.index(("2*n",), slice(0, -2, -1)) == Known((0,))
+    assert sr.index(("n",), slice(-1, 1), facts=Facts().not_equal("n", 1)) == Known((0,))
+    assert sr.index(("2*n + 3*m",), slice(-1, 1)) == Known((0,))
+    # Unreachable parity and non-square branches are omitted from length_split.
+    from shaperules import _slices
+
+    split = _slices.length_split(sr.dim("2*n"), slice(-2, 2))
+    assert split is not None and not isinstance(split, (Known, Refused))
+    assert len(split.cases) == 2
+    assert {case.then for case in split.cases} == {Known((0,)), Known((sr.dim("4 - 2*n"),))}
+    sq_split = _slices.length_split(sr.dim("n*n"), slice(-2, 3))
+    assert sq_split is not None and not isinstance(sq_split, (Known, Refused))
+    assert all(case.then != Known((2,)) for case in sq_split.cases)

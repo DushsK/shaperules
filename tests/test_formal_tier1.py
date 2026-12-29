@@ -828,6 +828,169 @@ def test_slices_difference_size_under_facts() -> None:
         _check_slice_against_z3(size, start, stop, step, facts=facts)
 
 
+def _z3_adjust_indices_claim(z3: Any, size: Any, start: Any | None, stop: Any | None, step: Any, target: Any) -> Any:
+    """Division-free Z3 formula asserting `target == PySlice_AdjustIndices(size, start, stop, step)`."""
+    fwd_start = (
+        z3.IntVal(0, ctx=size.ctx)
+        if start is None
+        else z3.If(start < 0, z3.If(start + size < 0, 0, start + size), z3.If(start > size, size, start))
+    )
+    fwd_stop = (
+        size
+        if stop is None
+        else z3.If(stop < 0, z3.If(stop + size < 0, 0, stop + size), z3.If(stop > size, size, stop))
+    )
+    fwd_span = fwd_stop - fwd_start
+    fwd = z3.If(fwd_span <= 0, target == 0, z3.And((target - 1) * step < fwd_span, fwd_span <= target * step))
+    bwd_start = (
+        size - 1
+        if start is None
+        else z3.If(start < 0, z3.If(start + size < -1, -1, start + size), z3.If(start > size - 1, size - 1, start))
+    )
+    bwd_stop = (
+        z3.IntVal(-1, ctx=size.ctx)
+        if stop is None
+        else z3.If(stop < 0, z3.If(stop + size < -1, -1, stop + size), z3.If(stop > size - 1, size - 1, stop))
+    )
+    bwd_span = bwd_start - bwd_stop
+    neg_step = -step
+    bwd = z3.If(bwd_span <= 0, target == 0, z3.And((target - 1) * neg_step < bwd_span, bwd_span <= target * neg_step))
+    return z3.If(step > 0, fwd, bwd)
+
+
+def _check_symbolic_step_against_z3(
+    size: Dim,
+    start: Dim | None,
+    stop: Dim | None,
+    step: Dim,
+    *,
+    facts: Facts | None = None,
+) -> None:
+    item = slice(start, stop, step)
+    if facts is None:
+        ans = _slices.length(size, item)
+        split = _slices.length_split(size, item)
+        resolved_step = _slices.part(step)
+        stated: _smt.Stated = ()
+    else:
+        token = _context.ACTIVE.set(facts)
+        try:
+            ans = _slices.length(size, item)
+            split = _slices.length_split(size, item)
+            resolved_step = _slices.part(step)
+        finally:
+            _context.ACTIVE.reset(token)
+        stated = facts._stated
+
+    z3, _ctx, env, solver = _new_ctx()
+    if stated:
+        solver.add(*_smt.stated_to_z3(_smt._canonical(stated), env))
+    z_size = _z3_eval(size, env)
+    solver.add(z_size >= 0)
+    z_start = None if start is None else _z3_eval(start, env)
+    z_stop = None if stop is None else _z3_eval(stop, env)
+    z_step = _z3_eval(step, env)
+
+    def _claim(target: Any) -> Any:
+        if isinstance(resolved_step, int) and resolved_step != 0:
+            _check_not(
+                z3,
+                solver,
+                env,
+                z_step == resolved_step,
+                label=f"symbolic slice pinned step ({step} == {resolved_step})",
+                require_unsat=True,
+            )
+            return target == _z3_adjust_indices(z3, z_size, z_start, z_stop, resolved_step)
+        return _z3_adjust_indices_claim(z3, z_size, z_start, z_stop, z_step, target)
+
+    if isinstance(ans, Known) and isinstance(ans.value, (int, PolyForm)):
+        _check_not(
+            z3,
+            solver,
+            env,
+            z_step != 0,
+            label=f"symbolic slice step!=0 ({size}, {item})",
+            require_unsat=True,
+        )
+        _check_not(
+            z3,
+            solver,
+            env,
+            _claim(_z3_eval(ans.value, env)),
+            label=f"symbolic slice length ({size}, {item})={ans.value}",
+            require_unsat=True,
+        )
+
+    if isinstance(split, Known) and isinstance(split.value[0], (int, PolyForm)):
+        _check_not(
+            z3,
+            solver,
+            env,
+            z_step != 0,
+            label=f"symbolic slice split step!=0 ({size}, {item})",
+            require_unsat=True,
+        )
+        _check_not(
+            z3,
+            solver,
+            env,
+            _claim(_z3_eval(split.value[0], env)),
+            label=f"symbolic slice split ({size}, {item})={split.value[0]}",
+            require_unsat=True,
+        )
+
+
+@pytest.mark.parametrize(
+    ("size", "start", "stop", "step", "facts"),
+    [
+        (dims.sym("n"), None, None, dims.sym("k"), Facts().equal("k", 2)),
+        (dims.sym("n"), None, None, dims.sym("k"), Facts().at_least("k", 2).at_most("k", 2)),
+        (dims.sym("n"), None, None, dims.sub("a", "b"), Facts().equal("a", dims.add("b", 2))),
+        (dims.sym("n"), None, None, dims.neg("k"), Facts().equal("k", 1)),
+        (dims.sym("n"), None, None, dims.sym("n"), Facts().at_least("n", 1)),
+        (dims.dim("2*n"), None, None, dims.sym("n"), Facts().at_least("n", 1)),
+        (dims.dim("m*n"), None, None, dims.sym("n"), Facts().at_least("n", 1)),
+        (dims.dim("2*n + 1"), None, None, dims.sym("n"), Facts().at_least("n", 1)),
+        (dims.dim("2*n - 1"), None, None, dims.sym("n"), Facts().at_least("n", 2)),
+        (dims.dim("3*n"), None, None, dims.dim("2*n"), Facts().at_least("n", 1)),
+        (dims.dim("n*n"), None, None, dims.dim("n + 1"), None),
+        (dims.dim("n*n"), dims.dim("n - 1"), dims.dim("n*n - 1"), dims.dim("n - 1"), Facts().at_least("n", 2)),
+        (dims.dim("2*n"), None, None, dims.neg("n"), Facts().at_least("n", 1)),
+        (dims.sym("n"), 5, 2, dims.sym("k"), Facts().at_least("k", 1)),
+        (0, None, None, dims.sym("k"), Facts().not_equal("k", 0)),
+        (0, None, None, dims.sym("k"), None),
+        (dims.sym("n"), 1, None, dims.sym("n"), Facts().at_least("n", 1)),
+        (dims.sym("n"), None, None, dims.sym("n"), None),
+    ],
+)
+def test_symbolic_and_pinned_step_slices_against_z3(
+    size: Dim, start: Dim | None, stop: Dim | None, step: Dim, facts: Facts | None
+) -> None:
+    _check_symbolic_step_against_z3(size, start, stop, step, facts=facts)
+
+
+@pytest.mark.parametrize(
+    ("size", "start", "stop", "step", "facts"),
+    [
+        (dims.dim("2*n"), -1, 1, 1, None),
+        (dims.dim("3*n"), -1, 2, 1, None),
+        (dims.dim("2*n + 1"), -1, 1, 1, None),
+        (dims.dim("2*n"), 0, -2, -1, None),
+        (dims.dim("2*n"), -2, 2, 1, None),
+        (dims.sym("n"), -1, 1, 1, Facts().multiple_of("n", 2)),
+        (dims.sym("n"), -1, 1, 1, Facts().not_equal("n", 1)),
+        (dims.sym("n"), -2, 2, 1, Facts().multiple_of("n", 2)),
+        (dims.dim("n*n"), -2, 3, 1, None),
+        (dims.dim("n*n"), -1, 1, 1, None),
+    ],
+)
+def test_divisor_and_excluded_integer_bounds_against_z3(
+    size: Dim, start: int | None, stop: int | None, step: int, facts: Facts | None
+) -> None:
+    _check_slice_against_z3(size, start, stop, step, facts=facts)
+
+
 # ---------------------------------------------------------------------------
 # 4. cases.py & chains.py
 # ---------------------------------------------------------------------------
