@@ -90,20 +90,29 @@ class Mask:
 
     shape: Sizes
     length: Dim = field()
+    _minted: bool = field(default=False, repr=False, compare=False)
 
     def __init__(self, shape: ShapeLike | str, length: DimLike | None = None) -> None:
         sizes = ranked(shape)
         total = prod(sizes)
         # A mask with no elements selects none: no name is made for that count.
-        count = (0 if total == 0 else fresh("k")) if length is None else dim(length)
+        if length is None:
+            count: Dim = 0 if total == 0 else fresh("k")
+            minted = not isinstance(count, int)
+        else:
+            count = dim(length)
+            minted = False
         if isinstance(count, int) and isinstance(total, int) and count > total:
             raise ValueError(f"a mask of shape {fmt_shape(sizes)} selects at most {total} elements, not {count}")
         object.__setattr__(self, "shape", sizes)
         object.__setattr__(self, "length", count)
+        object.__setattr__(self, "_minted", minted)
 
     def __invert__(self) -> Mask:
         """The mask of the elements this one does not select."""
-        return Mask(self.shape, sub(prod(self.shape), self.length))
+        inverted = Mask(self.shape, sub(prod(self.shape), self.length))
+        object.__setattr__(inverted, "_minted", self._minted)
+        return inverted
 
 
 @dataclass(frozen=True, init=False)

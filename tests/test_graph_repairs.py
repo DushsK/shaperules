@@ -2758,3 +2758,28 @@ def test_implies_early_out_budget_and_where_light(monkeypatch: pytest.MonkeyPatc
     assert full is not None
     assert unique_calls > 0
     assert fresh_known.where_light(multi_eq) is full
+
+
+def test_fresh_stride_name_does_not_collide_with_unknown_layout_strides() -> None:
+    """A caller fact relating `stride#1` and `stride#2` must not prove a view for an unknown layout (#438)."""
+    from shaperules import forms
+
+    base_facts = sr.Facts().at_least("n", 1).at_least("a", 2).at_least("b", 2).at_least("c", 2)
+    chain = Chain(
+        {"w": ("n",), "y": ("a", "b*c")},
+        [
+            Step("index", Ref("w"), sr.IntArray(("a", "b", "c"))),
+            Step("concatenate", [Ref(0), Ref("y")], axis=0),
+        ],
+    )
+    s1, s2 = sr.fresh("stride"), sr.fresh("stride")
+    for known in (
+        base_facts.equal(s1, sr.dims.mul(sr.dim("c"), s2)),
+        base_facts.equal(forms.atom("stride#1"), sr.dims.mul(sr.dim("c"), forms.atom("stride#2"))),
+        base_facts.equal(forms.atom("stride#0"), sr.dims.mul(sr.dim("b"), forms.atom("stride#1"))),
+    ):
+        found = [r for r in sr.repair_graph(chain, facts=known) if str(r).endswith("reshape((a, b*c))")]
+        assert found
+        for repair in found:
+            assert isinstance(repair.edits[0], EdgeEdit)
+            assert isinstance(repair.edits[0].adapter.view, sr.Unknown)

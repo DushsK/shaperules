@@ -537,7 +537,7 @@ def _ranks_first(source: Shape, goal: Shape, refusal: Refused) -> Outcome[Shape]
     """
     at, goal_at = run_at(source), run_at(goal)
     if at is not None and goal_at is None:
-        most = len(goal) - min_rank(source)
+        most = len(goal) - (len(source) - 1)
         ranks = refused(
             "broadcast-to-rank",
             f"broadcast_to: {fmt_shape(source)} has more axes than the target {fmt_shape(goal)} where its run has "
@@ -673,13 +673,64 @@ def _broadcast_to_runs(
     run = cast(Run, source[at])
     tail = source[at + 1:]
     if not _one_run(source, goal) or len(tail) != shared or len(goal) - cast(int, goal_at) - 1 != shared:
+        if goal_at is None and at > 0:
+            head = cast(Sizes, source[:at])
+            low = rank_low(run)
+            max_len = len(goal) - len(head) - len(tail)
+            all_definitely_bad = True
+            all_large_bad = True
+            head_refusal: Refused | None = None
+            for run_len in range(low, max_len + 1):
+                offset = max_len - run_len
+                l_constraints = list(constraints)
+                def_bad = False
+                large_bad = False
+                for i, have in enumerate(head):
+                    want = _size(goal[offset + i])
+                    part = _stretch_to(have, want, source, goal, None)
+                    if isinstance(part, Refused):
+                        def_bad = True
+                        large_bad = True
+                        if head_refusal is None:
+                            head_refusal = part
+                        break
+                    if isinstance(part, Unknown) and isinstance(part.likely, Refused):
+                        large_bad = True
+                    if not isinstance(have, AnyDim) and not isinstance(want, AnyDim) and have not in (want, 1):
+                        l_constraints.append((-(len(goal) - (offset + i)), [("broadcast_to", have, want)]))
+                if not def_bad and l_constraints:
+                    if joint_conflict(l_constraints, sizes=all_sizes, facts=facts) is not None:
+                        def_bad = True
+                        large_bad = True
+                    elif not large_bad and joint_conflict(
+                        l_constraints, sizes=all_sizes, facts=facts, assume_large=True
+                    ) is not None:
+                        large_bad = True
+                if not def_bad:
+                    all_definitely_bad = False
+                if not large_bad:
+                    all_large_bad = False
+                    break
+            if all_definitely_bad:
+                if head_refusal is None:
+                    head_refusal = refused(
+                        "broadcast-to",
+                        f"broadcast_to: {fmt_shape(source)} does not stretch to {fmt_shape(goal)} before the run",
+                    )
+                return _ranks_first(source, goal, head_refusal)
+            if all_large_bad:
+                likely = refused(
+                    "broadcast-to-rank",
+                    f"broadcast_to: {fmt_shape(source)} has more axes than the target {fmt_shape(goal)} "
+                    f"where its run has more than {max_len}",
+                )
         answer = Unknown(
             f"broadcast_to: which sizes of the target {fmt_shape(goal)} the run {fmt(run)} of {fmt_shape(source)} "
             "must stretch to depends on the lengths of the runs",
             likely,
             tuple(doubts),
         )
-        if constraints:
+        if constraints and not isinstance(likely, Refused):
             conflict = joint_conflict(constraints, sizes=all_sizes, facts=facts, assume_large=True)
             if conflict is not None:
                 return Unknown(answer.reason, never(conflict), answer.doubts, answer.partial)

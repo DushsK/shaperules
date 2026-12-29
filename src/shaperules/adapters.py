@@ -382,7 +382,7 @@ def _synthesize_adapter_bound(
     if layout is not None and layout.shape != source_shape:
         raise ValueError(f"layout has shape {fmt_shape(layout.shape)}, expected {fmt_shape(source_shape)}")
     if isinstance(held, _Unlaid):
-        initial_layout = Layout(source_shape, [forms.atom(f"stride#{axis}") for axis in range(len(source_shape))])
+        initial_layout = Layout(source_shape, [forms.atom(f"stride {axis}") for axis in range(len(source_shape))])
     else:
         initial_layout = _layout.c_order(source_shape) if layout is None else layout
     search = _Search(source_shape, target, initial_layout, facts, dialect, zero_copy, held)
@@ -454,8 +454,9 @@ class _Sizes:
             }
             if facts is not None:
                 for name, size in sizes.items():
-                    step, high = facts._divisors.get(name, 1), facts.high(name)
-                    size = -(-max(size, facts.low(name)) // step) * step
+                    atom = forms.atom(name)
+                    step, high = facts._divisors.get(name, 1), facts.high(atom)
+                    size = -(-max(size, facts.low(atom)) // step) * step
                     sizes[name] = size if high is None or size <= high else high // step * step
                 try:
                     fixed = {name: substitute(facts.simplify(forms.atom(name)), sizes) for name in named}
