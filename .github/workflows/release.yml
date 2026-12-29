@@ -25,8 +25,7 @@ on:
       - "src/**"
       - "pyproject.toml"
       - "README.md"
-      - "CHANGELOG.md"
-      - "tools/release_verify.py"
+      - "tools/release.py"
       - ".github/workflows/release.yml"
 
 permissions: {}
@@ -53,9 +52,9 @@ jobs:
       - id: verify
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            uv run --no-project --python 3.13 python tools/release_verify.py --tag "$GITHUB_REF_NAME"
+            uv run --no-project --python 3.13 --with packaging python tools/release.py verify --tag "$GITHUB_REF_NAME"
           else
-            uv run --no-project --python 3.13 python tools/release_verify.py
+            uv run --no-project --python 3.13 --with packaging python tools/release.py verify
           fi
 
   build:
@@ -78,11 +77,11 @@ jobs:
 
   test:
     # The files that will be uploaded, installed outside the checkout. First
-    # the wheel alone, with no NumPy installed.
-    # Then the test suite against the installed wheel, with NumPy as the oracle.
-    # A pull request tests on the oldest Python only: the wheel is one file
-    # for every Python, and ci.yml runs the suite on the oldest and the
-    # newest. Every other run, a tag's among them, tests on all four.
+    # the wheel alone, with no NumPy installed, and the source distribution.
+    # On a pull request those smoke checks run on Python 3.11 only: the wheel
+    # is one file for every Python, and ci.yml already runs the full suite on
+    # the oldest and newest Python. Tags run the full test suite against the
+    # installed wheel on all four supported Pythons.
     needs: build
     runs-on: ubuntu-latest
     strategy:
@@ -116,6 +115,7 @@ jobs:
           uv pip install --python /tmp/from-source/bin/python dist/*.tar.gz
           cd /tmp && /tmp/from-source/bin/python -c "import shaperules as sr; print('ok', sr.__version__)"
       - name: The test suite passes against the installed wheel
+        if: github.event_name != 'pull_request'
         run: |
           uv venv --python ${{ matrix.python }} /tmp/tested
           uv pip install --python /tmp/tested/bin/python dist/*.whl numpy pytest pytest-xdist hypothesis
@@ -151,7 +151,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
@@ -161,8 +160,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
           PRERELEASE: ${{ needs.version.outputs.prerelease }}
         run: |
-          uv run --no-project --python 3.13 python tools/release_verify.py --notes /tmp/notes.md
           flags=()
           if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
-            --title "shaperules $VERSION" --notes-file /tmp/notes.md "${flags[@]}"
+            --title "shaperules $VERSION" --notes-file "release-notes/$VERSION.md" "${flags[@]}"

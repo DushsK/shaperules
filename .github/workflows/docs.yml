@@ -18,13 +18,13 @@ jobs:
     #
     # Each pull request is a group of its own, where a newer push cancels
     # the build of the push before it, so no build waits for another pull
-    # request's or for main's. The builds of main are one group and none is
-    # cancelled while it runs: they finish in the order of their pushes, and
-    # so do the deployments after them.
+    # request's or for main's. Rapid pushes to main also cancel superseded
+    # builds so only the latest main commit builds and deploys; the deploy
+    # job itself never cancels while running.
     name: build (mkdocs --strict)
     concurrency:
       group: docs-build-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
