@@ -1293,7 +1293,7 @@ wheels = [
 
 [[package]]
 name = "shaperules"
-version = "0.23.0"
+version = "0.24.0"
 source = { editable = "." }
 dependencies = [
     { name = "z3-solver" },
