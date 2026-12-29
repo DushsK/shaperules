@@ -310,6 +310,10 @@ def parts(value: Any) -> Iterator[Any]:
     held: Any = ()
     if isinstance(value, Mapping):
         held = itertools.chain(value.keys(), value.values())
+    elif isinstance(value, forms.PolyForm):
+        held = value.terms
+    elif isinstance(value, forms.Floor):
+        held = (value.inner, value.div)
     elif isinstance(value, (tuple, list, frozenset)):
         held = value
     elif isinstance(value, slice):

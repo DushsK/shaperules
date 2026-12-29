@@ -169,19 +169,28 @@ def _canonical(stated: Stated) -> Stated:
 
 def _put(form: PolyForm, put: Mapping[str, PolyForm]) -> PolyForm:
     """`forms.substitute`, or `_TooLong` where the formula would get larger than a size may be."""
-    if not any(name in put for name in forms.names(form)):
-        return form
-    out = forms.ZERO
-    for mono, coeff in form.terms:
-        term = forms.const(coeff)
-        for atom in mono:
-            if isinstance(atom, str):
-                factor = put.get(atom) or forms.atom(atom)
-            else:
-                factor = forms.floor_div(_put(atom.inner, put), atom.div)
-            term = _short(forms.mul(term, factor))
-        out = _short(forms.add(out, term))
-    return out
+    seen: dict[Floor, PolyForm] = {}
+
+    def _walk(part: PolyForm) -> PolyForm:
+        if not any(name in put for name in forms.names(part)):
+            return part
+        out = forms.ZERO
+        for mono, coeff in part.terms:
+            term = forms.const(coeff)
+            for atom in mono:
+                if isinstance(atom, str):
+                    factor = put.get(atom) or forms.atom(atom)
+                else:
+                    cached = seen.get(atom)
+                    if cached is None:
+                        cached = forms.floor_div(_walk(atom.inner), atom.div)
+                        seen[atom] = cached
+                    factor = cached
+                term = _short(forms.mul(term, factor))
+            out = _short(forms.add(out, term))
+        return out
+
+    return _walk(form)
 
 
 def _short(form: PolyForm) -> PolyForm:

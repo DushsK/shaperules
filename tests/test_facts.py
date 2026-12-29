@@ -1548,3 +1548,84 @@ def test_plain_eq_facts_skip_smt_while_preserving_coupled_proofs(monkeypatch: py
     assert dims.equal("y", 1, mixed) is True
     assert dims.equal("z", 1, mixed) is True
 
+
+def test_chain_of_40_floored_halves_bounds_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    # sofeikov/shaperules#407: stating 40 chained floored halves one by one must avoid Z3 fallbacks
+    # and exponential tree walks over shared Floor DAGs.
+    from shaperules import _smt, forms
+    from shaperules import facts as facts_mod
+
+    _smt._unique_from_stated_cached.cache_clear()
+    _smt._rewritten.cache_clear()
+
+    counts = {"solve": 0, "mul_bounded": 0, "floor_div": 0, "build": 0}
+    orig_solve = _smt._solve_unique_impl
+    orig_mul_bounded = forms._mul_bounded
+    orig_floor_div = forms.floor_div
+    orig_build = forms._build
+
+    def count_solve(*args: Any, **kwargs: Any) -> Any:
+        counts["solve"] += 1
+        return orig_solve(*args, **kwargs)
+
+    def count_mul_bounded(*args: Any, **kwargs: Any) -> Any:
+        counts["mul_bounded"] += 1
+        return orig_mul_bounded(*args, **kwargs)
+
+    def count_floor_div(*args: Any, **kwargs: Any) -> Any:
+        counts["floor_div"] += 1
+        return orig_floor_div(*args, **kwargs)
+
+    def count_build(*args: Any, **kwargs: Any) -> Any:
+        counts["build"] += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(_smt, "_solve_unique_impl", count_solve)
+    monkeypatch.setattr(forms, "_mul_bounded", count_mul_bounded)
+    monkeypatch.setattr(forms, "floor_div", count_floor_div)
+    monkeypatch.setattr(forms, "_build", count_build)
+
+    n = 40
+    f = sr.Facts()
+    for i in range(n):
+        f = f.equal(f"x{i}", f"(x{i + 1} + {i}*x{i + 2} + 1)//2")
+
+    assert counts["solve"] == 0
+    assert counts["mul_bounded"] == 0
+    assert counts["floor_div"] < 60_000
+    assert counts["build"] < 400_000
+
+    assert len(f._stated) == n
+    for i in range(n + 2):
+        assert f.low(f"x{i}") == 0
+        assert f.high(f"x{i}") is None
+
+    for tail in ((0, 0), (2, 3)):
+        vals = {n: tail[0], n + 1: tail[1]}
+        for i in range(n - 1, -1, -1):
+            vals[i] = (vals[i + 1] + i * vals[i + 2] + 1) // 2
+        named = {f"x{i}": v for i, v in vals.items()}
+        assert f.holds(named) is True
+        bad = dict(named)
+        bad["x0"] = vals[0] + 1
+        assert f.holds(bad) is False
+
+    # Prefix n=6 keeps exact bounds and simplification.
+    f6 = sr.Facts()
+    for i in range(6):
+        f6 = f6.equal(f"x{i}", f"(x{i + 1} + {i}*x{i + 2} + 1)//2")
+    assert all(f6.bounds(f"x{i}") == (0, None) for i in range(8))
+    assert sr.fmt(f6.simplify("x5")) == "2*x7+(x6+x7+1)//2"
+    assert sr.fmt(f6.simplify("x4")) == "2*x6+x7+(x6+x7+3)//4"
+    assert len(f6._others) == 1
+
+    # Pinning the tail pins x0; contradicting it raises Contradiction.
+    monkeypatch.undo()
+    small = sr.Facts()
+    for i in range(6):
+        small = small.equal(f"x{i}", f"(x{i + 1} + {i}*x{i + 2} + 1)//2")
+    pinned = small.equal("x6", 0).equal("x7", 0)
+    assert pinned.simplify("x0") == 0
+    with pytest.raises(facts_mod.Contradiction):
+        pinned.at_least("x0", 1)
+

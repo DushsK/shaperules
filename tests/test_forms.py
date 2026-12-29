@@ -264,3 +264,85 @@ def test_substitute_bounded_property(
         assert got == forms.substitute(form, values)
         assert len(got.terms) <= max_terms
         assert forms.within(got)
+
+
+def test_polyform_and_floor_hash_consed_immutable_and_picklable() -> None:
+    import copy
+    import pickle
+
+    from shaperules.forms import Floor
+
+    a = dims.dim("(n + 1)//2 + m")
+    b = dims.dim("m + (n + 1)//2")
+    assert isinstance(a, PolyForm) and isinstance(b, PolyForm)
+    assert a is b
+    assert not isinstance(a, tuple)
+    assert hash(a) == hash(b)
+
+    fl = next(atom for mono, _ in a.terms for atom in mono if isinstance(atom, Floor))
+    fl2 = Floor(fl.inner, fl.div)
+    assert fl is fl2
+    assert not isinstance(fl, tuple)
+    assert hash(fl) == hash(fl2)
+    assert repr(fl) == f"Floor(inner={fl.inner!r}, div={fl.div!r})"
+    assert repr(a) == f"PolyForm(terms={a.terms!r})"
+    assert forms.from_repr(repr(a)) is a
+
+    with pytest.raises(AttributeError):
+        a.terms = ()  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del a.terms  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        fl.div = 3  # type: ignore[misc]
+    with pytest.raises(AttributeError):
+        del fl.div  # type: ignore[misc]
+
+    for op in (
+        lambda x: x + 1,
+        lambda x: 1 + x,
+        lambda x: x * 2,
+        lambda x: 2 * x,
+        lambda x: x < 1,
+        lambda x: x <= 1,
+        lambda x: x > 1,
+        lambda x: x >= 1,
+    ):
+        with pytest.raises(TypeError):
+            op(a)
+        with pytest.raises(TypeError):
+            op(fl)
+
+    assert copy.copy(a) is a
+    assert copy.deepcopy(a) is a
+    assert copy.copy(fl) is fl
+    assert copy.deepcopy(fl) is fl
+    assert pickle.loads(pickle.dumps(a)) is a
+    assert pickle.loads(pickle.dumps(fl)) is fl
+
+    fresh = dims.fresh("dag")
+    nested = dims.floordiv(dims.add(fresh, 1), 2)
+    assert isinstance(nested, PolyForm)
+    assert forms._has_fresh(nested)
+    assert pickle.loads(pickle.dumps(nested)) == nested
+
+
+def test_deep_fibonacci_floor_dag_operations() -> None:
+    # Build a depth-30 Fibonacci Floor DAG with >10^6 unfolded nodes but only ~30 distinct PolyForms.
+    seq: list[PolyForm] = [forms.atom("a"), forms.atom("b")]
+    for i in range(2, 32):
+        nxt = forms.floor_div(forms.add(forms.add(seq[i - 1], seq[i - 2]), forms.const(1)), 2)
+        seq.append(nxt)
+    top = seq[-1]
+    assert forms.has_floor(top) is True
+    assert forms.names(top) == ("a", "b")
+    assert forms.within(top) is False
+    assert top._depth <= 30
+
+    sizes = {"a": 100, "b": 150}
+    expected = [100, 150]
+    for _ in range(2, 32):
+        expected.append((expected[-1] + expected[-2] + 1) // 2)
+    assert forms.evaluate(top, sizes) == expected[-1]
+    assert forms.substitute(top, {"a": 100, "b": 150}) == forms.const(expected[-1])
+    assert forms.substitute_bounded(top, {"a": 100, "b": 150}) == forms.const(expected[-1])
+    assert forms.substitute_bounded(top, {"a": forms.atom("c"), "b": forms.atom("d")}) is None
