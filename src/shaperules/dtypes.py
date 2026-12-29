@@ -67,6 +67,7 @@ from ._libraries import NUMPY, Library, codes
 from ._libraries.elements import Dtypes
 from ._libraries.records import ComplexValues, ElementTypes, FloatValues, IntValues
 from .outcome import Known, Outcome, Refusal, Refused, Unknown, UnsupportedArgument, refused
+from .rules import Product, Reduction, Rule
 
 DTypeLike: TypeAlias = object
 """What the functions of this module accept for an element type.
@@ -179,7 +180,7 @@ _SMALL: dict[str, Any] = {"py:int": 1, "py:float": 1.0, "py:complex": 1j}
 _POWERS = frozenset({"power", "pow", "float_power"})
 _ZERO_D = "0d:"
 # The products that take no operand without axes in NumPy.
-_AXES_NEEDED = ("matmul", "vecdot")
+_AXES_NEEDED: tuple[Product, ...] = (Product.MATMUL, Product.VECDOT)
 _TITLES = {"numpy": "NumPy", "jax": "JAX"}
 
 
@@ -1433,7 +1434,7 @@ def reduction_names() -> tuple[str, ...]:
 
 
 @gated
-def reduce_dtype(name: str, dtype: DTypeLike) -> Outcome[str]:
+def reduce_dtype(name: Reduction | str, dtype: DTypeLike) -> Outcome[str]:
     """The element type a reduction or a running total returns.
 
     Args:
@@ -1460,13 +1461,14 @@ def reduce_dtype(name: str, dtype: DTypeLike) -> Outcome[str]:
     """
     library = LIBRARY.get()
     types = library.types
-    cells = types.reductions.get(name)
+    raw = str(name)
+    cells = types.reductions.get(raw)
     if cells is None:
-        return Unknown(f"reduction {name!r} is not covered")
+        return Unknown(f"reduction {raw!r} is not covered")
     key = library.dtypes.canonical(dtype)
     if not isinstance(key, str):
         return Unknown(f"element type {_shown(dtype)} is not covered")
-    return _one(_decode(cells[types.index[key]], f"{name} is not defined for {key}", library))
+    return _one(_decode(cells[types.index[key]], f"{raw} is not defined for {key}", library))
 
 
 @gated
@@ -1540,7 +1542,7 @@ def product_names() -> tuple[str, ...]:
 
 
 @gated
-def product_dtype(name: str, a: DTypeLike, b: DTypeLike) -> Outcome[str]:
+def product_dtype(name: Product | Rule | str, a: DTypeLike, b: DTypeLike) -> Outcome[str]:
     """The element type of a product: `matmul`, `dot`, `vecdot`, `inner`, `outer`, `tensordot`.
 
     These are not element-wise, so `ufunc_dtype` does not answer for
@@ -1587,9 +1589,10 @@ def product_dtype(name: str, a: DTypeLike, b: DTypeLike) -> Outcome[str]:
     """
     library = LIBRARY.get()
     types = library.types
-    cells = types.products.get(name)
+    raw = str(name)
+    cells = types.products.get(raw)
     if cells is None:
-        return Unknown(f"product {name!r} is not covered")
+        return Unknown(f"product {raw!r} is not covered")
     keys = [_input_key(a, library.dtypes), _input_key(b, library.dtypes)]
     for operand, key in zip((a, b), keys, strict=True):
         if key is None:
@@ -1600,42 +1603,42 @@ def product_dtype(name: str, a: DTypeLike, b: DTypeLike) -> Outcome[str]:
     values = [type(operand) is bool for operand in (a, b)]
     zero = [isinstance(operand, ZeroD) for operand in (a, b)]
     if (
-        name in _AXES_NEEDED and any(zero) and library.products_refuse_no_axes_first
+        raw in _AXES_NEEDED and any(zero) and library.products_refuse_no_axes_first
         and not any(key.startswith(_ZERO_D) for key in keys)  # type: ignore[union-attr]
     ):
-        return _product_no_axes_anyway(name, (a, b), keys, values, zero, library)  # type: ignore[arg-type]
-    taken = _python_bool("product_dtype", name, 1, cells, (a, b), library) if any(values) else None
+        return _product_no_axes_anyway(raw, (a, b), keys, values, zero, library)  # type: ignore[arg-type]
+    taken = _python_bool("product_dtype", raw, 1, cells, (a, b), library) if any(values) else None
     if isinstance(taken, Refused) or (taken is not None and any(zero)):
         return taken
-    if name in _AXES_NEEDED and any(zero):
-        found = _product_no_axes(name, (a, b), keys, zero, cells, library)  # type: ignore[arg-type]
+    if raw in _AXES_NEEDED and any(zero):
+        found = _product_no_axes(raw, (a, b), keys, zero, cells, library)  # type: ignore[arg-type]
         if found is not None:
             return found
-    if name in ("matmul", "vecdot") and any(values) and not any(key in _WEAK_NAMES.values() for key in keys):
+    if raw in _AXES_NEEDED and any(values) and not any(key in _WEAK_NAMES.values() for key in keys):
         which = values.index(True)
         number = [_PY_INT if value else key for value, key in zip(values, keys, strict=True)]
         if taken is not None and cells[index[number[0]] * width + index[number[1]]] == codes.REFUSED:  # type: ignore[index]
             # The library takes no Python number here at all, whose `TypeError` is not for the axes.
             return taken
-        return refused(f"{name}-scalar", f"{name}: operand {which} is a Python bool, which has no axes")
+        return refused(f"{raw}-scalar", f"{raw}: operand {which} is a Python bool, which has no axes")
     if taken is not None:
         # But for that refusal, which each library was asked for, a Python bool is read as an array of `bool`
         # only where the library does so.
         return taken
     cell = cells[index[keys[0]] * width + index[keys[1]]]  # type: ignore[index]
-    if name in ("matmul", "vecdot") and cell == codes.OTHER and any(key in _WEAK_NAMES.values() for key in keys):
+    if raw in _AXES_NEEDED and cell == codes.OTHER and any(key in _WEAK_NAMES.values() for key in keys):
         # NumPy's table does not hold the `ValueError` its matmul and vecdot raise for a Python number.
         which = 0 if keys[0] in _WEAK_NAMES.values() else 1
-        scalar = refused(f"{name}-scalar", f"{name}: operand {which} is a Python number, which has no axes")
+        scalar = refused(f"{raw}-scalar", f"{raw}: operand {which} is a Python number, which has no axes")
         if _PY_INT not in keys:
             return scalar
         # Both are ufuncs: before the axes, NumPy casts a Python int as `add`
         # does, and raises if it does not fit.
         cast = _ufunc_dtypes("add", a, b)
         if isinstance(cast, Refused) and cast.refusal.raises == "OverflowError":
-            return refused("int-overflow", name + cast.refusal.message.removeprefix("add"), "OverflowError")
+            return refused("int-overflow", raw + cast.refusal.message.removeprefix("add"), "OverflowError")
         if isinstance(cast, Unknown):
-            return Unknown(cast.reason.replace("add", name, 1), scalar)
+            return Unknown(cast.reason.replace("add", raw, 1), scalar)
         return scalar
     # The table holds what the library does with a Python number, its refusals included.
     found = _one(_decode(cell, f"{name} has no loop for {_listing((a, b), library.dtypes)}", library))

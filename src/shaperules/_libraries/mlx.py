@@ -33,6 +33,8 @@ from dataclasses import replace
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from . import generated, raises
 from .numpy import INDEXING as NUMPY_INDEXING
 from .numpy import REDUCTIONS as NUMPY_REDUCTIONS
@@ -104,21 +106,23 @@ INDEXING = Indexing(
 )
 
 _MISSING = frozenset({
-    "average", "ptp", "percentile", "quantile", "nanargmax", "nanargmin", "nanmax", "nanmean", "nanmedian", "nanmin",
-    "nanpercentile", "nanprod", "nanquantile", "nanstd", "nansum", "nanvar",
+    ReductionName.AVERAGE, ReductionName.PTP, ReductionName.PERCENTILE, ReductionName.QUANTILE,
+    ReductionName.NANARGMAX, ReductionName.NANARGMIN, ReductionName.NANMAX, ReductionName.NANMEAN,
+    ReductionName.NANMEDIAN, ReductionName.NANMIN, ReductionName.NANPERCENTILE, ReductionName.NANPROD,
+    ReductionName.NANQUANTILE, ReductionName.NANSTD, ReductionName.NANSUM, ReductionName.NANVAR,
 })
 """NumPy's reductions MLX has no counterpart for."""
 
-_ANY_EMPTY = frozenset({"argmax", "argmin"})
+_ANY_EMPTY = frozenset({ReductionName.ARGMAX, ReductionName.ARGMIN})
 """The reductions MLX refuses for an array that holds no element, whatever the axes: `argmax(a(2, 0), axis=0)`."""
 
 
-def _reduction(name: str) -> Reduction:
+def _reduction(name: ReductionName) -> Reduction:
     """MLX's record of one reduction: NumPy's, changed where MLX was measured to differ."""
     rule = NUMPY_REDUCTIONS[name]
     # MLX has none of NumPy 2.1 to 2.4's helper for several axes with one kept empty.
     rule = replace(rule, several_axes_empty_kept=Decision.ACCEPT)
-    if name == "median":
+    if name is ReductionName.MEDIAN:
         rule = replace(rule, empty=Empty.REFUSE)
     if name in _ANY_EMPTY:
         rule = replace(rule, empty=Empty.REFUSE_ANY_EMPTY)
@@ -176,7 +180,7 @@ FUNCTIONS = Functions(
     broadcast_needs_shapes=True,
     like_shape=True,
     # `mx.tile` takes one count; `mx.reshape` and `mx.broadcast_to` refuse one size with `TypeError`.
-    int_as_shape=frozenset({"tile"}),
+    int_as_shape=frozenset({Rule.TILE}),
     reshape_takes_list=True,
     # `mx.reshape(mx.zeros(6), (-2, -3))` returns shape `(-2, -3)` and `mx.reshape(mx.zeros(0), (0, -2))` `(0, -2)`.
     reshape_negative_unknown=(

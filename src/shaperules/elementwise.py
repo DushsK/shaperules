@@ -64,6 +64,7 @@ from .dims import (
 from .facts import Facts, _given, uses_facts
 from .forms import PolyForm
 from .outcome import Doubt, Known, Outcome, Refusal, Refused, Unknown, refused
+from .rules import Rule
 
 if TYPE_CHECKING:
     import numpy as np
@@ -166,7 +167,7 @@ def _one_axis(shape: object) -> object:
     """
     if type(shape) is int or (
         not isinstance(shape, (tuple, list, str)) and is_integer(shape) and not is_bool(shape)
-        and "broadcast" in LIBRARY.get().functions.int_as_shape
+        and Rule.BROADCAST in LIBRARY.get().functions.int_as_shape
     ):
         return (as_integer(shape),)
     return shape
@@ -392,7 +393,7 @@ def broadcast_to(
         '(*B, 3)'
     """
     source = as_shape(shape)
-    if (is_integer(target) or isinstance(target, (PolyForm, AnyDim))) and "broadcast_to" not in (
+    if (is_integer(target) or isinstance(target, (PolyForm, AnyDim))) and Rule.BROADCAST_TO not in (
         LIBRARY.get().functions.int_as_shape
     ):
         message = f"broadcast_to: the target {target!r} is one size, not a sequence"

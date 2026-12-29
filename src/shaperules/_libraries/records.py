@@ -28,6 +28,8 @@ from enum import Enum
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from .codes import CASTINGS, NONE
 from .elements import Dtypes
 
@@ -729,7 +731,7 @@ class Functions:
 
     The Array API's `zeros_like` takes the array's shape only.
     """
-    int_as_shape: frozenset[str]
+    int_as_shape: frozenset[Rule]
     """The rules of `tile`, `reshape`, `broadcast_to` and `broadcast` that take one integer where a shape is wanted.
 
     torch refuses it in every one with `TypeError`: its shape is a sequence,
@@ -1153,7 +1155,7 @@ class Library:
     """How `result_type` promotes several arrays' element types from the promotion of two, `types.promotion`."""
     types: ElementTypes
     indexing: Indexing
-    reductions: Mapping[str, Reduction]
+    reductions: Mapping[ReductionName, Reduction]
     """By the reduction's NumPy name. A name missing here has no counterpart in the library."""
     axes: Axes
     joins: Joins
@@ -1249,7 +1251,7 @@ class Library:
     one input. torch has no ufunc objects. A registered ufunc, a NumPy
     ufunc, is refused by its own number of inputs and outputs.
     """
-    operand_axes: Mapping[str, int]
+    operand_axes: Mapping[Rule, int]
     """The most axes an operand of a rule may have, where the library takes fewer there than in its arrays.
 
     By the rule's public name. NumPy's `dot`, `inner`, `broadcast_shapes`

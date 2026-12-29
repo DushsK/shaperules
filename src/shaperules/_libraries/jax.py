@@ -25,6 +25,8 @@ from dataclasses import replace
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from . import generated, raises
 from .numpy import INDEXING as NUMPY_INDEXING
 from .numpy import REDUCTIONS as NUMPY_REDUCTIONS
@@ -105,25 +107,28 @@ INDEXING = Indexing(
 )
 
 
-def _reduction(name: str) -> Reduction:
+def _reduction(name: ReductionName) -> Reduction:
     """JAX's record of one reduction: NumPy's, changed where JAX was measured to differ."""
     rule = NUMPY_REDUCTIONS[name]
     # JAX has none of NumPy 2.1 to 2.4's helper for several axes with one kept empty.
     rule = replace(rule, several_axes_empty_kept=Decision.ACCEPT)
     if name in QUANTILE_FAMILY:
         rule = replace(rule, keepdims_scalar_one=True)
-    if name == "median":
+    if name is ReductionName.MEDIAN:
         rule = replace(rule, empty=Empty.REFUSE)
-    if name == "average":
+    if name is ReductionName.AVERAGE:
         # NumPy divides by the count of an empty result and raises ZeroDivisionError; JAX answers.
         rule = replace(rule, empty=Empty.FINE)
-    if name in ("nanargmax", "nanargmin"):
+    if name in (ReductionName.NANARGMAX, ReductionName.NANARGMIN):
         # NumPy looks along the axes for NaN in a float array first; JAX raises TypeError for a tuple whatever the type.
         rule = replace(rule, axes=AxesTaken.ONE)
     return rule
 
 
-QUANTILE_FAMILY = frozenset({"median", "nanmedian", "quantile", "nanquantile", "percentile", "nanpercentile"})
+QUANTILE_FAMILY = frozenset({
+    ReductionName.MEDIAN, ReductionName.NANMEDIAN, ReductionName.QUANTILE, ReductionName.NANQUANTILE,
+    ReductionName.PERCENTILE, ReductionName.NANPERCENTILE,
+})
 """The reductions that give `(1,)` for `keepdims=True` on an array with no axes."""
 
 REDUCTIONS = MappingProxyType({name: _reduction(name) for name in NUMPY_REDUCTIONS})
@@ -176,7 +181,7 @@ FUNCTIONS = Functions(
     broadcast_to_keeps_size=False,
     broadcast_needs_shapes=False,
     like_shape=True,
-    int_as_shape=frozenset({"tile", "reshape", "broadcast_to", "broadcast"}),
+    int_as_shape=frozenset({Rule.TILE, Rule.RESHAPE, Rule.BROADCAST_TO, Rule.BROADCAST}),
     reshape_takes_list=True,
     reshape_negative_unknown=None,
 )
@@ -184,7 +189,10 @@ FUNCTIONS = Functions(
 VERSIONS = Versions(oldest=(0, 12), newest=(0, 12))
 
 
-STATIC_AXES = frozenset({"nansum", "nanmean", "nanmax", "nanmin", "nanprod", "count_nonzero"})
+STATIC_AXES = frozenset({
+    ReductionName.NANSUM, ReductionName.NANMEAN, ReductionName.NANMAX, ReductionName.NANMIN, ReductionName.NANPROD,
+    ReductionName.COUNT_NONZERO,
+})
 """The reductions JAX compiles with the axis as a static argument, hashed: a list or an array of axes is refused."""
 
 # The arguments as the rules read them before NumPy's own readings were written down (#125), but for the axes of

@@ -24,7 +24,7 @@ from importlib.metadata import version as _installed_version
 
 from . import cases, dims, dtypes, facts, forms, functions, layout
 from ._dialect import Dialect, library
-from .adapters import Adapter, AdapterOp, Adapters, AdapterStep, synthesize_adapter
+from .adapters import Adapter, Adapters, AdapterStep, synthesize_adapter
 from .axes import (
     arg_reduce,
     cumulative,
@@ -95,6 +95,7 @@ from .outcome import (
 from .products import dot, inner, outer, tensordot, vecdot
 from .repairs import Edit, Repair, repairs
 from .reshaping import column_stack, concatenate, dstack, hstack, reshape, stack, vstack
+from .rules import AdapterOp, Product, Reduction, Rule
 
 __version__ = _installed_version("shaperules")
 
@@ -118,14 +119,17 @@ __all__ = [
     "Known",
     "Layout",
     "PolyForm",
+    "Product",
     "Outcome",
     "Dialect",
     "Doubt",
     "Edit",
     "Facts",
+    "Reduction",
     "Refusal",
     "Refused",
     "Repair",
+    "Rule",
     "RuleError",
     "Run",
     "Shape",

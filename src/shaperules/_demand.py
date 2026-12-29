@@ -54,6 +54,7 @@ from .dims import (
 from .facts import Facts
 from .forms import PolyForm
 from .outcome import Known, Refused, Unknown
+from .rules import Rule
 
 ArgLoc: TypeAlias = int | str | tuple[int | str, ...]
 """Location of an operand `Ref` in a `Step`.
@@ -904,7 +905,7 @@ def _argument(step: Step, name: str, default: Any = None) -> Any:
 
 
 @functools.cache
-def _signature(rule: str) -> tuple[tuple[str, ...], str | None, frozenset[str]]:
+def _signature(rule: Rule) -> tuple[tuple[str, ...], str | None, frozenset[str]]:
     """The parameters of `rule`: those a position fills, in order; the one that takes the rest; and every name."""
     parameters = inspect.signature(_SHAPE_RULES[rule]).parameters.values()
     order = tuple(p.name for p in parameters if p.kind is inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -913,7 +914,7 @@ def _signature(rule: str) -> tuple[tuple[str, ...], str | None, frozenset[str]]:
     return order, rest, named - {"facts"}
 
 
-def _field_order(rule: str) -> tuple[str, ...]:
+def _field_order(rule: Rule) -> tuple[str, ...]:
     """The parameters of `rule` a position fills, in order, by name."""
     return _signature(rule)[0]
 
@@ -1040,7 +1041,7 @@ class _EdgeCall:
         key: The arguments as text, which tells `True` from `1`, for the cache of `_branches`.
     """
 
-    rule: str
+    rule: Rule
     arguments: Mapping[str, Any]
     key: str
 
@@ -1057,6 +1058,19 @@ class _EdgeCall:
 
     def __hash__(self) -> int:
         return hash((self.rule, self.key))
+
+
+def _canonical_key(value: Any) -> Any:
+    """Normalize `StrEnum` members to plain `str` so enum and string calls share cache keys."""
+    if isinstance(value, StrEnum):
+        return value.value
+    if type(value) is list:
+        return [_canonical_key(item) for item in value]
+    if type(value) is tuple:
+        return tuple(_canonical_key(item) for item in value)
+    if isinstance(value, Mapping):
+        return {k: _canonical_key(v) for k, v in value.items()}
+    return value
 
 
 def _edge_call(step: Step, loc: ArgLoc, known: Mapping[str | int, Shape]) -> _EdgeCall | None:
@@ -1083,7 +1097,8 @@ def _edge_call(step: Step, loc: ArgLoc, known: Mapping[str | int, Shape]) -> _Ed
         if name in arguments or name not in named:
             return None
         arguments[name] = fill((name,), value)
-    return _EdgeCall(step.rule, arguments, repr(sorted(arguments.items(), key=lambda item: item[0])))
+    normalized = sorted(((k, _canonical_key(v)) for k, v in arguments.items()), key=lambda item: item[0])
+    return _EdgeCall(step.rule, arguments, repr(normalized))
 
 
 def _holds_unknown(value: Any) -> bool:
@@ -1185,24 +1200,24 @@ def _operand_demand(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | Non
     broadcast_ops = _broadcast_operands(call)
     if broadcast_ops is not None:
         return _broadcast_backward(broadcast_ops, out_demand, facts)
-    if rule == "broadcast_to" and call.asks("shape"):
+    if rule is Rule.BROADCAST_TO and call.asks("shape"):
         target = _as_proven(call.get("target"))
         if target is None or run_at(target) is not None:
             return TOP_DEMAND
         return suffix_demand([bcast_slot(cast(Dim, d), facts) for d in target])
-    if rule in ("matmul", "dot", "inner", "outer"):
+    if rule in (Rule.MATMUL, Rule.DOT, Rule.INNER, Rule.OUTER):
         for side, other in (("a", "b"), ("b", "a")):
             if call.asks(side):
                 sibling = _as_proven(call.get(other))
-                if rule == "matmul":
+                if rule is Rule.MATMUL:
                     return _matmul_operand_demand(out_demand, sibling, is_left=side == "a", facts=facts)
                 return _product_operand_demand(rule, out_demand, sibling, is_left=side == "a", facts=facts)
         return TOP_DEMAND
-    if rule in ("reshape", "ravel") and call.asks("shape"):
+    if rule in (Rule.RESHAPE, Rule.RAVEL) and call.asks("shape"):
         return _reshape_backward(call, out_demand, facts)
-    if rule == "concatenate":
+    if rule is Rule.CONCATENATE:
         return _concatenate_backward(call, out_demand, facts)
-    if rule == "stack":
+    if rule is Rule.STACK:
         return _stack_backward(call, out_demand, facts)
     return TOP_DEMAND
 
@@ -1229,11 +1244,11 @@ def _broadcast_backward(
 
 def _broadcast_operands(call: _EdgeCall) -> Sequence[Any] | None:
     """Return the broadcast operand list for broadcast rules, or None for other rules."""
-    if call.rule in ("broadcast", "broadcast_arrays"):
+    if call.rule in (Rule.BROADCAST, Rule.BROADCAST_ARRAYS):
         return cast(Sequence[Any], call.get("shapes"))
-    if call.rule == "where":
+    if call.rule is Rule.WHERE:
         return [call.get(name) for name in ("condition", "x", "y")]
-    if call.rule == "clip":
+    if call.rule is Rule.CLIP:
         bounds = [call.get(name) for name in ("a_min", "a_max")]
         return [call.get("a"), *(b for b in bounds if b is not None)]
     return None
@@ -1281,18 +1296,18 @@ def _reshape_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts | N
 
 # --- Rules that act axis by axis ------------------------------------------------------
 
-_PERMUTATIONS = frozenset({"transpose", "swapaxes", "moveaxis"})
-_REDUCTIONS = frozenset({"reduce", "reduce_shape", "arg_reduce"})
-_FLATTENING = frozenset({"cumulative", "partition", "argpartition", "repeat"})
+_PERMUTATIONS: frozenset[Rule] = frozenset({Rule.TRANSPOSE, Rule.SWAPAXES, Rule.MOVEAXIS})
+_REDUCTIONS: frozenset[Rule] = frozenset({Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.ARG_REDUCE})
+_FLATTENING: frozenset[Rule] = frozenset({Rule.CUMULATIVE, Rule.PARTITION, Rule.ARGPARTITION, Rule.REPEAT})
 """Rules that flatten the operand first where `axis` is None."""
 
-_AXISWISE: Mapping[str, frozenset[str]] = {
+_AXISWISE: Mapping[Rule, frozenset[str]] = {
     **dict.fromkeys(_PERMUTATIONS | _REDUCTIONS | _FLATTENING, frozenset({"shape"})),
-    "squeeze": frozenset({"shape"}),
-    "expand_dims": frozenset({"shape"}),
-    "pad": frozenset({"shape"}),
-    "tile": frozenset({"shape"}),
-    "diff": frozenset({"shape", "prepend", "append"}),
+    Rule.SQUEEZE: frozenset({"shape"}),
+    Rule.EXPAND_DIMS: frozenset({"shape"}),
+    Rule.PAD: frozenset({"shape"}),
+    Rule.TILE: frozenset({"shape"}),
+    Rule.DIFF: frozenset({"shape", "prepend", "append"}),
 }
 """The rules whose output axes each come from one axis of the operand, and which parameters are operands."""
 
@@ -1651,11 +1666,11 @@ def _is_plain(value: Any) -> bool:
         return all(_is_plain(item) for item in value.values())
     if type(value) in (list, tuple, PolyForm):
         return type(value) is PolyForm or all(_is_plain(item) for item in value)
-    return value is None or type(value) in (bool, int, str, float, AnyDim, _Unseen)
+    return value is None or type(value) in (bool, int, str, float, AnyDim, _Unseen) or isinstance(value, StrEnum)
 
 
 @functools.cache
-def _default_axis(rule: str) -> Any:
+def _default_axis(rule: Rule) -> Any:
     """The default of the parameter `axis` of `rule`; a value that is not None where it has no such parameter."""
     parameter = inspect.signature(_SHAPE_RULES[rule]).parameters.get("axis")
     return 0 if parameter is None else parameter.default
@@ -1667,7 +1682,7 @@ def _takes_every_axis(library: Library, call: _EdgeCall) -> bool:
     It does for `axis=None`, and in some libraries for `axis=()`: the rule
     says which, for an operand of two axes.
     """
-    if call.rule not in _REDUCTIONS and call.rule != "squeeze":
+    if call.rule not in _REDUCTIONS and call.rule is not Rule.SQUEEZE:
         return False
     axis = call.get("axis")
     if axis is None:
@@ -1686,7 +1701,7 @@ def _every_axis_backward(
     facts: Facts | None,
 ) -> ShapeDemand | None:
     """Sound backward demand for a reduction or `squeeze` over every axis, whose operand may have any rank."""
-    if call.rule == "squeeze":
+    if call.rule is Rule.SQUEEZE:
         # Only axes of size 1 are taken away, so the volume stays and the rank does not grow.
         volume = _exact_volume(out_demand)
         widest = ShapeDemand(PatternKind.TOP, (), None, out_demand.min_rank)
@@ -1711,16 +1726,16 @@ def _operand_ranks(call: _EdgeCall, out_rank: int | None) -> tuple[int, ...] | N
     rule = call.rule
     if out_rank is None:
         return None
-    if rule == "tile":
+    if rule is Rule.TILE:
         return tuple(range(out_rank, -1, -1))
     if not call.asks("shape"):
         # An end of `diff`: an array of as many axes, or one element.
         return (out_rank, 0)
     shift = 0
-    if rule in _REDUCTIONS or rule in ("squeeze", "expand_dims"):
+    if rule in _REDUCTIONS or rule in (Rule.SQUEEZE, Rule.EXPAND_DIMS):
         axis = call.get("axis")
         shift = len(axis) if isinstance(axis, (tuple, list)) else 1
-    likely = max(0, out_rank - shift if rule == "expand_dims" else out_rank + shift)
+    likely = max(0, out_rank - shift if rule is Rule.EXPAND_DIMS else out_rank + shift)
     ranks = (likely, *range(out_rank + shift, max(out_rank - shift, 0) - 1, -1), 0)
     return tuple(dict.fromkeys(ranks))
 
@@ -1885,7 +1900,7 @@ def _product_operand_demand(
     """Sound backward demand for one operand of `dot`, `inner` or `outer` given the other's shape."""
     if out_demand.kind is not PatternKind.FIXED:
         return TOP_DEMAND
-    if rule == "outer":
+    if rule is Rule.OUTER:
         if len(out_demand.slots) != 2:
             return TOP_DEMAND
         slot = out_demand.slots[0 if is_left else 1]
@@ -1895,11 +1910,11 @@ def _product_operand_demand(
     # An operand with no axes multiplies, and gives the other's shape back.
     if not sibling or run_at(sibling) is not None or demand_accepts(out_demand, sibling, facts):
         return TOP_DEMAND
-    if rule == "inner" or not is_left:
+    if rule is Rule.INNER or not is_left:
         contracted = exact_slot(cast(Dim, sibling[-1]), facts)
     else:
         contracted = exact_slot(cast(Dim, sibling[-2] if len(sibling) >= 2 else sibling[-1]), facts)
-    if rule == "dot" and not is_left:
+    if rule is Rule.DOT and not is_left:
         # The right operand is joined on its last axis but one, or on its only one.
         if len(out_demand.slots) > len(sibling) - 1:
             return suffix_demand((contracted, TOP_SLOT), min_rank=2)
@@ -1913,7 +1928,7 @@ def _drops_empty_vectors(operands: int) -> bool:
 
     It then reads no axis of them, so it takes an axis they do not have.
     """
-    return isinstance(_SHAPE_RULES["concatenate"]([(0,)] * operands, 1), Known)
+    return isinstance(_SHAPE_RULES[Rule.CONCATENATE]([(0,)] * operands, 1), Known)
 
 
 def _joined_outputs(
@@ -1972,7 +1987,7 @@ def _concatenate_backward(call: _EdgeCall, out_demand: ShapeDemand, facts: Facts
     if drops:
         dropped = fixed_demand((exact_slot(0),))
         if all_proven:
-            left = _SHAPE_RULES["concatenate"]([(0,) if op is _Unseen.ASKED else op for op in operands], axis)
+            left = _SHAPE_RULES[Rule.CONCATENATE]([(0,) if op is _Unseen.ASKED else op for op in operands], axis)
             if isinstance(left, Refused) or (
                 isinstance(left, Known) and not demand_accepts(out_demand, left.value, facts)
             ):

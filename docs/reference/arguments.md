@@ -70,8 +70,8 @@ Every argument that names axes—`axis`, `axes` of `transpose`, `source` and `de
 ## Flags, names, element types and layouts
 
 - `keepdims` of the reductions, `needs_elements` and `scalar_axis` of `reduce`, and `operator` of `ufunc_dtype` and `ufunc_dtypes` are a Python `bool`, nothing else: not `np.True_`, `0`, `1`, `None` or an array.
-- The name of a reduction in `reduce_shape`, the `name` of `function_shape`, `mode` of `pad`, the function names of the element-type rules (`ufunc_dtype`, `ufunc_dtypes`, `ufunc_method_dtype`, `ufunc_arity`, `reduce_dtype`, `product_dtype`), and `casting` of `can_cast` are a `str` (never `bytes` such as `b"safe"`).
-- `rule` of `repairs` is a rule's name as a `str`, or the rule itself.
+- The name of a reduction in `reduce_shape` and `reduce_dtype` is a `Reduction` member or a `str` (never `bytes` or `np.str_`). The name of a product in `product_dtype` is a `Product` member, a `Rule` member, or a `str`. The `name` of `function_shape`, `mode` of `pad`, the function names of the ufunc rules (`ufunc_dtype`, `ufunc_dtypes`, `ufunc_method_dtype`, `ufunc_arity`), and `casting` of `can_cast` are a `str` (never `bytes` such as `b"safe"`).
+- `rule` of `repairs` is a `Rule` member, an `AdapterOp` member, a rule's name as a `str`, or the rule itself.
 - `chain` of `requires` is a `Chain`, `max_paths` of `requires` is a Python `int`, and `no_copy` of `requires` is a Python `bool`.
 - The `mask` of `argwhere`, `nonzero` and `flatnonzero` is a `Mask`.
 - Element-type operands (`result_type`, `can_cast`, `ufunc_dtype`, `ufunc_dtypes`, `ufunc_method_dtype`, `reduce_dtype`, `product_dtype`) are a `str` name, a `np.dtype` or `torch.dtype`, a NumPy scalar type, a Python number (`bool`, `int`, `float`, `complex`) or its type (or `object`), or a `ZeroD`. `ZeroD(dtype)` takes only an array element type (`str`, `bool`, `object`, a NumPy or torch dtype, or a NumPy scalar type).

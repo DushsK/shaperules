@@ -13,6 +13,8 @@ from __future__ import annotations
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from . import generated
 from .records import (
     Arguments,
@@ -188,27 +190,31 @@ _QUANTILE = Reduction(
 )
 
 REDUCTIONS = MappingProxyType({
-    "sum": _PLAIN, "prod": _PLAIN, "nansum": _PLAIN, "nanprod": _PLAIN,
-    "any": _PLAIN, "all": _PLAIN, "count_nonzero": _PLAIN,
-    "nanmean": _BY_DTYPE, "nanstd": _BY_DTYPE, "nanvar": _BY_DTYPE,
-    "max": _NEEDS_ELEMENTS, "min": _NEEDS_ELEMENTS, "amax": _NEEDS_ELEMENTS, "amin": _NEEDS_ELEMENTS,
-    "nanmax": _NEEDS_ELEMENTS, "nanmin": _NEEDS_ELEMENTS, "ptp": _NEEDS_ELEMENTS,
-    "mean": _STRICT, "std": _STRICT, "var": _STRICT, "nanmedian": _STRICT,
-    "nanquantile": _STRICT, "nanpercentile": _STRICT, "median": _STRICT_BEFORE_2_5,
-    "average": _AVERAGE,
-    "argmax": _ARG, "argmin": _ARG,
-    "nanargmax": _NANARG, "nanargmin": _NANARG,
-    "quantile": _QUANTILE, "percentile": _QUANTILE,
+    ReductionName.SUM: _PLAIN, ReductionName.PROD: _PLAIN, ReductionName.NANSUM: _PLAIN, ReductionName.NANPROD: _PLAIN,
+    ReductionName.ANY: _PLAIN, ReductionName.ALL: _PLAIN, ReductionName.COUNT_NONZERO: _PLAIN,
+    ReductionName.NANMEAN: _BY_DTYPE, ReductionName.NANSTD: _BY_DTYPE, ReductionName.NANVAR: _BY_DTYPE,
+    ReductionName.MAX: _NEEDS_ELEMENTS, ReductionName.MIN: _NEEDS_ELEMENTS,
+    ReductionName.AMAX: _NEEDS_ELEMENTS, ReductionName.AMIN: _NEEDS_ELEMENTS,
+    ReductionName.NANMAX: _NEEDS_ELEMENTS, ReductionName.NANMIN: _NEEDS_ELEMENTS, ReductionName.PTP: _NEEDS_ELEMENTS,
+    ReductionName.MEAN: _STRICT, ReductionName.STD: _STRICT, ReductionName.VAR: _STRICT,
+    ReductionName.NANMEDIAN: _STRICT, ReductionName.NANQUANTILE: _STRICT, ReductionName.NANPERCENTILE: _STRICT,
+    ReductionName.MEDIAN: _STRICT_BEFORE_2_5,
+    ReductionName.AVERAGE: _AVERAGE,
+    ReductionName.ARGMAX: _ARG, ReductionName.ARGMIN: _ARG,
+    ReductionName.NANARGMAX: _NANARG, ReductionName.NANARGMIN: _NANARG,
+    ReductionName.QUANTILE: _QUANTILE, ReductionName.PERCENTILE: _QUANTILE,
 })
 
 # The reductions written in C: several axes as a tuple only, and `ValueError` for an axis past a C int.
 # `mean`, `std` and `var` take a tuple only too, but convert the axis in Python, as the rest do.
 _IN_C = (
-    "sum", "prod", "nansum", "nanprod", "any", "all", "count_nonzero", "nanmean", "nanstd", "nanvar",
-    "max", "min", "amax", "amin", "nanmax", "nanmin", "ptp",
+    ReductionName.SUM, ReductionName.PROD, ReductionName.NANSUM, ReductionName.NANPROD, ReductionName.ANY,
+    ReductionName.ALL, ReductionName.COUNT_NONZERO, ReductionName.NANMEAN, ReductionName.NANSTD, ReductionName.NANVAR,
+    ReductionName.MAX, ReductionName.MIN, ReductionName.AMAX, ReductionName.AMIN, ReductionName.NANMAX,
+    ReductionName.NANMIN, ReductionName.PTP,
 )
-_TUPLE_ONLY = (*_IN_C, "mean", "std", "var")
-_ONE_AXIS_IN_C = ("argmax", "argmin", "nanargmax", "nanargmin")
+_TUPLE_ONLY = (*_IN_C, ReductionName.MEAN, ReductionName.STD, ReductionName.VAR)
+_ONE_AXIS_IN_C = (ReductionName.ARGMAX, ReductionName.ARGMIN, ReductionName.NANARGMAX, ReductionName.NANARGMIN)
 
 ARGUMENTS = Arguments(
     several_axes=MappingProxyType({
@@ -292,7 +298,7 @@ NUMPY = Library(
         broadcast_to_keeps_size=False,
         broadcast_needs_shapes=False,
         like_shape=True,
-        int_as_shape=frozenset({"tile", "reshape", "broadcast_to", "broadcast"}),
+        int_as_shape=frozenset({Rule.TILE, Rule.RESHAPE, Rule.BROADCAST_TO, Rule.BROADCAST}),
         reshape_takes_list=True,
         reshape_negative_unknown=None,
     ),
@@ -312,6 +318,6 @@ NUMPY = Library(
     # NumPy refuses the methods of every ufunc not of two inputs and one output.
     methods_refused=frozenset(_TYPES.unary) | {name for name, (nout, _) in _TYPES.binary.items() if nout != 1},
     # These go through NumPy's old iterator, which takes 32 axes: `RuntimeError` past them, under every version.
-    operand_axes={"dot": 32, "inner": 32, "broadcast": 32, "broadcast_arrays": 32},
+    operand_axes={Rule.DOT: 32, Rule.INNER: 32, Rule.BROADCAST: 32, Rule.BROADCAST_ARRAYS: 32},
     raises=None,
 )

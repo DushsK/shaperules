@@ -37,6 +37,8 @@ from dataclasses import replace
 from types import MappingProxyType
 
 from ..outcome import Refusal
+from ..rules import Reduction as ReductionName
+from ..rules import Rule
 from . import generated, raises
 from .numpy import ARGUMENTS as NUMPY_ARGUMENTS
 from .numpy import INDEXING as NUMPY_INDEXING
@@ -67,8 +69,11 @@ INDEXING = replace(
 )
 
 _MISSING = frozenset({
-    "amax", "amin", "median", "average", "ptp", "percentile", "quantile", "nanargmax", "nanargmin", "nanmax",
-    "nanmean", "nanmedian", "nanmin", "nanpercentile", "nanprod", "nanquantile", "nanstd", "nansum", "nanvar",
+    ReductionName.AMAX, ReductionName.AMIN, ReductionName.MEDIAN, ReductionName.AVERAGE, ReductionName.PTP,
+    ReductionName.PERCENTILE, ReductionName.QUANTILE, ReductionName.NANARGMAX, ReductionName.NANARGMIN,
+    ReductionName.NANMAX, ReductionName.NANMEAN, ReductionName.NANMEDIAN, ReductionName.NANMIN,
+    ReductionName.NANPERCENTILE, ReductionName.NANPROD, ReductionName.NANQUANTILE, ReductionName.NANSTD,
+    ReductionName.NANSUM, ReductionName.NANVAR,
 })
 """NumPy's reductions the standard has no counterpart for."""
 
@@ -94,7 +99,7 @@ FUNCTIONS = replace(
     like_shape=False,
     # `xp.reshape(x, 6)` and `xp.reshape(x, [6])` raise `TypeError`; `xp.broadcast_to` takes both. `tile` stays: the
     # adapter gives `xp.tile` one repetition as a tuple, as the guide's table says.
-    int_as_shape=NUMPY.functions.int_as_shape - {"reshape"},
+    int_as_shape=NUMPY.functions.int_as_shape - {Rule.RESHAPE},
     reshape_takes_list=False,
     # `xp.repeat(x, np.int64(2))` raises `TypeError`.
     repeat_python_count=True,
@@ -130,7 +135,7 @@ ARRAY_API_STRICT = Library(
     methods_refused=frozenset(),
     # `broadcast_shapes`, `broadcast_arrays`, `vecdot` and `clip` (with a bound) delegate to `np.broadcast_arrays`
     # (32-axis limit).
-    operand_axes={"broadcast": 32, "broadcast_arrays": 32, "vecdot": 32, "clip": 32},
+    operand_axes={Rule.BROADCAST: 32, Rule.BROADCAST_ARRAYS: 32, Rule.VECDOT: 32, Rule.CLIP: 32},
     arguments=NUMPY_ARGUMENTS,
     raises=raises.ARRAY_API_STRICT,
 )

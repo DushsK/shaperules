@@ -76,6 +76,7 @@ from .facts import Contradiction, Facts
 from .forms import PolyForm
 from .layout import Layout, Reshaped
 from .outcome import Known, Outcome, Refused, Unknown, refused
+from .rules import AdapterOp, Reduction, Rule
 
 
 def _ravel_shape(shape: ShapeLike | str, *, facts: Facts | None = None) -> Outcome[Shape]:
@@ -83,30 +84,34 @@ def _ravel_shape(shape: ShapeLike | str, *, facts: Facts | None = None) -> Outco
     return reshaping.reshape(shape, (-1,), facts=facts)
 
 
-_VIEW_RULES: frozenset[str] = frozenset({
-    "index", "transpose", "swapaxes", "moveaxis", "expand_dims", "squeeze", "reshape", "ravel",
+_VIEW_RULES: frozenset[Rule] = frozenset({
+    Rule.INDEX, Rule.TRANSPOSE, Rule.SWAPAXES, Rule.MOVEAXIS, Rule.EXPAND_DIMS, Rule.SQUEEZE, Rule.RESHAPE, Rule.RAVEL,
 })
 """Rules whose NumPy result is (or may be) a view followed through `shaperules.layout` under `no_copy=True`."""
 
-_SCALAR_RULES: frozenset[str] = frozenset({
-    "arg_reduce", "clip", "dot", "inner", "matmul", "reduce", "reduce_shape", "searchsorted", "vecdot",
+_SCALAR_RULES: frozenset[Rule] = frozenset({
+    Rule.ARG_REDUCE, Rule.CLIP, Rule.DOT, Rule.INNER, Rule.MATMUL, Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.SEARCHSORTED,
+    Rule.VECDOT,
 })
 """Rules whose NumPy call gives a NumPy scalar, not an array, where the result has no axes: `x @ x` of 1-d `x`."""
 
-_SCALAR_KEEPING: frozenset[str] = frozenset({"diff", "moveaxis", "squeeze", "swapaxes", "transpose"})
+_SCALAR_KEEPING: frozenset[Rule] = frozenset({
+    Rule.DIFF, Rule.MOVEAXIS, Rule.SQUEEZE, Rule.SWAPAXES, Rule.TRANSPOSE,
+})
 """Rules that give their operand back where it has no axes, a NumPy scalar for a NumPy scalar: `numpy.transpose(x @ x)`.
 
 `numpy.diff` takes an operand with no axes for `n=0` only, and gives back
 what it was given.
 """
 
-_ARRAY_KEEPING: frozenset[str] = frozenset({
-    "median", "nanmedian", "nanpercentile", "nanquantile", "percentile", "quantile",
+_ARRAY_KEEPING: frozenset[Reduction] = frozenset({
+    Reduction.MEDIAN, Reduction.NANMEDIAN, Reduction.NANPERCENTILE, Reduction.NANQUANTILE, Reduction.PERCENTILE,
+    Reduction.QUANTILE,
 })
 """Reductions that give an array, not a NumPy scalar, for `keepdims=True` of an operand with no axes (NumPy 2.5)."""
 
-_C_ORDER_RULES: frozenset[str] = frozenset({
-    "arg_reduce", "argpartition", "flatnonzero", "outer", "repeat", "searchsorted", "tensordot",
+_C_ORDER_RULES: frozenset[Rule] = frozenset({
+    Rule.ARG_REDUCE, Rule.ARGPARTITION, Rule.FLATNONZERO, Rule.OUTER, Rule.REPEAT, Rule.SEARCHSORTED, Rule.TENSORDOT,
 })
 """Rules whose NumPy result is a new array in C order, whatever the layout of the operands.
 
@@ -117,7 +122,9 @@ order where every operand is C-contiguous, not always otherwise, so
 and `inner` are in C order unless an operand has no axes, where they multiply.
 """
 
-_STRIDED_RULES: frozenset[str] = frozenset({"argwhere", "broadcast_arrays", "broadcast_to", "nonzero"})
+_STRIDED_RULES: frozenset[Rule] = frozenset({
+    Rule.ARGWHERE, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO, Rule.NONZERO,
+})
 """Rules whose NumPy result may not be in C order even from C-contiguous operands.
 
 `broadcast_to` and `broadcast_arrays` give views with a stride of 0 on an
@@ -202,60 +209,60 @@ of axes has none."""
 _Source = Layout | _Scalar | _Unlaid | None
 """What an adapter reads: a `_Held`, with the layout alone, which settles every view of it."""
 
-_RESHAPES: frozenset[str] = frozenset({"expand_dims", "ravel", "reshape"})
+_RESHAPES: frozenset[Rule] = frozenset({Rule.EXPAND_DIMS, Rule.RAVEL, Rule.RESHAPE})
 """View rules that NumPy runs as a `reshape`, which may give an array with no elements new strides."""
 
-_ORDER_KEEPING: frozenset[str] = frozenset({"expand_dims", "reshape", "squeeze"})
+_ORDER_KEEPING: frozenset[Rule] = frozenset({Rule.EXPAND_DIMS, Rule.RESHAPE, Rule.SQUEEZE})
 """View rules whose view of an array in C order is in C order too."""
 
-_SHAPE_RULES: Mapping[str, Callable[..., Outcome[Any]]] = MappingProxyType({
+_SHAPE_RULES: Mapping[Rule, Callable[..., Outcome[Any]]] = MappingProxyType({
     # Axes.
-    "arg_reduce": axes.arg_reduce,
-    "cumulative": axes.cumulative,
-    "expand_dims": axes.expand_dims,
-    "moveaxis": axes.moveaxis,
-    "reduce": axes.reduce,
-    "reduce_shape": axes.reduce_shape,
-    "squeeze": axes.squeeze,
-    "swapaxes": axes.swapaxes,
-    "transpose": axes.transpose,
+    Rule.ARG_REDUCE: axes.arg_reduce,
+    Rule.CUMULATIVE: axes.cumulative,
+    Rule.EXPAND_DIMS: axes.expand_dims,
+    Rule.MOVEAXIS: axes.moveaxis,
+    Rule.REDUCE: axes.reduce,
+    Rule.REDUCE_SHAPE: axes.reduce_shape,
+    Rule.SQUEEZE: axes.squeeze,
+    Rule.SWAPAXES: axes.swapaxes,
+    Rule.TRANSPOSE: axes.transpose,
     # Broadcasting and the matrix product.
-    "broadcast": elementwise.broadcast,
-    "broadcast_arrays": elementwise.broadcast_arrays,
-    "broadcast_to": elementwise.broadcast_to,
-    "clip": elementwise.clip,
-    "matmul": elementwise.matmul,
-    "where": elementwise.where,
+    Rule.BROADCAST: elementwise.broadcast,
+    Rule.BROADCAST_ARRAYS: elementwise.broadcast_arrays,
+    Rule.BROADCAST_TO: elementwise.broadcast_to,
+    Rule.CLIP: elementwise.clip,
+    Rule.MATMUL: elementwise.matmul,
+    Rule.WHERE: elementwise.where,
     # Other products.
-    "dot": products.dot,
-    "inner": products.inner,
-    "outer": products.outer,
-    "tensordot": products.tensordot,
-    "vecdot": products.vecdot,
+    Rule.DOT: products.dot,
+    Rule.INNER: products.inner,
+    Rule.OUTER: products.outer,
+    Rule.TENSORDOT: products.tensordot,
+    Rule.VECDOT: products.vecdot,
     # Reshaping and joining.
-    "column_stack": reshaping.column_stack,
-    "concatenate": reshaping.concatenate,
-    "dstack": reshaping.dstack,
-    "hstack": reshaping.hstack,
-    "ravel": _ravel_shape,
-    "reshape": reshaping.reshape,
-    "stack": reshaping.stack,
-    "vstack": reshaping.vstack,
+    Rule.COLUMN_STACK: reshaping.column_stack,
+    Rule.CONCATENATE: reshaping.concatenate,
+    Rule.DSTACK: reshaping.dstack,
+    Rule.HSTACK: reshaping.hstack,
+    Rule.RAVEL: _ravel_shape,
+    Rule.RESHAPE: reshaping.reshape,
+    Rule.STACK: reshaping.stack,
+    Rule.VSTACK: reshaping.vstack,
     # Other functions.
-    "argpartition": functions.argpartition,
-    "diff": functions.diff,
-    "function_shape": functions.function_shape,
-    "like": functions.like,
-    "pad": functions.pad,
-    "partition": functions.partition,
-    "repeat": functions.repeat,
-    "searchsorted": functions.searchsorted,
-    "tile": functions.tile,
+    Rule.ARGPARTITION: functions.argpartition,
+    Rule.DIFF: functions.diff,
+    Rule.FUNCTION_SHAPE: functions.function_shape,
+    Rule.LIKE: functions.like,
+    Rule.PAD: functions.pad,
+    Rule.PARTITION: functions.partition,
+    Rule.REPEAT: functions.repeat,
+    Rule.SEARCHSORTED: functions.searchsorted,
+    Rule.TILE: functions.tile,
     # Indexing.
-    "argwhere": indexing.argwhere,
-    "flatnonzero": indexing.flatnonzero,
-    "index": indexing.index,
-    "nonzero": indexing.nonzero,
+    Rule.ARGWHERE: indexing.argwhere,
+    Rule.FLATNONZERO: indexing.flatnonzero,
+    Rule.INDEX: indexing.index,
+    Rule.NONZERO: indexing.nonzero,
 })
 """Every public rule whose `Known` answer is a shape."""
 
@@ -302,7 +309,7 @@ def _thaw(value: Any) -> Any:
     return value
 
 
-def _step(rule: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Step:
+def _step(rule: Rule | str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Step:
     return Step(rule, *args, **kwargs)
 
 
@@ -311,18 +318,24 @@ class Step:
     """One call in a chain: a rule's name and its arguments, with a `Ref` wherever a shape goes.
 
     Attributes:
-        rule: The shape rule's name, as a `str` (such as `"matmul"` or `"reduce_shape"`).
+        rule: The shape rule, stored as a `Rule` (such as `Rule.MATMUL` or `Rule.REDUCE_SHAPE`).
         args: Positional arguments for the rule, with `Ref` objects for operands.
         kwargs: Keyword arguments for the rule, read-only.
     """
 
-    rule: str
+    rule: Rule
     args: tuple[Any, ...]
     kwargs: Mapping[str, Any]
 
-    def __init__(self, rule: str, *args: Any, **kwargs: Any) -> None:
-        if type(rule) is not str:
-            raise TypeError(f"a step's rule is a rule's name as a str, not {type(rule).__name__}")
+    def __init__(self, rule: Rule | AdapterOp | str, *args: Any, **kwargs: Any) -> None:
+        if type(rule) is not str and not isinstance(rule, (Rule, AdapterOp)):
+            raise TypeError(f"a step's rule is a Rule or str, not {type(rule).__name__}")
+        try:
+            normalized = Rule(rule)
+        except ValueError as error:
+            raise ValueError(f"unknown shape rule {rule!r}") from error
+        if normalized not in _SHAPE_RULES:
+            raise ValueError(f"unknown shape rule {rule!r}")
         if not args and "args" in kwargs and "kwargs" in kwargs:
             extra = set(kwargs) - {"args", "kwargs"}
             if extra:
@@ -344,13 +357,15 @@ class Step:
             )
         if "facts" in kwargs:
             raise ValueError("pass facts to requires, not to a Step")
-        object.__setattr__(self, "rule", rule)
+        object.__setattr__(self, "rule", normalized)
         object.__setattr__(self, "args", _snapshot(args))
         object.__setattr__(self, "kwargs", MappingProxyType({k: _snapshot(v) for k, v in kwargs.items()}))
 
     def __reduce__(
         self,
-    ) -> tuple[Callable[[str, tuple[Any, ...], dict[str, Any]], Step], tuple[str, tuple[Any, ...], dict[str, Any]]]:
+    ) -> tuple[
+        Callable[[Rule | str, tuple[Any, ...], dict[str, Any]], Step], tuple[Rule, tuple[Any, ...], dict[str, Any]]
+    ]:
         return (_step, (self.rule, _thaw(self.args), _thaw(self.kwargs)))
 
 
@@ -1196,13 +1211,13 @@ def _is_basic_index_key(key: Any) -> bool:
 
 
 @functools.cache
-def _signature(rule: str) -> inspect.Signature:
+def _signature(rule: Rule) -> inspect.Signature:
     """The signature of a shape rule."""
     return inspect.signature(_SHAPE_RULES[rule])
 
 
 @functools.cache
-def _positional_names(rule: str) -> tuple[str, ...]:
+def _positional_names(rule: Rule) -> tuple[str, ...]:
     """The positional-or-keyword parameter names of `rule`, in order."""
     return tuple(
         param.name
@@ -1250,7 +1265,7 @@ def _view_step(
     """
     if step.rule not in _VIEW_RULES or not (step.args or "shape" in step.kwargs):
         return False, None
-    if step.rule == "index" and not _is_basic_index_key(_argument(step, "key")):
+    if step.rule is Rule.INDEX and not _is_basic_index_key(_argument(step, "key")):
         return False, None
     operand = _viewed(step, state)
     if operand is None:
@@ -1262,10 +1277,10 @@ def _view_step(
         kwargs = {key: _resolve(value, state.shapes) for key, value in raw_kwargs.items()}
         wide = _wide_ids((raw_args, *raw_kwargs.values()), state.shapes)
         with _allow_wide_shapes(wide):
-            return True, getattr(layout, step.rule)(operand.layout, *args, **kwargs, facts=state.facts)
-    if step.rule in ("reshape", "ravel"):
+            return True, getattr(layout, step.rule.value)(operand.layout, *args, **kwargs, facts=state.facts)
+    if step.rule in (Rule.RESHAPE, Rule.RAVEL):
         if isinstance(operand, _Unlaid):
-            if step.rule == "reshape" and _any_order(step, state, operand.shape):
+            if step.rule is Rule.RESHAPE and _any_order(step, state, operand.shape):
                 # The shape rule answers, and `_unlaid` keeps what is known of the order.
                 return False, None
             return True, Unknown(f"{step.rule} may copy: {operand.reason}")
@@ -1345,7 +1360,7 @@ def _steps_to_nothing(step: Step, shape: Shape, facts: Facts) -> bool:
     NumPy then leaves the stride of the axis as it is, where the layout has
     it times the step: `x[0:0][::2]` has the strides of `x`.
     """
-    if step.rule != "index":
+    if step.rule is not Rule.INDEX:
         return False
     key = _argument(step, "key")
     steps = [item.step for item in (key if isinstance(key, tuple) else (key,)) if isinstance(item, slice)]
@@ -1363,7 +1378,7 @@ def _reshaped(step: Step, operand: _Laid, made: Layout, facts: Facts) -> _Laid:
     asked = _argument(step, "newshape")
     pairs = list(zip(made.shape, old.shape, strict=False))
     may_keep = (
-        step.rule != "ravel"
+        step.rule is not Rule.RAVEL
         and len(made.shape) == len(old.shape)
         and -1 not in (asked if isinstance(asked, (tuple, list)) else (asked,))
         and not any(unequal(new, size, facts) for new, size in pairs)
@@ -1382,9 +1397,9 @@ def _reshaped(step: Step, operand: _Laid, made: Layout, facts: Facts) -> _Laid:
 
 def _gives_scalar(step: Step, state: _State) -> bool:
     """Whether NumPy may give a NumPy scalar for this step where its result has no axes."""
-    if step.rule in _SCALAR_RULES or step.rule in ("broadcast", "function_shape"):
+    if step.rule in _SCALAR_RULES or step.rule in (Rule.BROADCAST, Rule.FUNCTION_SHAPE):
         return True
-    if step.rule == "index":
+    if step.rule is Rule.INDEX:
         key = _argument(step, "key")
         return all(item is not Ellipsis for item in (key if isinstance(key, tuple) else (key,)))
     return step.rule in _SCALAR_KEEPING and isinstance(_viewed(step, state), _Scalar)
@@ -1392,11 +1407,11 @@ def _gives_scalar(step: Step, state: _State) -> bool:
 
 def _may_give_array(step: Step, state: _State) -> bool:
     """Whether a step that may give a NumPy scalar (`_gives_scalar`) may give an array with no axes too."""
-    if step.rule in ("broadcast", "function_shape"):
+    if step.rule in (Rule.BROADCAST, Rule.FUNCTION_SHAPE):
         return True
-    if step.rule == "reduce_shape":
+    if step.rule is Rule.REDUCE_SHAPE:
         return _argument(step, "name") in _ARRAY_KEEPING and bool(_argument(step, "keepdims"))
-    if step.rule == "reduce":
+    if step.rule is Rule.REDUCE:
         # It stands for `numpy.median` too, but not where it needs elements, as `max` does.
         return bool(_argument(step, "keepdims")) and not step.kwargs.get("needs_elements")
     if step.rule in _SCALAR_KEEPING:
@@ -1518,13 +1533,13 @@ def _c_laid(held: _Held, facts: Facts) -> bool:
 
 def _is_new(step: Step) -> bool:
     """Whether the result of a step that is not of `_STRIDED_RULES` is a new array, not a view of its operand."""
-    if step.rule == "index":
+    if step.rule is Rule.INDEX:
         # An `IntArray` with no axes may stand for a NumPy integer, which gives a view.
         key = _argument(step, "key")
         items = key if isinstance(key, tuple) else (key,)
         return not _is_basic_index_key(tuple(0 if item == indexing.IntArray(()) else item for item in items))
     # `numpy.diff` gives its operand back for `n=0`.
-    return step.rule not in _VIEW_RULES and not (step.rule == "diff" and _argument(step, "n", 1) == 0)
+    return step.rule not in _VIEW_RULES and not (step.rule is Rule.DIFF and _argument(step, "n", 1) == 0)
 
 
 def _one_long(shape: Shape, facts: Facts) -> bool:
@@ -1541,7 +1556,7 @@ def _unlaid(step: Step, state: _State, shape: Shape) -> _Unlaid | None:
     refs = [ref for arg in (*step.args, *step.kwargs.values()) for ref in _operands(arg)]
     if step.rule in _C_ORDER_RULES:
         return None
-    if step.rule in ("dot", "inner") and all(state.shapes[ref.to] for ref in refs):
+    if step.rule in (Rule.DOT, Rule.INNER) and all(state.shapes[ref.to] for ref in refs):
         return None
     if step.rule in _STRIDED_RULES:
         return _Unlaid(f"{step.rule} may give an array not in C order", shape)
@@ -1550,7 +1565,7 @@ def _unlaid(step: Step, state: _State, shape: Shape) -> _Unlaid | None:
         return None
     if step.rule in _VIEW_RULES:
         first = _viewed(step, state)
-        if step.rule == "index" and not isinstance(first, _Unlaid):
+        if step.rule is Rule.INDEX and not isinstance(first, _Unlaid):
             # An advanced index: a new array. `x[:, [0, 1]]` puts the axes before the index first, so it may not be in
             # C order unless the first item that is not None is an index array or an integer.
             key = _argument(step, "key")
@@ -1579,7 +1594,7 @@ def _unlaid(step: Step, state: _State, shape: Shape) -> _Unlaid | None:
 
 
 def _given_by(
-    chain: Chain, index: int, facts: Facts | None, lookup: Callable[[str], Callable[..., Outcome[Any]]]
+    chain: Chain, index: int, facts: Facts | None, lookup: Callable[[Rule], Callable[..., Outcome[Any]]]
 ) -> _Source:
     """What NumPy gives for the step at `index` of a chain in which it, and every step it reads, is `Known`.
 
@@ -1617,7 +1632,7 @@ def _kept_or_copied(step: Step, state: _State, shape: Shape) -> _Held:
     handled, answer = _view_step(step, state)
     if not handled:
         return _held(step, state, shape)
-    if step.rule == "ravel":
+    if step.rule is Rule.RAVEL:
         # A view of stride 1 or a copy: C order either way.
         return new
     operand = _viewed(step, state)
@@ -1629,7 +1644,7 @@ def _kept_or_copied(step: Step, state: _State, shape: Shape) -> _Held:
         # None is a copy.
         return new if made is None else made
     if not shape:
-        if step.rule == "reshape":
+        if step.rule is Rule.RESHAPE:
             return new
         return _SCALAR if _gives_scalar(step, state) else _Scalar(maybe=True)
     return _Unlaid(answer.reason if isinstance(answer, Unknown) else "layout does not support runs of axes", shape)
@@ -1656,9 +1671,9 @@ def _by_order(
     if step.rule not in _VIEW_RULES or state.layouts is None or not isinstance(first, Ref):
         return [state]
     held = state.layouts[first.to]
-    if not isinstance(held, _Unlaid) or held.unless == FALSE or not {"reshape", "ravel"} & set(later):
+    if not isinstance(held, _Unlaid) or held.unless == FALSE or not {Rule.RESHAPE, Rule.RAVEL} & set(later):
         return [state]
-    if step.rule in _ORDER_KEEPING and (step.rule != "reshape" or _any_order(step, state, held.shape)):
+    if step.rule in _ORDER_KEEPING and (step.rule is not Rule.RESHAPE or _any_order(step, state, held.shape)):
         return [state]
     if any(isinstance(size, (Run, AnyDim)) for size in held.shape) or _fresh_in(held.unless, minted):
         return [state]
@@ -2155,15 +2170,15 @@ def _step_paths(
     return tuple(_Trail(_tidy_guard(trail.when), trail.shapes) for trail in ordered if trail is not None)
 
 
-def _step_lookup(dialect: Any | None) -> Callable[[str], Callable[..., Outcome[Any]]]:
+def _step_lookup(dialect: Any | None) -> Callable[[Rule], Callable[..., Outcome[Any]]]:
     """How a step's rule is found by name: NumPy's rules, or those of `dialect` when provided."""
     if dialect is None:
         return _SHAPE_RULES.__getitem__
 
-    def lookup(rule: str) -> Callable[..., Outcome[Any]]:
-        if rule == "ravel":
+    def lookup(rule: Rule) -> Callable[..., Outcome[Any]]:
+        if rule is Rule.RAVEL:
             return lambda shape, *, facts=None: dialect.reshape(shape, (-1,), facts=facts)
-        return getattr(dialect, rule)  # type: ignore[no-any-return]
+        return getattr(dialect, rule.value)  # type: ignore[no-any-return]
 
     return lookup
 

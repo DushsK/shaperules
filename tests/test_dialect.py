@@ -803,7 +803,7 @@ def test_mypy_keeps_each_rules_signature(tmp_path: Path) -> None:
         assert_type(rules.matmul((2, 3), (3, 4)), sr.Outcome[sr.Shape])
         assert_type(rules.normalize_axis(0, 2), int | sr.Refused)
         assert_type(rules.reduce_shape_names(), tuple[str, ...])
-        assert_type(rules.held, frozenset[str])
+        assert_type(rules.held, frozenset[sr.Rule])
         rules.matmul((2, 3))
         rules.reduce((2, 3), axs=0)
         rules.nothing

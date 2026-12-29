@@ -68,6 +68,7 @@ from .outcome import Known, Outcome, Refusal, Refused, Unknown, refused
 from .repairs import Repair
 from .repairs import _rule_name as _repaired_rule
 from .repairs import repairs as _repairs
+from .rules import Reduction, Rule
 
 P = ParamSpec("P")
 R = TypeVar("R")
@@ -213,8 +214,8 @@ class Dialect:
     """
 
     name: str
-    held: frozenset[str]
-    bugs: Mapping[str, Bug]
+    held: frozenset[Rule]
+    bugs: Mapping[Rule, Bug]
     dtypes: LibraryDtypes
     max_axes: int | None
     max_size: int | None
@@ -292,10 +293,10 @@ class Dialect:
     def __init__(
         self,
         profile: Library,
-        held: Iterable[str],
-        bugs: Mapping[str, Bug] | None = None,
+        held: Iterable[Rule | str],
+        bugs: Mapping[Rule, Bug] | Mapping[str, Bug] | None = None,
         *,
-        why_not: Mapping[str, str] | None = None,
+        why_not: Mapping[Rule, str] | Mapping[str, str] | None = None,
         settings: Mapping[str, Any] | None = None,
         max_axes: int | None = None,
         max_size: int | None = None,
@@ -309,19 +310,22 @@ class Dialect:
         the limits apart. `max_axes` and `max_size` are the limits a
         `Known` result is held to, None for none: see `library`.
         """
-        kept = frozenset(held)
-        bugs = dict(bugs or {})
-        if unknown := kept - RULES:
-            raise ValueError(f"{profile.name}: no rule named {', '.join(sorted(unknown))}")
-        if stray := set(bugs) - (RULES - PLAIN):
-            raise ValueError(f"{profile.name}: a bug is kept only from a rule that answers: {', '.join(sorted(stray))}")
+        raw_held = frozenset(held)
+        raw_bugs = dict(bugs or {})
+        if unknown := raw_held - RULES:
+            raise ValueError(f"{profile.name}: no rule named {', '.join(sorted(str(name) for name in unknown))}")
+        if stray := set(raw_bugs) - (RULES - PLAIN):
+            names_str = ", ".join(sorted(str(name) for name in stray))
+            raise ValueError(f"{profile.name}: a bug is kept only from a rule that answers: {names_str}")
+        kept = frozenset(Rule(name) for name in raw_held)
         if missing := PLAIN - kept:
             raise ValueError(
                 f"{profile.name}: {', '.join(sorted(missing))} return a value, not an answer, so they must be held"
             )
+        bugs_map: dict[Rule, Bug] = {Rule(name): bug for name, bug in raw_bugs.items()}
         self.name = profile.name
         self.held = kept
-        self.bugs = MappingProxyType(bugs)
+        self.bugs = MappingProxyType(bugs_map)
         self.max_axes, self.max_size = _limit("max_axes", max_axes), _limit("max_size", max_size)
         limits = {"max_axes": self.max_axes, "max_size": self.max_size}
         self._settings = dict(settings or {}) | {key: value for key, value in limits.items() if value is not None}
@@ -329,16 +333,16 @@ class Dialect:
             None if self.max_axes is None and self.max_size is None
             else functools.partial(_limited, profile, self.max_axes, self.max_size)
         )
-        why_not = dict(why_not or {})
+        why_not_map: dict[Rule, str] = {Rule(name): why for name, why in (why_not or {}).items()}
         self.dtypes = LibraryDtypes(profile.dtypes)
         # An object's own attributes come before the class's static methods.
         self.__dict__.update(
             {
-                rule: _dialect_bound(self, profile, *_BOUND_RULES[rule])
+                rule.value: _dialect_bound(self, profile, *_BOUND_RULES[rule])
                 if rule in _BOUND_RULES
-                else _answering(rule, _RULE_FUNCTIONS[rule], profile, bugs.get(rule), self._limited)
+                else _answering(rule, _RULE_FUNCTIONS[rule], profile, bugs_map.get(rule), self._limited)
                 if rule in kept
-                else _not_held(rule, _RULE_FUNCTIONS[rule], profile, why_not.get(rule))
+                else _not_held(rule, _RULE_FUNCTIONS[rule], profile, why_not_map.get(rule))
                 for rule in RULES
             }
         )
@@ -352,25 +356,25 @@ class Dialect:
         return (_library_of, (self.name, dict(self._settings)))
 
 
-_RULE_FUNCTIONS: dict[str, Callable[..., Any]] = {
-    name: value.__func__ for name, value in vars(Dialect).items() if isinstance(value, staticmethod)
+_RULE_FUNCTIONS: dict[Rule, Callable[..., Any]] = {
+    Rule(name): value.__func__ for name, value in vars(Dialect).items() if isinstance(value, staticmethod)
 }
 
-RULES: frozenset[str] = frozenset(_RULE_FUNCTIONS)
+RULES: frozenset[Rule] = frozenset(_RULE_FUNCTIONS)
 """The names of every rule a `Dialect` holds."""
 
-PLAIN: frozenset[str] = frozenset({
-    "normalize_axis",
-    "normalize_axes",
-    "reduce_shape_names",
-    "repairs",
-    "repair_graph",
-    "requires",
-    "synthesize_adapter",
-    "ufunc_names",
-    "ufunc_arity",
-    "reduction_names",
-    "product_names",
+PLAIN: frozenset[Rule] = frozenset({
+    Rule.NORMALIZE_AXIS,
+    Rule.NORMALIZE_AXES,
+    Rule.REDUCE_SHAPE_NAMES,
+    Rule.REPAIRS,
+    Rule.REPAIR_GRAPH,
+    Rule.REQUIRES,
+    Rule.SYNTHESIZE_ADAPTER,
+    Rule.UFUNC_NAMES,
+    Rule.UFUNC_ARITY,
+    Rule.REDUCTION_NAMES,
+    Rule.PRODUCT_NAMES,
 })
 """The rules that return a plain value, which cannot answer `Unknown`: every profile holds them."""
 
@@ -383,7 +387,7 @@ NumPy's own.
 """
 
 
-def _relabel(answer: R, profile: Library, rule: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
+def _relabel(answer: R, profile: Library, rule: Rule, args: tuple[Any, ...], kwargs: dict[str, Any]) -> R:
     """The answer of `rule` with each refusal naming the exception `profile`'s library raises.
 
     With the limits (`_within`), which come first, the one place a
@@ -395,14 +399,15 @@ def _relabel(answer: R, profile: Library, rule: str, args: tuple[Any, ...], kwar
     if not isinstance(answer, Refused | Unknown):
         return answer
     outcome: Outcome[Any] = answer
-    if rule == "reduce_shape":
-        rule = f"reduce_shape:{args[0] if args else kwargs['name']}"
-    elif rule == "product_dtype" and isinstance(outcome, Refused) and outcome.refusal.kind in _SCALAR_PRODUCTS:
+    label: str = rule.value
+    if rule is Rule.REDUCE_SHAPE:
+        label = f"{Rule.REDUCE_SHAPE}:{args[0] if args else kwargs['name']}"
+    elif rule is Rule.PRODUCT_DTYPE and isinstance(outcome, Refused) and outcome.refusal.kind in _SCALAR_PRODUCTS:
         if outcome.refusal.measured:
             # Read from the library's own cell for an operand with no axes: the class is the one it raised.
             return answer
         # A value with no axes beside matmul or vecdot: the library raises what the product itself raises for it.
-        rule = _SCALAR_PRODUCTS[outcome.refusal.kind]
+        label = _SCALAR_PRODUCTS[outcome.refusal.kind].value
     elif (
         isinstance(outcome, Refused)
         and outcome.refusal.kind == "too-many-axes"
@@ -414,22 +419,22 @@ def _relabel(answer: R, profile: Library, rule: str, args: tuple[Any, ...], kwar
     elif (
         profile.name == "array-api-strict"
         and isinstance(outcome, Refused)
-        and (rule, outcome.refusal.kind) in {("reshape", "shape-not-a-tuple"), ("repeat", "repeat-count-type")}
+        and (rule, outcome.refusal.kind) in {(Rule.RESHAPE, "shape-not-a-tuple"), (Rule.REPEAT, "repeat-count-type")}
         and outcome.refusal.raises == "TypeError"
     ):
         # Not in `compare_libraries.py`'s grid, so `raises.py` has no entry; verified by `tools/check_profile.py`.
         return answer
-    return cast(R, _RELABEL(outcome, profile, rule))
+    return cast(R, _RELABEL(outcome, profile, label))
 
 
-_SCALAR_PRODUCTS = {"matmul-scalar": "matmul", "vecdot-scalar": "vecdot"}
+_SCALAR_PRODUCTS: dict[str, Rule] = {"matmul-scalar": Rule.MATMUL, "vecdot-scalar": Rule.VECDOT}
 """The refusals of `product_dtype` named by the product's own entry in a library's map: a value with no axes."""
 
 
-_BOUND_RULES: dict[str, tuple[Callable[..., Any], Callable[..., Any]]] = {
-    "requires": (_requires, _requires_bound),
-    "repair_graph": (_repair_graph, _repair_graph_bound),
-    "synthesize_adapter": (_synthesize_adapter, _synthesize_adapter_bound),
+_BOUND_RULES: dict[Rule, tuple[Callable[..., Any], Callable[..., Any]]] = {
+    Rule.REQUIRES: (_requires, _requires_bound),
+    Rule.REPAIR_GRAPH: (_repair_graph, _repair_graph_bound),
+    Rule.SYNTHESIZE_ADAPTER: (_synthesize_adapter, _synthesize_adapter_bound),
 }
 """Rules whose `Dialect` wrapper delegates to a dialect-aware bound implementation."""
 
@@ -455,7 +460,7 @@ def _dialect_bound(
 
 
 def _answering(
-    name: str,
+    name: Rule,
     rule: Callable[P, R],
     profile: Library,
     bug: Bug | None = None,
@@ -471,7 +476,7 @@ def _answering(
     the `Dialect` (`_limited`), None for no limit.
     """
     set_library, reset = LIBRARY.set, LIBRARY.reset
-    if limited is not None and name == "repairs":
+    if limited is not None and name is Rule.REPAIRS:
 
         @functools.wraps(rule)
         def repaired(*args: P.args, **kwargs: P.kwargs) -> R:
@@ -525,7 +530,7 @@ def _bug_asker(rule: Callable[..., Any], bug: Bug) -> Callable[[tuple[Any, ...],
     return asked
 
 
-def kept(profile: Library, name: str, bug: Bug, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
+def kept(profile: Library, name: Rule | str, bug: Bug, args: tuple[Any, ...], kwargs: dict[str, Any]) -> str | None:
     """The reason `bug` keeps a call of rule `name` from it under `profile`'s library, or None.
 
     Asked as the facade asks it: the rule first, with the library set, then
@@ -533,7 +538,7 @@ def kept(profile: Library, name: str, bug: Bug, args: tuple[Any, ...], kwargs: d
     raises here. For the tools and the tests that count the calls a guard
     keeps.
     """
-    rule = _RULE_FUNCTIONS[name]
+    rule = _RULE_FUNCTIONS[Rule(name)]
     token = LIBRARY.set(profile)
     try:
         return _bug_asker(rule, bug)(args, kwargs, rule(*args, **kwargs))
@@ -541,29 +546,30 @@ def kept(profile: Library, name: str, bug: Bug, args: tuple[Any, ...], kwargs: d
         LIBRARY.reset(token)
 
 
-SHAPED: frozenset[str] = frozenset({
-    "arg_reduce", "argpartition", "argwhere", "broadcast", "broadcast_arrays", "broadcast_to", "clip",
-    "column_stack", "concatenate", "cumulative", "diff", "dot", "dstack", "expand_dims", "flatnonzero", "hstack",
-    "index", "inner", "like", "matmul", "moveaxis", "nonzero", "outer", "pad", "partition", "reduce", "reduce_shape",
-    "repeat", "reshape", "searchsorted", "squeeze", "stack", "swapaxes", "tensordot", "tile", "transpose", "vecdot",
-    "vstack", "where",
+SHAPED: frozenset[Rule] = frozenset({
+    Rule.ARG_REDUCE, Rule.ARGPARTITION, Rule.ARGWHERE, Rule.BROADCAST, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO,
+    Rule.CLIP, Rule.COLUMN_STACK, Rule.CONCATENATE, Rule.CUMULATIVE, Rule.DIFF, Rule.DOT, Rule.DSTACK,
+    Rule.EXPAND_DIMS, Rule.FLATNONZERO, Rule.HSTACK, Rule.INDEX, Rule.INNER, Rule.LIKE, Rule.MATMUL, Rule.MOVEAXIS,
+    Rule.NONZERO, Rule.OUTER, Rule.PAD, Rule.PARTITION, Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.REPEAT, Rule.RESHAPE,
+    Rule.SEARCHSORTED, Rule.SQUEEZE, Rule.STACK, Rule.SWAPAXES, Rule.TENSORDOT, Rule.TILE, Rule.TRANSPOSE, Rule.VECDOT,
+    Rule.VSTACK, Rule.WHERE,
 })
 """The rules whose `Known` answer is a shape: a `Dialect`'s `max_axes` and `max_size` hold it."""
 
-SIZED: frozenset[str] = frozenset({"broadcast_pair", "match_pair", "slice_length"})
+SIZED: frozenset[Rule] = frozenset({Rule.BROADCAST_PAIR, Rule.MATCH_PAIR, Rule.SLICE_LENGTH})
 """The rules whose `Known` answer is one size: a `Dialect`'s `max_size` holds it."""
 
-_INDEXING_AXES = frozenset({"index", "stack"})
+_INDEXING_AXES: frozenset[Rule] = frozenset({Rule.INDEX, Rule.STACK})
 """The rules for which NumPy raises `IndexError` for too many axes, as indexing does; the rest raise `ValueError`."""
 
 
-Limited = Callable[[str, Any, tuple[Any, ...], dict[str, Any]], Any]
+Limited = Callable[[Rule, Any, tuple[Any, ...], dict[str, Any]], Any]
 """`_limited` for one library and its limits: given a rule's name, its answer and the call, the answer held to them."""
 
 
 def _limited(
     profile: Library, max_axes: int | None, max_size: int | None,
-    rule: str, answer: Any, args: tuple[Any, ...], kwargs: dict[str, Any],
+    rule: Rule, answer: Any, args: tuple[Any, ...], kwargs: dict[str, Any],
 ) -> Any:
     """`answer`, or the refusal of a call whose result or operands are past the limits, None for no limit.
 
@@ -583,7 +589,7 @@ def _limited(
 
 
 def _operands_within(
-    rule: str, answer: object, args: tuple[Any, ...], kwargs: dict[str, Any], most: int, max_axes: int | None
+    rule: Rule, answer: object, args: tuple[Any, ...], kwargs: dict[str, Any], most: int, max_axes: int | None
 ) -> Refused | None:
     """The refusal of an operand with more axes than the library's `rule` takes, `most`, or None.
 
@@ -605,14 +611,14 @@ def _operands_within(
     axes than `max_axes` (which the library cannot make) is left to the
     rule. Asked with the library set.
     """
-    if rule in ("dot", "inner"):
+    if rule in (Rule.DOT, Rule.INNER):
         if not isinstance(answer, Known):
             return None
         written = [*args[:2], *(kwargs[key] for key in ("a", "b") if key in kwargs)]
         operands = [as_shape(shape) for shape in written]
         if any(not shape for shape in operands):
             return None
-    elif rule == "vecdot":
+    elif rule is Rule.VECDOT:
         if not isinstance(answer, Known) and not (
             isinstance(answer, Refused)
             and answer.refusal.kind == "vecdot-batch"
@@ -621,7 +627,7 @@ def _operands_within(
             return None
         written = [*args[:2], *(kwargs[key] for key in ("a", "b") if key in kwargs)]
         operands = [as_shape(shape) for shape in written]
-    elif rule == "clip":
+    elif rule is Rule.CLIP:
         a = args[0] if len(args) > 0 else kwargs.get("a")
         a_min = args[1] if len(args) > 1 else kwargs.get("a_min")
         a_max = args[2] if len(args) > 2 else kwargs.get("a_max")
@@ -658,7 +664,7 @@ def _limit(setting: str, value: object) -> int | None:
 
 
 def _within(
-    answer: Known[Any], rule: str, max_axes: int | None, max_size: int | None, facts: Facts | None = None
+    answer: Known[Any], rule: Rule, max_axes: int | None, max_size: int | None, facts: Facts | None = None
 ) -> Outcome[Any]:
     """`answer`, or the refusal of a result past the limits: too many axes, or a size or element count too large.
 
@@ -725,7 +731,7 @@ def _written(size: object, facts: Facts | None) -> str:
     return f"{fmt(cast(Dim, size))}, at least {_least(size, facts)},"
 
 
-def _not_held(name: str, rule: Callable[P, Any], profile: Library, why: str | None = None) -> Callable[P, Any]:
+def _not_held(name: Rule, rule: Callable[P, Any], profile: Library, why: str | None = None) -> Callable[P, Any]:
     """`Unknown` for every call, naming the library: `rule` is not checked against it, or `why` it does not answer."""
     if why is None:
         reason = f"{name} is not checked against {profile.name} yet"
@@ -1351,25 +1357,27 @@ def _jax_tile_intp_neg(call: Call, answer: Outcome[Any]) -> str | None:
     return None
 
 
-JAX_BUGS: dict[str, Bug] = {
-    "index": _jax_index_bugs,
-    "moveaxis": _repeated_destination,
-    "pad": _jax_pad_bugs,
-    "repeat": _jax_repeat_bugs,
-    "tile": _jax_tile_intp_neg,
-    "ufunc_dtype": _ufunc_bugs,
-    "ufunc_dtypes": _ufunc_bugs,
+JAX_BUGS: dict[Rule, Bug] = {
+    Rule.INDEX: _jax_index_bugs,
+    Rule.MOVEAXIS: _repeated_destination,
+    Rule.PAD: _jax_pad_bugs,
+    Rule.REPEAT: _jax_repeat_bugs,
+    Rule.TILE: _jax_tile_intp_neg,
+    Rule.UFUNC_DTYPE: _ufunc_bugs,
+    Rule.UFUNC_DTYPES: _ufunc_bugs,
 }
 """The calls where JAX has a bug: they answer `Unknown` under JAX, in both modes."""
 
-JAX_HELD: frozenset[str] = PLAIN | frozenset({
+JAX_HELD: frozenset[Rule] = PLAIN | frozenset({
     # Their property tests pass with JAX as the oracle, in both modes.
-    "arg_reduce", "argwhere", "broadcast", "broadcast_arrays", "broadcast_to", "clip", "column_stack",
-    "concatenate", "cumulative", "diff", "dot", "dstack", "expand_dims", "flatnonzero", "hstack", "index", "inner",
-    "like", "matmul", "moveaxis", "nonzero", "outer", "pad", "reduce", "reduce_shape", "repeat", "reshape",
-    "searchsorted", "squeeze", "stack", "swapaxes", "tensordot", "tile", "transpose", "vecdot", "vstack", "where",
+    Rule.ARG_REDUCE, Rule.ARGWHERE, Rule.BROADCAST, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO, Rule.CLIP,
+    Rule.COLUMN_STACK, Rule.CONCATENATE, Rule.CUMULATIVE, Rule.DIFF, Rule.DOT, Rule.DSTACK, Rule.EXPAND_DIMS,
+    Rule.FLATNONZERO, Rule.HSTACK, Rule.INDEX, Rule.INNER, Rule.LIKE, Rule.MATMUL, Rule.MOVEAXIS, Rule.NONZERO,
+    Rule.OUTER, Rule.PAD, Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.REPEAT, Rule.RESHAPE, Rule.SEARCHSORTED, Rule.SQUEEZE,
+    Rule.STACK, Rule.SWAPAXES, Rule.TENSORDOT, Rule.TILE, Rule.TRANSPOSE, Rule.VECDOT, Rule.VSTACK, Rule.WHERE,
     # JAX's generated tables, asked of JAX again in CI (`tools/generate_tables.py --check`).
-    "can_cast", "product_dtype", "reduce_dtype", "result_type", "ufunc_dtype", "ufunc_dtypes", "ufunc_method_dtype",
+    Rule.CAN_CAST, Rule.PRODUCT_DTYPE, Rule.REDUCE_DTYPE, Rule.RESULT_TYPE, Rule.UFUNC_DTYPE, Rule.UFUNC_DTYPES,
+    Rule.UFUNC_METHOD_DTYPE,
 })
 """The rules that answer for JAX, in both modes: `sr.library("jax")` and `sr.library("jax", x64=True)`.
 
@@ -1505,23 +1513,25 @@ def _torch_tile_symint_overflow(call: Call, answer: Outcome[Any]) -> str | None:
     return None
 
 
-TORCH_BUGS: dict[str, Bug] = {
-    "index": _torch_index_bugs,
-    "repeat": _torch_repeat_stride_overflow,
-    "tile": _torch_tile_symint_overflow,
-    "ufunc_dtype": _torch_ufunc_bugs,
-    "ufunc_dtypes": _torch_ufunc_bugs,
+TORCH_BUGS: dict[Rule, Bug] = {
+    Rule.INDEX: _torch_index_bugs,
+    Rule.REPEAT: _torch_repeat_stride_overflow,
+    Rule.TILE: _torch_tile_symint_overflow,
+    Rule.UFUNC_DTYPE: _torch_ufunc_bugs,
+    Rule.UFUNC_DTYPES: _torch_ufunc_bugs,
 }
 """The calls where torch has a bug: they answer `Unknown` under torch."""
 
-TORCH_HELD: frozenset[str] = PLAIN | frozenset({
+TORCH_HELD: frozenset[Rule] = PLAIN | frozenset({
     # Their property tests pass with torch as the oracle.
-    "arg_reduce", "argwhere", "broadcast", "broadcast_arrays", "broadcast_to", "clip", "column_stack",
-    "concatenate", "cumulative", "diff", "dot", "dstack", "expand_dims", "hstack", "index", "inner",
-    "like", "matmul", "moveaxis", "outer", "pad", "reduce", "reduce_shape", "repeat", "reshape",
-    "searchsorted", "squeeze", "stack", "swapaxes", "tensordot", "tile", "transpose", "vecdot", "vstack", "where",
+    Rule.ARG_REDUCE, Rule.ARGWHERE, Rule.BROADCAST, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO, Rule.CLIP,
+    Rule.COLUMN_STACK, Rule.CONCATENATE, Rule.CUMULATIVE, Rule.DIFF, Rule.DOT, Rule.DSTACK, Rule.EXPAND_DIMS,
+    Rule.HSTACK, Rule.INDEX, Rule.INNER, Rule.LIKE, Rule.MATMUL, Rule.MOVEAXIS, Rule.OUTER, Rule.PAD, Rule.REDUCE,
+    Rule.REDUCE_SHAPE, Rule.REPEAT, Rule.RESHAPE, Rule.SEARCHSORTED, Rule.SQUEEZE, Rule.STACK, Rule.SWAPAXES,
+    Rule.TENSORDOT, Rule.TILE, Rule.TRANSPOSE, Rule.VECDOT, Rule.VSTACK, Rule.WHERE,
     # torch's generated tables, asked of torch again in CI (`tools/generate_tables.py --check`).
-    "can_cast", "product_dtype", "reduce_dtype", "result_type", "ufunc_dtype", "ufunc_dtypes", "ufunc_method_dtype",
+    Rule.CAN_CAST, Rule.PRODUCT_DTYPE, Rule.REDUCE_DTYPE, Rule.RESULT_TYPE, Rule.UFUNC_DTYPE, Rule.UFUNC_DTYPES,
+    Rule.UFUNC_METHOD_DTYPE,
 })
 """The rules that answer for torch: `sr.library("torch")`.
 
@@ -1533,11 +1543,11 @@ checks against torch: `broadcast_pair`, `match_pair`, `slice_length` and
 `function_shape`.
 """
 
-TORCH_NOT_HELD: dict[str, str] = {
-    "partition": "torch has no partition",
-    "argpartition": "torch has no argpartition",
-    "flatnonzero": "torch has no flatnonzero",
-    "nonzero": "torch's nonzero is NumPy's argwhere, and its nonzero(as_tuple=True) takes an array with no axes",
+TORCH_NOT_HELD: dict[Rule, str] = {
+    Rule.PARTITION: "torch has no partition",
+    Rule.ARGPARTITION: "torch has no argpartition",
+    Rule.FLATNONZERO: "torch has no flatnonzero",
+    Rule.NONZERO: "torch's nonzero is NumPy's argwhere, and its nonzero(as_tuple=True) takes an array with no axes",
 }
 """Why torch does not answer for a rule it does not hold, where there is more to say than that it is not checked."""
 
@@ -1598,7 +1608,12 @@ def _median_of_no_axes(call: Call, answer: Outcome[Any]) -> str | None:
     refused where NumPy gives `(2, 3)`. An array with no axes is answered.
     """
     axis = call["axis"]
-    if call["name"] != "median" or not isinstance(axis, (tuple, list)) or len(axis) or not as_shape(call["shape"]):
+    if (
+        call["name"] != Reduction.MEDIAN
+        or not isinstance(axis, (tuple, list))
+        or len(axis)
+        or not as_shape(call["shape"])
+    ):
         return None
     return "refuses median over no axes, axis=(), of an array with axes"
 
@@ -1643,25 +1658,26 @@ def _mlx_index_bugs(call: Call, answer: Outcome[Any]) -> str | None:
     return _slice_step_overflow(call, answer, bound=C_INT, negative_overflow=True)
 
 
-MLX_BUGS: dict[str, Bug] = {
-    "broadcast": _broadcast_int32_overflow,
-    "concatenate": _lone_operand,
-    "index": _mlx_index_bugs,
-    "like": _mlx_like_numpy_scalar,
-    "pad": _edge_of_nothing,
-    "reduce_shape": _median_of_no_axes,
-    "vecdot": _ranks_apart,
+MLX_BUGS: dict[Rule, Bug] = {
+    Rule.BROADCAST: _broadcast_int32_overflow,
+    Rule.CONCATENATE: _lone_operand,
+    Rule.INDEX: _mlx_index_bugs,
+    Rule.LIKE: _mlx_like_numpy_scalar,
+    Rule.PAD: _edge_of_nothing,
+    Rule.REDUCE_SHAPE: _median_of_no_axes,
+    Rule.VECDOT: _ranks_apart,
 }
 """The calls where MLX has a bug: they answer `Unknown` under MLX."""
 
-MLX_HELD: frozenset[str] = PLAIN | frozenset({
+MLX_HELD: frozenset[Rule] = PLAIN | frozenset({
     # Their property tests pass with MLX as the oracle.
-    "arg_reduce", "broadcast", "broadcast_arrays", "broadcast_to", "clip", "concatenate", "cumulative", "diff",
-    "expand_dims", "index", "inner", "like", "matmul", "moveaxis", "outer", "pad", "reduce", "reduce_shape",
-    "repeat", "reshape", "searchsorted", "squeeze", "stack", "swapaxes", "tensordot", "tile", "transpose", "vecdot",
-    "where",
+    Rule.ARG_REDUCE, Rule.BROADCAST, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO, Rule.CLIP, Rule.CONCATENATE,
+    Rule.CUMULATIVE, Rule.DIFF, Rule.EXPAND_DIMS, Rule.INDEX, Rule.INNER, Rule.LIKE, Rule.MATMUL, Rule.MOVEAXIS,
+    Rule.OUTER, Rule.PAD, Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.REPEAT, Rule.RESHAPE, Rule.SEARCHSORTED, Rule.SQUEEZE,
+    Rule.STACK, Rule.SWAPAXES, Rule.TENSORDOT, Rule.TILE, Rule.TRANSPOSE, Rule.VECDOT, Rule.WHERE,
     # MLX's generated tables, asked of MLX again in CI (`tools/generate_tables.py --check`).
-    "can_cast", "product_dtype", "reduce_dtype", "result_type", "ufunc_dtype", "ufunc_dtypes", "ufunc_method_dtype",
+    Rule.CAN_CAST, Rule.PRODUCT_DTYPE, Rule.REDUCE_DTYPE, Rule.RESULT_TYPE, Rule.UFUNC_DTYPE, Rule.UFUNC_DTYPES,
+    Rule.UFUNC_METHOD_DTYPE,
 })
 """The rules that answer for MLX.
 
@@ -1674,30 +1690,32 @@ test checks against any library: `broadcast_pair`, `match_pair`, `slice_length`
 and `function_shape`.
 """
 
-MLX_NOT_HELD: dict[str, str] = {
-    "dot": "MLX has no dot",
-    "hstack": "MLX has no hstack",
-    "vstack": "MLX has no vstack",
-    "dstack": "MLX has no dstack",
-    "column_stack": "MLX has no column_stack",
-    "argwhere": "MLX has no argwhere: a result whose shape is read from the values is not in MLX",
-    "nonzero": "MLX has no nonzero: a result whose shape is read from the values is not in MLX",
-    "flatnonzero": "MLX has no flatnonzero: a result whose shape is read from the values is not in MLX",
-    "partition": "MLX's partition takes one kth only, and checks it against the axis even of an empty array",
-    "argpartition": "MLX's argpartition takes one kth only, and checks it against the axis even of an empty array",
+MLX_NOT_HELD: dict[Rule, str] = {
+    Rule.DOT: "MLX has no dot",
+    Rule.HSTACK: "MLX has no hstack",
+    Rule.VSTACK: "MLX has no vstack",
+    Rule.DSTACK: "MLX has no dstack",
+    Rule.COLUMN_STACK: "MLX has no column_stack",
+    Rule.ARGWHERE: "MLX has no argwhere: a result whose shape is read from the values is not in MLX",
+    Rule.NONZERO: "MLX has no nonzero: a result whose shape is read from the values is not in MLX",
+    Rule.FLATNONZERO: "MLX has no flatnonzero: a result whose shape is read from the values is not in MLX",
+    Rule.PARTITION: "MLX's partition takes one kth only, and checks it against the axis even of an empty array",
+    Rule.ARGPARTITION: "MLX's argpartition takes one kth only, and checks it against the axis even of an empty array",
 }
 """Why MLX does not answer for a rule it does not hold, where there is more to say than that it is not checked."""
 
-ARRAY_API_STRICT_BUGS: dict[str, Bug] = {}
+ARRAY_API_STRICT_BUGS: dict[Rule, Bug] = {}
 """The calls where array-api-strict has a bug: they answer `Unknown` under it."""
 
-ARRAY_API_STRICT_HELD: frozenset[str] = PLAIN | frozenset({
+ARRAY_API_STRICT_HELD: frozenset[Rule] = PLAIN | frozenset({
     # Their property tests pass with array-api-strict as the oracle.
-    "arg_reduce", "broadcast", "broadcast_arrays", "broadcast_to", "clip", "concatenate", "cumulative", "diff",
-    "expand_dims", "index", "like", "matmul", "moveaxis", "outer", "reduce", "reduce_shape", "repeat", "reshape",
-    "searchsorted", "squeeze", "stack", "tensordot", "tile", "transpose", "vecdot", "where",
+    Rule.ARG_REDUCE, Rule.BROADCAST, Rule.BROADCAST_ARRAYS, Rule.BROADCAST_TO, Rule.CLIP, Rule.CONCATENATE,
+    Rule.CUMULATIVE, Rule.DIFF, Rule.EXPAND_DIMS, Rule.INDEX, Rule.LIKE, Rule.MATMUL, Rule.MOVEAXIS, Rule.OUTER,
+    Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.REPEAT, Rule.RESHAPE, Rule.SEARCHSORTED, Rule.SQUEEZE, Rule.STACK,
+    Rule.TENSORDOT, Rule.TILE, Rule.TRANSPOSE, Rule.VECDOT, Rule.WHERE,
     # array-api-strict's generated tables, asked of it again in CI (`tools/generate_tables.py --check`).
-    "can_cast", "product_dtype", "reduce_dtype", "result_type", "ufunc_dtype", "ufunc_dtypes", "ufunc_method_dtype",
+    Rule.CAN_CAST, Rule.PRODUCT_DTYPE, Rule.REDUCE_DTYPE, Rule.RESULT_TYPE, Rule.UFUNC_DTYPE, Rule.UFUNC_DTYPES,
+    Rule.UFUNC_METHOD_DTYPE,
 })
 """The rules that answer for array-api-strict, the Array API standard and nothing more.
 
@@ -1709,16 +1727,16 @@ property test checks against any library: `broadcast_pair`, `match_pair`,
 checks against array-api-strict.
 """
 
-ARRAY_API_STRICT_NOT_HELD: dict[str, str] = {
+ARRAY_API_STRICT_NOT_HELD: dict[Rule, str] = {
     name: f"the Array API has no {name}"
     for name in (
-        "dot", "inner", "swapaxes", "hstack", "vstack", "dstack", "column_stack", "pad", "partition", "argpartition",
-        "argwhere", "flatnonzero",
+        Rule.DOT, Rule.INNER, Rule.SWAPAXES, Rule.HSTACK, Rule.VSTACK, Rule.DSTACK, Rule.COLUMN_STACK, Rule.PAD,
+        Rule.PARTITION, Rule.ARGPARTITION, Rule.ARGWHERE, Rule.FLATNONZERO,
     )
 }
 """Why array-api-strict does not answer for a rule it does not hold: the standard has no such function."""
 
-MEASURED: dict[str, tuple[Library, Mapping[str, Bug], frozenset[str]]] = {
+MEASURED: dict[str, tuple[Library, Mapping[Rule, Bug], frozenset[Rule]]] = {
     "jax32": (JAX32, JAX_BUGS, JAX_HELD),
     "jax64": (JAX64, JAX_BUGS, JAX_HELD),
     "torch": (TORCH, TORCH_BUGS, TORCH_HELD),
@@ -1762,9 +1780,9 @@ def _numpy(*, max_axes: int | None = None, max_size: int | None = None) -> Diale
     return _cached(_numpy_limited, _limit("max_axes", max_axes), _limit("max_size", max_size))
 
 
-JAX_NOT_HELD: dict[str, str] = {
-    "partition": "JAX's kth must be one integer and its axis not None, which NumPy's rule does not ask",
-    "argpartition": "JAX's kth must be one integer and its axis not None, which NumPy's rule does not ask",
+JAX_NOT_HELD: dict[Rule, str] = {
+    Rule.PARTITION: "JAX's kth must be one integer and its axis not None, which NumPy's rule does not ask",
+    Rule.ARGPARTITION: "JAX's kth must be one integer and its axis not None, which NumPy's rule does not ask",
 }
 """Why JAX does not answer for a rule it does not hold, where there is more to say than that it is not checked."""
 

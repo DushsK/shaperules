@@ -92,6 +92,14 @@ Described in [Layouts](../guide/layouts.md).
 
 ::: shaperules.layout
 
+## Rules and operations
+
+Module `shaperules.rules`. At the top level: `Rule`, `AdapterOp`, `Product`, `Reduction`.
+
+Every closed set of rule and operation names is a `StrEnum` whose members equal the corresponding lowercase NumPy names (`Rule.MATMUL == "matmul"`). Open or externally extensible string families—ufunc names, `function_shape` names, `pad` modes, and `can_cast` casting modes—remain plain `str` values.
+
+::: shaperules.rules
+
 ## Repairs
 
 Module `shaperules.repairs`. At the top level: `repairs`, `Repair`, `Edit`.
@@ -102,7 +110,7 @@ Described in [Repairs](../guide/repairs.md).
 
 ## Adapters
 
-Module `shaperules.adapters`. At the top level: `synthesize_adapter`, `Adapter`, `AdapterStep`, `AdapterOp`.
+Module `shaperules.adapters`. At the top level: `synthesize_adapter`, `Adapter`, `AdapterStep`, `AdapterOp` (`AdapterOp` is defined in `shaperules.rules` and re-exported from `shaperules.adapters` and the top level).
 
 Described in [Adapters](../guide/adapters.md) and [Algebraic graph repair and adapters: design](../internals/graph-repair-design.md).
 

@@ -64,6 +64,7 @@ from .dims import (
 from .facts import Contradiction, Facts, uses_facts
 from .forms import PolyForm
 from .outcome import Known, Outcome, Refusal, Refused, Unknown, refused
+from .rules import Rule
 
 
 @gated
@@ -96,7 +97,7 @@ def reshape(
         # `ndarray.reshape(None)` returns the array as it is; `numpy.reshape(a, None)` does on NumPy 2.5, not 2.1.
         return Unknown("reshape: NumPy 2.5 returns the array for the shape None, and 2.1 refuses it", Known(operand))
     functions = LIBRARY.get().functions
-    if _one_size(newshape) and "reshape" not in functions.int_as_shape:
+    if _one_size(newshape) and Rule.RESHAPE not in functions.int_as_shape:
         return refused("shape-not-a-tuple", f"reshape: the shape {newshape!r} is one size, not a sequence", "TypeError")
     if isinstance(newshape, list) and not functions.reshape_takes_list:
         return refused("shape-not-a-tuple", f"reshape: the shape {newshape!r} is a list, not a tuple", "TypeError")

@@ -29,12 +29,13 @@ from .elementwise import broadcast, matmul
 from .facts import Facts
 from .outcome import Known, Outcome
 from .reshaping import concatenate, stack
+from .rules import AdapterOp, Rule
 
-_RULES: dict[str, Callable[..., Any]] = {
-    "broadcast": broadcast,
-    "matmul": matmul,
-    "concatenate": concatenate,
-    "stack": stack,
+_RULES: dict[Rule, Callable[..., Any]] = {
+    Rule.BROADCAST: broadcast,
+    Rule.MATMUL: matmul,
+    Rule.CONCATENATE: concatenate,
+    Rule.STACK: stack,
 }
 
 ADD_AXIS = "add-axis"
@@ -115,7 +116,7 @@ class Repair:
 
 @gated
 def repairs(
-    rule: str | Callable[..., Outcome[Shape]],
+    rule: Rule | AdapterOp | str | Callable[..., Outcome[Shape]],
     operands: Sequence[ShapeLike | str],
     expect: ShapeLike | str | None = None,
     *,
@@ -187,11 +188,11 @@ def repairs(
         raise TypeError(f"facts must be a Facts object, not {facts!r}")
     name = _rule_name(rule)
     original = tuple(as_shape(s) for s in operands)
-    if name == "matmul" and len(original) != 2:
+    if name is Rule.MATMUL and len(original) != 2:
         raise ValueError(f"matmul takes two operands, not {len(original)}")
-    if name in ("broadcast", "matmul") and axis != 0:
+    if name in (Rule.BROADCAST, Rule.MATMUL) and axis != 0:
         raise ValueError(f"{name} takes no axis")
-    if name == "stack" and axis is None:
+    if name is Rule.STACK and axis is None:
         raise ValueError("stack takes an integer axis, not None")
     same = _one_spelling(facts)
     wanted = None if expect is None else same(as_shape(expect))
@@ -201,11 +202,11 @@ def repairs(
     def ask(shapes: tuple[Shape, ...]) -> Shape | None:
         if _never_known(name, shapes, bound):
             return None
-        if name == "broadcast":
+        if name is Rule.BROADCAST:
             answer = broadcast(*shapes, facts=facts)
-        elif name == "matmul":
+        elif name is Rule.MATMUL:
             answer = matmul(shapes[0], shapes[1], facts=facts)
-        elif name == "concatenate":
+        elif name is Rule.CONCATENATE:
             answer = concatenate(shapes, axis, facts=facts)
         else:
             assert axis is not None
@@ -216,7 +217,7 @@ def repairs(
     asked: dict[tuple[Shape, ...], Shape | None] = {}
     proven: dict[frozenset[Edit], Shape] = {}
     found: list[Repair] = []
-    for edits, shapes in _candidates(original, options, exchange=name == "matmul"):
+    for edits, shapes in _candidates(original, options, exchange=name is Rule.MATMUL):
         first = shapes not in asked
         if first:
             asked[shapes] = ask(shapes)
@@ -249,7 +250,7 @@ def _bound_names(facts: Facts | None) -> frozenset[str]:
     return frozenset(found)
 
 
-def _never_known(rule: str, shapes: tuple[Shape, ...], bound: frozenset[str]) -> bool:
+def _never_known(rule: Rule, shapes: tuple[Shape, ...], bound: frozenset[str]) -> bool:
     """Whether the rule surely does not answer `Known` for these operands: a check far cheaper than the rule.
 
     Most of the calls a search tries put two sizes at one place that need
@@ -259,7 +260,7 @@ def _never_known(rule: str, shapes: tuple[Shape, ...], bound: frozenset[str]) ->
     another, so it is left to the rule, as is every formula and `ANY`.
     False when the check cannot tell.
     """
-    if rule not in ("broadcast", "matmul") or any(run_at(s) is not None for s in shapes):
+    if rule not in (Rule.BROADCAST, Rule.MATMUL) or any(run_at(s) is not None for s in shapes):
         return False
 
     def free(size: object) -> bool:
@@ -279,7 +280,7 @@ def _never_known(rule: str, shapes: tuple[Shape, ...], bound: frozenset[str]) ->
             clash([s[len(s) - back] for s in operands if len(s) >= back], one_fits=True) for back in range(1, rank + 1)
         )
 
-    if rule == "broadcast":
+    if rule is Rule.BROADCAST:
         return stretched(shapes)
     left, right = shapes
     if not left or not right:
@@ -289,10 +290,15 @@ def _never_known(rule: str, shapes: tuple[Shape, ...], bound: frozenset[str]) ->
     return clash([rows[-1], columns[-2]], one_fits=False) or stretched([rows[:-2], columns[:-2]])
 
 
-def _rule_name(rule: str | Callable[..., Outcome[Shape]]) -> str:
-    if isinstance(rule, str):
-        if rule in _RULES:
-            return rule
+def _rule_name(rule: Rule | AdapterOp | str | Callable[..., Outcome[Shape]]) -> Rule:
+    if isinstance(rule, (Rule, AdapterOp)) or isinstance(rule, str):
+        try:
+            normalized = Rule(rule)
+        except ValueError:
+            pass
+        else:
+            if normalized in _RULES:
+                return normalized
     else:
         # A library's rule, `sr.library("torch").matmul`, wraps the module's: the repairs ask the library set.
         functions = {id(function): name for name, function in _RULES.items()}

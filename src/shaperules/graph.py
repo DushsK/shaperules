@@ -28,7 +28,7 @@ import itertools
 import operator
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from types import MappingProxyType
 from typing import Any, TypeAlias, cast
 
@@ -97,6 +97,7 @@ from .layout import Layout, c_order
 from .outcome import Known, Outcome, Unknown
 from .repairs import _fits, _matches, _one_spelling, _ones, _open_run
 from .reshaping import _asked, _one_size
+from .rules import Rule
 
 _MAX_STATES = 512
 """Maximum number of drafts expanded in one search."""
@@ -1098,7 +1099,7 @@ class _Search:
         call = _normal_call(node.step, found.values, known)
         if call is None:
             return f"{change.step} {node.number}"
-        if node.step.rule in ("reshape", "broadcast_to"):
+        if node.step.rule in (Rule.RESHAPE, Rule.BROADCAST_TO):
             # The operand and the shape these give, which is part of the key, are all there is to the call.
             call = {"shape": call["shape"]}
         return f"{change.step} {_text(sorted(call.items()))}"
@@ -1359,28 +1360,28 @@ def _normal_call(step: Step, values: Mapping[str | int, Shape], facts: Facts | N
         return call
     shape = operands[0]
     rank = len(shape)
-    if step.rule in ("transpose", "swapaxes", "moveaxis"):
+    if step.rule in (Rule.TRANSPOSE, Rule.SWAPAXES, Rule.MOVEAXIS):
         return {"shape": call["shape"], "axes": _permutation(step, call, rank)}
-    if step.rule in ("reduce", "reduce_shape", "arg_reduce"):
+    if step.rule in (Rule.REDUCE, Rule.REDUCE_SHAPE, Rule.ARG_REDUCE):
         call["axis"] = tuple(range(rank)) if call["axis"] is None else _axes_from_front(call["axis"], rank)
-    elif step.rule == "squeeze":
+    elif step.rule is Rule.SQUEEZE:
         ones = tuple(i for i, d in enumerate(shape) if equal(cast(Any, d), 1, facts))
         if call["axis"] is not None:
             call["axis"] = _axes_from_front(call["axis"], rank)
         elif not any(can_be(cast(Any, d), 1, facts) for i, d in enumerate(shape) if i not in ones):
             call["axis"] = ones
-    elif step.rule == "expand_dims":
+    elif step.rule is Rule.EXPAND_DIMS:
         axis = call["axis"]
         call["axis"] = _axes_from_front(axis, rank + (len(axis) if isinstance(axis, (tuple, list)) else 1))
-    elif step.rule == "concatenate" and call["axis"] is not None:
+    elif step.rule is Rule.CONCATENATE and call["axis"] is not None:
         call["axis"] = _axes_from_front(call["axis"], rank)
-    elif step.rule == "stack":
+    elif step.rule is Rule.STACK:
         call["axis"] = _axes_from_front(call["axis"], rank + 1)
-    elif step.rule == "vecdot" and len({len(operand) for operand in operands}) == 1:
+    elif step.rule is Rule.VECDOT and len({len(operand) for operand in operands}) == 1:
         call["axis"] = _axes_from_front(call["axis"], rank)
-    elif step.rule == "tensordot":
+    elif step.rule is Rule.TENSORDOT:
         call["axes"] = _contracted(call["axes"], rank, len(operands[1]))
-    elif step.rule == "index":
+    elif step.rule is Rule.INDEX:
         call["key"] = _normal_key(call["key"], shape, facts)
     return call
 
@@ -1405,7 +1406,7 @@ def _permutation(step: Step, call: Mapping[str, Any], rank: int) -> Any:
     """The order of the operand's axes a transpose, swapaxes or moveaxis gives, or the arguments as written."""
     written = tuple(value for name, value in call.items() if name not in ("shape", "facts"))
     try:
-        if step.rule == "moveaxis":
+        if step.rule is Rule.MOVEAXIS:
             source, target = (normalize_axes(axis, rank) for axis in written)
             if not isinstance(source, tuple) or not isinstance(target, tuple) or len(source) != len(target):
                 return written
@@ -1413,7 +1414,7 @@ def _permutation(step: Step, call: Mapping[str, Any], rank: int) -> Any:
             for to, axis in sorted(zip(target, source, strict=True)):
                 order.insert(to, axis)
             return order
-        if step.rule == "swapaxes":
+        if step.rule is Rule.SWAPAXES:
             pair = [normalize_axes(axis, rank) for axis in written]
             if any(not isinstance(axis, tuple) or len(axis) != 1 for axis in pair):
                 return written
@@ -1493,7 +1494,7 @@ def _normal_slice(item: slice, size: Any, facts: Facts | None) -> Any:
     return (0 if item.start is None else item.start, stop, step)
 
 
-_PERMUTE_RULES = frozenset({"transpose", "swapaxes", "moveaxis"})
+_PERMUTE_RULES: frozenset[Rule] = frozenset({Rule.TRANSPOSE, Rule.SWAPAXES, Rule.MOVEAXIS})
 
 
 def _is_no_op_step(step: Step, values: Mapping[str | int, Shape]) -> bool:
@@ -1632,7 +1633,7 @@ def _with_item(value: Any, path: tuple[int | str, ...], new_ref: Ref | Shape) ->
 
 def _asked_shape(step: Step) -> tuple[Dim | None, ...] | None:
     """The shape `step` asks for (`reshape` or `broadcast_to`), with `None` for `-1`, or `None` if unavailable."""
-    if step.rule == "reshape":
+    if step.rule is Rule.RESHAPE:
         newshape = _argument(step, "newshape", _MISSING)
         if newshape is _MISSING or newshape is None:
             return None
@@ -1640,7 +1641,7 @@ def _asked_shape(step: Step) -> tuple[Dim | None, ...] | None:
             return tuple(_asked(newshape))
         except (RunNotModelled, TypeError, ValueError):
             return None
-    if step.rule == "broadcast_to":
+    if step.rule is Rule.BROADCAST_TO:
         target = _argument(step, "target", _MISSING)
         if target is _MISSING or target is None:
             return None
@@ -1691,7 +1692,7 @@ def _repair_order(
         asked = _asked_shape(before)
         if asked is None or not _matches_asked(out_shape, asked, facts):
             other_shape += 1
-        if before.rule == "reshape" and _reshape_mixes_axes(in_shape, out_shape, facts):
+        if before.rule is Rule.RESHAPE and _reshape_mixes_axes(in_shape, out_shape, facts):
             mixes_axes = True
         lost += len(set(_shape_names(in_shape)) - set(_shape_names(out_shape)))
         rank_change += abs(len(out_shape) - (len(in_shape) if asked is None else len(asked)))
@@ -1743,6 +1744,8 @@ def _text(value: Any) -> str:
         return f"[{inside}]" if type(value) is list else f"({inside},)"
     if isinstance(value, slice):
         return f"slice({_text(value.start)}, {_text(value.stop)}, {_text(value.step)})"
+    if isinstance(value, StrEnum):
+        return repr(value.value)
     if value is None or value is Ellipsis or isinstance(value, (bool, int, float, str, PolyForm, AnyDim, Run, Ref)):
         return repr(value)
     try:
@@ -1757,7 +1760,7 @@ def _call_text(step: Step) -> str:
 
 
 _MISSING = object()
-_DEFAULT_AXIS_ZERO = frozenset({"concatenate", "stack"})
+_DEFAULT_AXIS_ZERO: frozenset[Rule] = frozenset({Rule.CONCATENATE, Rule.STACK})
 
 
 def _has_negative_dim(shapes: Iterable[Shape], known: Facts) -> bool:
@@ -1827,6 +1830,8 @@ def _format_arg(value: Any) -> str:
         return "(" + ", ".join(_format_arg(item) for item in value) + ")"
     if isinstance(value, list):
         return "[" + ", ".join(_format_arg(item) for item in value) + "]"
+    if isinstance(value, StrEnum):
+        return repr(value.value)
     return repr(value)
 
 

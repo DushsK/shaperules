@@ -85,6 +85,7 @@ from .facts import Facts, uses_facts
 from .forms import PolyForm
 from .outcome import Known, Outcome, Refusal, Refused, Unknown, refused
 from .reshaping import _concatenate, _joined_parts
+from .rules import Rule
 
 Count = DimLike
 """A width of `pad`, a repetition of `tile` or a count of `repeat`: an integer, or a size such as `"k"`."""
@@ -581,7 +582,7 @@ def tile(shape: ShapeLike | str, reps: Count | Sequence[Count], *, facts: Facts 
         '(2, n, 6)'
     """
     operand = ranked(shape)
-    if _one_count(reps) and "tile" not in LIBRARY.get().functions.int_as_shape:
+    if _one_count(reps) and Rule.TILE not in LIBRARY.get().functions.int_as_shape:
         message = f"tile: the repetitions {reps!r} are one count, not a sequence"
         return refused("shape-not-a-tuple", message, "TypeError")
     if "tile" in LIBRARY.get().arguments.int32_arguments:
